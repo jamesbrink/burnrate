@@ -55,7 +55,15 @@ fn load_vault_locked(state: &mut VaultState) -> Result<&mut HashMap<String, Stri
         let entry = keyring::Entry::new(SERVICE, VAULT_ACCOUNT)
             .context("failed to open OS keyring vault")?;
         let map = match entry.get_password() {
-            Ok(raw) => serde_json::from_str::<HashMap<String, String>>(&raw).unwrap_or_default(),
+            Ok(raw) => {
+                if raw.trim().is_empty() {
+                    HashMap::new()
+                } else {
+                    serde_json::from_str::<HashMap<String, String>>(&raw).context(
+                        "Burnrate OS keyring vault contains invalid JSON; refusing to overwrite existing secrets",
+                    )?
+                }
+            }
             Err(keyring::Error::NoEntry) => HashMap::new(),
             Err(error) => {
                 if is_user_denied(&error) {
@@ -75,17 +83,12 @@ fn persist_vault_locked(state: &VaultState) -> Result<()> {
     };
     let entry =
         keyring::Entry::new(SERVICE, VAULT_ACCOUNT).context("failed to open OS keyring vault")?;
-    if map.is_empty() {
-        match entry.delete_credential() {
-            Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
-            Err(error) => Err(error).context("failed to remove empty secret vault from OS keyring"),
-        }
-    } else {
-        let payload = serde_json::to_string(map).context("failed to encode secret vault")?;
-        entry
-            .set_password(&payload)
-            .context("failed to save secret vault in OS keyring")
-    }
+    // Persist `{}` rather than deleting the Keychain item when empty so macOS
+    // retains the user's "Always Allow" ACL on the vault item.
+    let payload = serde_json::to_string(map).context("failed to encode secret vault")?;
+    entry
+        .set_password(&payload)
+        .context("failed to save secret vault in OS keyring")
 }
 
 fn is_user_denied(error: &keyring::Error) -> bool {
@@ -109,6 +112,11 @@ pub(crate) fn set_secret(account: &mut AccountConfig, secret: Option<String>) ->
             let mut state = vault_mutex().lock().expect("vault mutex poisoned");
             state.access_denied = false;
             let map = load_vault_locked(&mut state)?;
+            if let Some(old_key) = account.keyring_account.as_deref()
+                && old_key != slot_key
+            {
+                map.remove(old_key);
+            }
             map.insert(slot_key.clone(), secret);
             persist_vault_locked(&state)?;
             account.keyring_account = Some(slot_key);

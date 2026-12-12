@@ -91,6 +91,7 @@ pub(crate) struct BurnrateApp {
     active_tab: NavTab,
     main_visible: bool,
     hud_open: bool,
+    hud_had_focus: bool,
     hud_anchor: Option<Pos2>,
     hud_max_height: f32,
     hud_last_height: f32,
@@ -174,6 +175,7 @@ impl BurnrateApp {
             active_tab: NavTab::Dashboard,
             main_visible: !start_hidden,
             hud_open: false,
+            hud_had_focus: false,
             hud_anchor: None,
             hud_max_height: 740.0,
             hud_last_height: 0.0,
@@ -376,7 +378,7 @@ impl BurnrateApp {
 
     fn toggle_hud(&mut self, ctx: &egui::Context, anchor: Option<TrayClickAnchor>) {
         if self.hud_open {
-            self.close_hud();
+            self.close_hud(ctx);
             return;
         }
         if self
@@ -385,21 +387,57 @@ impl BurnrateApp {
         {
             return;
         }
-        let (pos, max_h) =
-            tray::compute_hud_placement(anchor, hud::HUD_WIDTH, ctx.pixels_per_point());
+        let resolved_anchor =
+            anchor.or_else(|| self.tray_handle.as_ref().and_then(TrayHandle::anchor));
+        let (pos, max_h) = tray::compute_hud_placement(
+            resolved_anchor,
+            hud::HUD_WIDTH,
+            ctx.pixels_per_point(),
+            ctx.zoom_factor(),
+        );
         self.hud_anchor = pos;
         self.hud_max_height = max_h;
         self.hud_last_height = 0.0;
+        self.hud_had_focus = false;
         self.hud_open = true;
-        tray::activate_app();
+        // Only activate the app when the main window is hidden; otherwise activating
+        // pulls a background Dashboard window in front of other apps behind the HUD.
+        if !self.main_visible {
+            tray::activate_app();
+        }
         ctx.request_repaint();
     }
 
-    fn close_hud(&mut self) {
+    fn close_hud(&mut self, ctx: &egui::Context) {
         if self.hud_open {
             self.hud_open = false;
+            self.hud_had_focus = false;
             self.hud_last_closed_at = Some(Instant::now());
+            ctx.request_repaint();
         }
+    }
+
+    fn trigger_remove_account(&mut self, id: String, logout: bool) {
+        let state = Arc::clone(&self.state);
+        let tx = self.event_tx.clone();
+        let wake = Arc::clone(&self.wake_ui);
+        self.snapshots.retain(|s| s.account_id != id);
+        self.runtime.spawn(async move {
+            let res = if logout {
+                state.logout_account(&id).await
+            } else {
+                state.remove_account(&id).await
+            };
+            match res {
+                Ok(accounts) => {
+                    let _ = tx.send(BackendEvent::AccountsMutated(accounts));
+                }
+                Err(err) => {
+                    let _ = tx.send(BackendEvent::StatusError(err.to_string()));
+                }
+            }
+            wake();
+        });
     }
 
     fn drain_events(&mut self, ctx: &egui::Context) {
@@ -407,12 +445,12 @@ impl BurnrateApp {
             match action {
                 TrayAction::ToggleHud { anchor } => self.toggle_hud(ctx, anchor),
                 TrayAction::OpenDashboard => {
-                    self.close_hud();
+                    self.close_hud(ctx);
                     self.show_main_window(ctx, None);
                 }
                 TrayAction::RefreshFree => self.trigger_dashboard_refresh(FetchMode::ManualAll),
                 TrayAction::CheckUpdates => {
-                    self.close_hud();
+                    self.close_hud(ctx);
                     self.show_main_window(ctx, Some(NavTab::Settings));
                     self.trigger_update_check(true);
                 }
@@ -434,6 +472,14 @@ impl BurnrateApp {
                     if let Some(ref tray) = self.tray_handle {
                         tray.update_summary(&dashboard.tray_summary);
                     }
+                }
+                BackendEvent::AccountsMutated(accounts) => {
+                    self.accounts = accounts;
+                    let valid_ids: HashSet<&str> =
+                        self.accounts.iter().map(|a| a.id.as_str()).collect();
+                    self.snapshots
+                        .retain(|s| valid_ids.contains(s.account_id.as_str()));
+                    self.trigger_dashboard_refresh(FetchMode::Scheduled);
                 }
                 BackendEvent::AccountSnapshotUpdated {
                     snapshot,
@@ -572,13 +618,20 @@ impl BurnrateApp {
                 hud_id,
                 ViewportCommand::InnerSize(Vec2::new(hud::HUD_WIDTH, desired_height)),
             );
+            // Re-assert top-left anchor right after resizing: on macOS NSWindow::setContentSize:
+            // keeps the bottom-left corner fixed, which would push the HUD into the menu bar.
+            if let Some(pos) = self.hud_anchor {
+                ctx.send_viewport_cmd_to(hud_id, ViewportCommand::OuterPosition(pos));
+            }
         }
         self.hud_last_height = desired_height;
 
         let mut pending_hud_action: Option<HudAction> = None;
         let mut dismissed_via_esc = false;
+        let mut hud_focused: Option<bool> = None;
 
         ctx.show_viewport_immediate(hud_id, builder, |ui, _| {
+            hud_focused = ui.input(|i| i.viewport().focused);
             if ui.input(|i| i.key_pressed(Key::Escape))
                 || ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Q))
                 || ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::W))
@@ -602,20 +655,32 @@ impl BurnrateApp {
             );
         });
 
+        if hud_focused == Some(true) {
+            self.hud_had_focus = true;
+        } else if self.hud_had_focus && hud_focused == Some(false) {
+            dismissed_via_esc = true;
+        }
+
         if dismissed_via_esc {
-            self.close_hud();
+            self.close_hud(ctx);
         }
         if let Some(action) = pending_hud_action {
             match action {
                 HudAction::RefreshAllFree => self.trigger_dashboard_refresh(FetchMode::ManualAll),
                 HudAction::RefreshSingleAccount(id) => self.trigger_single_account_refresh(id),
                 HudAction::EditAccount(id) => {
-                    self.close_hud();
+                    self.close_hud(ctx);
                     if let Some(acc) = self.accounts.iter().find(|a| a.id == id).cloned() {
                         let snap_err = self
                             .snapshots
                             .iter()
-                            .find(|s| s.account_id == id && s.status == SnapshotStatus::Error)
+                            .find(|s| {
+                                s.account_id == id
+                                    && matches!(
+                                        s.status,
+                                        SnapshotStatus::Error | SnapshotStatus::Stale
+                                    )
+                            })
                             .and_then(|s| s.message.clone());
                         self.account_editor =
                             Some(AccountEditorState::from_account(&acc, snap_err));
@@ -623,7 +688,7 @@ impl BurnrateApp {
                     }
                 }
                 HudAction::ReauthAccount(id) => {
-                    self.close_hud();
+                    self.close_hud(ctx);
                     if let Some(acc) = self.accounts.iter().find(|a| a.id == id).cloned() {
                         self.show_main_window(ctx, Some(NavTab::Accounts));
                         self.handle_start_login(
@@ -635,14 +700,14 @@ impl BurnrateApp {
                     }
                 }
                 HudAction::OpenDashboard => {
-                    self.close_hud();
+                    self.close_hud(ctx);
                     self.show_main_window(ctx, Some(NavTab::Dashboard));
                 }
                 HudAction::OpenSettings => {
-                    self.close_hud();
+                    self.close_hud(ctx);
                     self.show_main_window(ctx, Some(NavTab::Settings));
                 }
-                HudAction::CloseHud => self.close_hud(),
+                HudAction::CloseHud => self.close_hud(ctx),
             }
         }
     }
@@ -676,6 +741,7 @@ impl eframe::App for BurnrateApp {
         if self.applied_dark_mode != Some(palette.is_dark) {
             theme::apply_theme(&ctx, palette);
             self.applied_dark_mode = Some(palette.is_dark);
+            ctx.request_repaint();
         }
 
         if !self.macos_menu_patched {
@@ -944,7 +1010,11 @@ impl eframe::App for BurnrateApp {
                                             .iter()
                                             .find(|s| {
                                                 s.account_id == id
-                                                    && s.status == SnapshotStatus::Error
+                                                    && matches!(
+                                                        s.status,
+                                                        SnapshotStatus::Error
+                                                            | SnapshotStatus::Stale
+                                                    )
                                             })
                                             .and_then(|s| s.message.clone());
                                         self.active_tab = NavTab::Accounts;
@@ -1012,26 +1082,10 @@ impl eframe::App for BurnrateApp {
                                     }
                                 }
                                 AccountsAction::RemoveAccount(id) => {
-                                    let res = self.runtime.block_on(self.state.remove_account(&id));
-                                    match res {
-                                        Ok(accounts) => {
-                                            self.accounts = accounts;
-                                            self.snapshots.retain(|s| s.account_id != id);
-                                            self.trigger_dashboard_refresh(FetchMode::Scheduled);
-                                        }
-                                        Err(err) => self.status_error = Some(err.to_string()),
-                                    }
+                                    self.trigger_remove_account(id, false);
                                 }
                                 AccountsAction::LogoutAccount(id) => {
-                                    let res = self.runtime.block_on(self.state.logout_account(&id));
-                                    match res {
-                                        Ok(accounts) => {
-                                            self.accounts = accounts;
-                                            self.snapshots.retain(|s| s.account_id != id);
-                                            self.trigger_dashboard_refresh(FetchMode::Scheduled);
-                                        }
-                                        Err(err) => self.status_error = Some(err.to_string()),
-                                    }
+                                    self.trigger_remove_account(id, true);
                                 }
                                 AccountsAction::ReorderAccounts(ids) => {
                                     match self.state.reorder_accounts(&ids) {

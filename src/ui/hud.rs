@@ -58,14 +58,35 @@ pub(crate) fn ideal_hud_height(
         h += (snapshots.len() as f32) * ROW_HEIGHT;
         if let Some(exp) = expanded_id.and_then(|id| snapshots.iter().find(|s| s.account_id == id))
         {
-            let bucket_count = format::display_buckets(exp).len();
-            let extra = if exp.status == SnapshotStatus::Error {
-                138.0
-            } else if bucket_count > 0 {
-                72.0 + (bucket_count as f32) * 38.0
-            } else {
-                92.0
-            };
+            let buckets = format::display_buckets(exp);
+            let mut extra = 44.0; // drawer padding + footer action row
+            if exp.email.is_some() {
+                extra += 20.0;
+            }
+            for b in &buckets {
+                extra += if b.reset_at.is_some() { 50.0 } else { 36.0 };
+            }
+            if local_usage
+                .filter(|r| r.available)
+                .is_some_and(|r| r.providers.iter().any(|p| p.provider == exp.provider))
+            {
+                extra += 24.0;
+                if snapshots
+                    .iter()
+                    .filter(|s| s.provider == exp.provider)
+                    .count()
+                    > 1
+                {
+                    extra += 16.0;
+                }
+            }
+            if let Some(msg) = &exp.message {
+                let lines = ((msg.chars().count() as f32) / 48.0).ceil().clamp(1.0, 9.0);
+                extra += 26.0 + lines * 14.5;
+                if exp.status == SnapshotStatus::Error {
+                    extra += 26.0; // Copy error button
+                }
+            }
             h += extra;
         }
     }

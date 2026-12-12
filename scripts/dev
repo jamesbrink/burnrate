@@ -1,10 +1,14 @@
 #!/usr/bin/env sh
 set -eu
 
+ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
+
 if [ "$(uname -s)" = "Darwin" ] && [ -z "${BURNRATE_NO_SIGN:-}" ]; then
   if ! security find-identity -v -p codesigning 2>/dev/null | grep -q "Developer ID Application:"; then
-    ./scripts/dev-codesign-setup.sh --quiet
+    "$ROOT/scripts/dev-codesign-setup.sh" --quiet
   fi
+  export CARGO_TARGET_AARCH64_APPLE_DARWIN_RUNNER="${CARGO_TARGET_AARCH64_APPLE_DARWIN_RUNNER:-$ROOT/scripts/dev-codesign-run.sh}"
+  export CARGO_TARGET_X86_64_APPLE_DARWIN_RUNNER="${CARGO_TARGET_X86_64_APPLE_DARWIN_RUNNER:-$ROOT/scripts/dev-codesign-run.sh}"
 fi
 
 exec cargo run "$@"

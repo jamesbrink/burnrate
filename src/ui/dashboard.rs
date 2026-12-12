@@ -246,40 +246,46 @@ pub(crate) fn render_dashboard(
 
     ui.add_space(14.0);
 
-    // Segmented filter control + clean search field
-    Sides::new().shrink_left().show(
-        ui,
-        |ui| {
-            widgets::segmented_control(
-                ui,
-                palette,
-                filter,
-                &[
-                    (DashboardFilter::All, "All"),
-                    (DashboardFilter::Attention, "Attention"),
-                    (DashboardFilter::QuotaHarnesses, "Harnesses"),
-                    (DashboardFilter::CloudAndApis, "Cloud & APIs"),
-                    (DashboardFilter::LocalHarnesses, "Local"),
-                ],
-                false,
-            );
-        },
-        |ui| {
-            Frame::NONE
-                .fill(palette.bg_card)
-                .stroke(Stroke::new(1.0, palette.border))
-                .corner_radius(CornerRadius::same(8))
-                .inner_margin(Margin::symmetric(8, 4))
-                .show(ui, |ui| {
-                    ui.add(
-                        egui::TextEdit::singleline(search)
-                            .frame(Frame::NONE)
-                            .hint_text("Search accounts…")
-                            .desired_width(165.0),
-                    );
-                });
-        },
-    );
+    // Segmented filter control + clean search field (stacks vertically when narrow)
+    let filter_options = [
+        (DashboardFilter::All, "All"),
+        (DashboardFilter::Attention, "Attention"),
+        (DashboardFilter::QuotaHarnesses, "Harnesses"),
+        (DashboardFilter::CloudAndApis, "Cloud & APIs"),
+        (DashboardFilter::LocalHarnesses, "Local"),
+    ];
+    let render_search = |ui: &mut Ui, search: &mut String, width: f32| {
+        Frame::NONE
+            .fill(palette.bg_card)
+            .stroke(Stroke::new(1.0, palette.border))
+            .corner_radius(CornerRadius::same(8))
+            .inner_margin(Margin::symmetric(8, 4))
+            .show(ui, |ui| {
+                ui.add(
+                    egui::TextEdit::singleline(search)
+                        .frame(Frame::NONE)
+                        .hint_text("Search accounts…")
+                        .desired_width(width),
+                );
+            });
+    };
+    if ui.available_width() >= 560.0 {
+        Sides::new().shrink_left().show(
+            ui,
+            |ui| {
+                widgets::segmented_control(ui, palette, filter, &filter_options, false);
+            },
+            |ui| {
+                render_search(ui, search, 165.0);
+            },
+        );
+    } else {
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = 8.0;
+            widgets::segmented_control(ui, palette, filter, &filter_options, true);
+            render_search(ui, search, (ui.available_width() - 20.0).max(120.0));
+        });
+    }
 
     ui.add_space(12.0);
 
@@ -563,10 +569,26 @@ fn render_dashboard_card(
                     }
                 });
                 if let Some(msg) = &snapshot.message {
-                    ui.add(
-                        egui::Label::new(RichText::new(msg).size(11.5).color(palette.fg_soft))
-                            .wrap(),
+                    let is_stale_or_err = matches!(
+                        snapshot.status,
+                        SnapshotStatus::Error | SnapshotStatus::Stale
                     );
+                    let display = if is_stale_or_err {
+                        format::concise_error_message(msg)
+                    } else {
+                        msg.clone()
+                    };
+                    let color = match snapshot.status {
+                        SnapshotStatus::Error => palette.crit,
+                        SnapshotStatus::Stale => palette.warn,
+                        _ => palette.fg_soft,
+                    };
+                    let resp = ui.add(
+                        egui::Label::new(RichText::new(&display).size(11.5).color(color)).wrap(),
+                    );
+                    if is_stale_or_err && display != *msg {
+                        resp.on_hover_text(format!("{msg}\n\nOpen Edit for full error details."));
+                    }
                 }
             }
 
@@ -601,28 +623,20 @@ fn render_dashboard_card(
                     });
                 },
                 |ui| {
+                    // Sides lays out right slot right-to-left, so add rightmost button first
+                    // to render visually left-to-right as: [Re-auth] [Fetch] [Edit].
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 6.0;
-                        let show_reauth = snapshot.status == SnapshotStatus::Error
-                            && account.is_some_and(AccountView::can_reauth);
-                        if show_reauth
-                            && ui
-                                .add(
-                                    egui::Button::new(
-                                        RichText::new("Re-auth")
-                                            .size(11.5)
-                                            .strong()
-                                            .color(palette.accent_fg),
-                                    )
-                                    .fill(palette.accent)
-                                    .stroke(Stroke::NONE)
-                                    .corner_radius(CornerRadius::same(6)),
-                                )
-                                .on_hover_text("Sign in again in place via the provider CLI")
-                                .clicked()
-                        {
+
+                        let edit_btn = egui::Button::new(
+                            RichText::new("Edit").size(11.5).color(palette.fg_soft),
+                        )
+                        .fill(egui::Color32::TRANSPARENT)
+                        .stroke(Stroke::new(1.0, palette.border_subtle))
+                        .corner_radius(CornerRadius::same(6));
+                        if ui.add(edit_btn).clicked() {
                             action =
-                                Some(DashboardAction::ReauthAccount(snapshot.account_id.clone()));
+                                Some(DashboardAction::EditAccount(snapshot.account_id.clone()));
                         }
 
                         let fetch_label = if is_fetching {
@@ -649,15 +663,26 @@ fn render_dashboard_card(
                             ));
                         }
 
-                        let edit_btn = egui::Button::new(
-                            RichText::new("Edit").size(11.5).color(palette.fg_soft),
-                        )
-                        .fill(egui::Color32::TRANSPARENT)
-                        .stroke(Stroke::new(1.0, palette.border_subtle))
-                        .corner_radius(CornerRadius::same(6));
-                        if ui.add(edit_btn).clicked() {
+                        let show_reauth = snapshot.status == SnapshotStatus::Error
+                            && account.is_some_and(AccountView::can_reauth);
+                        if show_reauth
+                            && ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new("Re-auth")
+                                            .size(11.5)
+                                            .strong()
+                                            .color(palette.accent_fg),
+                                    )
+                                    .fill(palette.accent)
+                                    .stroke(Stroke::NONE)
+                                    .corner_radius(CornerRadius::same(6)),
+                                )
+                                .on_hover_text("Sign in again in place via the provider CLI")
+                                .clicked()
+                        {
                             action =
-                                Some(DashboardAction::EditAccount(snapshot.account_id.clone()));
+                                Some(DashboardAction::ReauthAccount(snapshot.account_id.clone()));
                         }
                     });
                 },

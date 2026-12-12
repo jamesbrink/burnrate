@@ -34,6 +34,7 @@ use crate::{
 #[derive(Debug, Clone)]
 pub(crate) enum BackendEvent {
     DashboardUpdated(DashboardState),
+    AccountsMutated(Vec<AccountView>),
     AccountSnapshotUpdated {
         snapshot: UsageSnapshot,
         aws_api_usage: AwsApiUsageStats,
@@ -154,6 +155,15 @@ impl AppState {
                 .find(|item| item.id == account.id)
                 .expect("upserted account exists");
 
+            let aws_identity_changed = previous.as_ref().is_some_and(|prev| {
+                account.provider == ProviderKind::Aws
+                    && (prev.aws_profile != account.aws_profile
+                        || prev.aws_region != account.aws_region)
+            });
+            let aws_label_changed = previous.as_ref().is_some_and(|prev| {
+                account.provider == ProviderKind::Aws && prev.label != account.label
+            });
+
             if !account.provider.supports_manual_secret() {
                 key_store::clear_secret(account)?;
             } else if let Some(secret) = input.secret.filter(|s| !s.trim().is_empty()) {
@@ -161,6 +171,20 @@ impl AppState {
                 key_store::validate_plaintext_mode(account)?;
             } else if let Some(previous) = previous {
                 key_store::migrate_secret(&previous, account)?;
+            }
+
+            if aws_identity_changed {
+                let _ = self.config_store.delete_cached_snapshot(&account.id);
+            } else if aws_label_changed
+                && let Ok(Some(mut cached)) = self.config_store.load_cached_snapshot(&account.id)
+            {
+                cached.snapshot.label = account.label.clone();
+                let _ = self.config_store.save_cached_snapshot(
+                    &account.id,
+                    &cached.snapshot,
+                    cached.fetched_at_ms,
+                    account.updated_at.timestamp_millis(),
+                );
             }
 
             self.provider_client.invalidate_account(account);
@@ -213,16 +237,14 @@ impl AppState {
     }
 
     pub(crate) async fn logout_account(&self, id: &str) -> Result<Vec<AccountView>> {
-        let account = {
+        // Ensure account exists before removing; `remove_account` handles managed CLI teardown once.
+        let exists = {
             let config = self.config.lock().expect("config lock");
-            config
-                .accounts
-                .iter()
-                .find(|a| a.id == id)
-                .cloned()
-                .ok_or_else(|| anyhow!("account no longer exists"))?
+            config.accounts.iter().any(|a| a.id == id)
         };
-        teardown_managed_cli(&account).await;
+        if !exists {
+            return Err(anyhow!("account no longer exists"));
+        }
         self.remove_account(id).await
     }
 

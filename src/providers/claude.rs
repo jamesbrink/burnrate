@@ -210,10 +210,14 @@ pub(crate) fn detect() -> Option<AccountConfig> {
 }
 
 /// Metadata-only check (no `-w`, so macOS Keychain never prompts for a password)
-/// to see whether the user has a system-default Claude Code OAuth entry in Keychain.
+/// to see whether the user has a system-default (or `CLAUDE_CONFIG_DIR`) Claude Code
+/// OAuth entry in Keychain.
 #[cfg(target_os = "macos")]
 fn has_macos_keychain_claude_credentials() -> bool {
-    let service_name = keychain_service_name_for(None, oauth_file_suffix());
+    let env_dir = std::env::var("CLAUDE_CONFIG_DIR")
+        .ok()
+        .filter(|v| !v.trim().is_empty());
+    let service_name = keychain_service_name_for(env_dir.as_deref(), oauth_file_suffix());
     Command::new("security")
         .args(["find-generic-password", "-s", &service_name])
         .stdin(std::process::Stdio::null())
@@ -223,9 +227,25 @@ fn has_macos_keychain_claude_credentials() -> bool {
         .is_ok_and(|s| s.success())
 }
 
+pub(crate) fn invalidate_cache(account_id: &str) {
+    let mut cache = usage_cache()
+        .lock()
+        .expect("Claude usage cache should not be poisoned");
+    cache.remove(account_id);
+}
+
+#[cfg(test)]
 pub(crate) async fn fetch(http: &Client, account: &AccountConfig) -> Result<UsageSnapshot> {
+    fetch_with_force(http, account, false).await
+}
+
+pub(crate) async fn fetch_with_force(
+    http: &Client,
+    account: &AccountConfig,
+    force: bool,
+) -> Result<UsageSnapshot> {
     let now = now_millis();
-    if let Some(cached) = cached_before_fetch(account, now)? {
+    if !force && let Some(cached) = cached_before_fetch(account, now)? {
         return Ok(cached);
     }
 
@@ -237,9 +257,10 @@ pub(crate) async fn fetch(http: &Client, account: &AccountConfig) -> Result<Usag
         }
         Err(error) => {
             let message = error.to_string();
-            if let Some(snapshot) = remember_failure_and_stale(account, now, &message) {
+            if !force && let Some(snapshot) = remember_failure_and_stale(account, now, &message) {
                 return Ok(snapshot);
             }
+            remember_failure_only(account, now, &message);
             Err(anyhow!(message))
         }
     }
@@ -463,6 +484,20 @@ fn remember_failure_and_stale(
     Some(snapshot)
 }
 
+fn remember_failure_only(account: &AccountConfig, now: u64, message: &str) {
+    let mut cache = usage_cache()
+        .lock()
+        .expect("Claude usage cache should not be poisoned");
+    cache.insert(
+        account.id.clone(),
+        ClaudeUsageCacheEntry {
+            snapshot: None,
+            last_attempt_at: now,
+            last_error: Some(message.to_string()),
+        },
+    );
+}
+
 fn format_http_error(prefix: &str, status: StatusCode, body: &str) -> String {
     let detail = serde_json::from_str::<serde_json::Value>(body)
         .ok()
@@ -572,8 +607,12 @@ pub(crate) fn delete_keychain_credentials_for_dir(config_dir: Option<&str>) {
 #[cfg(target_os = "macos")]
 fn read_macos_keychain_credentials(account: &AccountConfig) -> Result<LoadedCredentials> {
     let user = keychain_username();
-    let service_name = keychain_service_name_for(account.cli_config_dir(), oauth_file_suffix());
-    let output = Command::new("security")
+    let env_dir = std::env::var("CLAUDE_CONFIG_DIR")
+        .ok()
+        .filter(|v| !v.trim().is_empty());
+    let effective_dir = account.cli_config_dir().or(env_dir.as_deref());
+    let service_name = keychain_service_name_for(effective_dir, oauth_file_suffix());
+    let mut output = Command::new("security")
         .args([
             "find-generic-password",
             "-s",
@@ -584,6 +623,18 @@ fn read_macos_keychain_credentials(account: &AccountConfig) -> Result<LoadedCred
         ])
         .output()
         .context("failed to run macOS security command")?;
+
+    // If the Keychain item was stored under a different account label than $USER/$LOGNAME,
+    // retry once matching by service name only.
+    if !output.status.success() {
+        let fallback = Command::new("security")
+            .args(["find-generic-password", "-s", &service_name, "-w"])
+            .output()
+            .context("failed to run macOS security command")?;
+        if fallback.status.success() {
+            output = fallback;
+        }
+    }
 
     if !output.status.success() {
         if env_present("CLAUDE_CODE_OAUTH_TOKEN") {

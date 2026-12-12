@@ -113,22 +113,58 @@ fn parse_release_version(tag: &str) -> Option<Version> {
     Version::parse(trimmed).ok()
 }
 
-fn pick_platform_asset(assets: &[GhAsset]) -> Option<String> {
-    #[cfg(target_os = "macos")]
-    let needles: &[&str] = &[".dmg", "darwin", "macos", ".app.tar.gz"];
-    #[cfg(target_os = "linux")]
-    let needles: &[&str] = &[".AppImage", ".deb", "linux", ".tar.gz"];
-    #[cfg(target_os = "windows")]
-    let needles: &[&str] = &[".msi", ".exe", "windows"];
-    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
-    let needles: &[&str] = &[];
+fn is_checksum_or_sig(lower_name: &str) -> bool {
+    lower_name.ends_with(".sha256")
+        || lower_name.ends_with(".sha512")
+        || lower_name.ends_with(".sig")
+        || lower_name.ends_with(".asc")
+        || lower_name.ends_with(".txt")
+}
 
-    for needle in needles {
-        if let Some(asset) = assets.iter().find(|a| {
-            a.name
-                .to_ascii_lowercase()
-                .contains(&needle.to_ascii_lowercase())
+fn pick_platform_asset(assets: &[GhAsset]) -> Option<String> {
+    let candidates: Vec<&GhAsset> = assets
+        .iter()
+        .filter(|a| !is_checksum_or_sig(&a.name.to_ascii_lowercase()))
+        .collect();
+
+    #[cfg(target_os = "macos")]
+    let (ext_priority, arch_tokens): (&[&str], &[&str]) = (
+        &[".dmg", ".app.tar.gz", ".tar.gz"],
+        if cfg!(target_arch = "aarch64") {
+            &["arm64", "aarch64", "universal"]
+        } else {
+            &["x86_64", "x64", "amd64", "universal"]
+        },
+    );
+    #[cfg(target_os = "linux")]
+    let (ext_priority, arch_tokens): (&[&str], &[&str]) = (
+        &[".appimage", ".deb", ".tar.gz"],
+        if cfg!(target_arch = "aarch64") {
+            &["aarch64", "arm64"]
+        } else {
+            &["x86_64", "amd64"]
+        },
+    );
+    #[cfg(target_os = "windows")]
+    let (ext_priority, arch_tokens): (&[&str], &[&str]) = (&[".msi", ".exe", ".zip"], &["x86_64"]);
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+    let (ext_priority, arch_tokens): (&[&str], &[&str]) = (&[], &[]);
+
+    // Pass 1: exact extension + matching CPU architecture.
+    for ext in ext_priority {
+        if let Some(asset) = candidates.iter().find(|a| {
+            let lower = a.name.to_ascii_lowercase();
+            lower.ends_with(ext) && arch_tokens.iter().any(|t| lower.contains(t))
         }) {
+            return Some(asset.browser_download_url.clone());
+        }
+    }
+    // Pass 2: exact extension regardless of arch label.
+    for ext in ext_priority {
+        if let Some(asset) = candidates
+            .iter()
+            .find(|a| a.name.to_ascii_lowercase().ends_with(ext))
+        {
             return Some(asset.browser_download_url.clone());
         }
     }
@@ -163,5 +199,32 @@ mod tests {
 
         let none = select_update(&releases, UpdateChannel::Stable, "0.3.0");
         assert!(none.is_none());
+    }
+
+    #[test]
+    fn pick_platform_asset_ignores_checksum_files() {
+        let assets = vec![
+            GhAsset {
+                name: "Burnrate_0.3.0_arm64.dmg.sha256".to_string(),
+                browser_download_url: "https://example.com/arm64.dmg.sha256".to_string(),
+            },
+            GhAsset {
+                name: "Burnrate_0.3.0_arm64.dmg".to_string(),
+                browser_download_url: "https://example.com/arm64.dmg".to_string(),
+            },
+            GhAsset {
+                name: "burnrate-0.3.0-linux-x86_64.tar.gz.sha256".to_string(),
+                browser_download_url: "https://example.com/linux.tar.gz.sha256".to_string(),
+            },
+            GhAsset {
+                name: "burnrate-0.3.0-linux-x86_64.tar.gz".to_string(),
+                browser_download_url: "https://example.com/linux.tar.gz".to_string(),
+            },
+        ];
+        let picked = pick_platform_asset(&assets).unwrap();
+        assert!(
+            !picked.ends_with(".sha256"),
+            "picked checksum asset: {picked}"
+        );
     }
 }

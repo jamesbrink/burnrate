@@ -134,9 +134,17 @@ pub(crate) fn segmented_control<T: Copy + PartialEq>(
         .corner_radius(CornerRadius::same(9))
         .inner_margin(Margin::same(3))
         .show(ui, |ui| {
+            let is_rtl = ui.layout().main_dir() == egui::Direction::RightToLeft;
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 2.0;
-                for &(value, label) in options {
+                // When placed inside Sides' right_to_left slot, iterate in reverse
+                // so the options still read naturally left-to-right on screen.
+                let iter: Vec<(T, &str)> = if is_rtl {
+                    options.iter().rev().copied().collect()
+                } else {
+                    options.to_vec()
+                };
+                for (value, label) in iter {
                     let selected = *current == value;
                     let fill = if selected {
                         palette.bg_segment_active

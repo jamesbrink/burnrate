@@ -191,17 +191,20 @@ impl AppConfig {
             {
                 continue;
             }
+            let dedup_by_provider = account.provider == ProviderKind::Nous
+                || account.provider == ProviderKind::Antigravity
+                || account.provider.is_local_harness();
             if let Some(existing) = self.accounts.iter_mut().find(|item| {
-                item.id == account.id
-                    || (account.provider == ProviderKind::Nous
-                        && item.provider == ProviderKind::Nous)
+                item.id == account.id || (dedup_by_provider && item.provider == account.provider)
             }) {
-                let account_changed =
-                    !existing.auto_detected || existing.credential_path != account.credential_path;
+                let email_fillable = existing.email.is_none() && account.email.is_some();
+                let account_changed = !existing.auto_detected
+                    || existing.credential_path != account.credential_path
+                    || email_fillable;
                 if account_changed {
                     existing.auto_detected = true;
                     existing.credential_path = account.credential_path.clone();
-                    if existing.email.is_none() && account.email.is_some() {
+                    if email_fillable {
                         existing.email = account.email.clone();
                     }
                     existing.updated_at = Utc::now();

@@ -72,7 +72,7 @@ fn main() {
     let mut viewport = ViewportBuilder::default()
         .with_title("Burnrate")
         .with_inner_size([1040.0, 720.0])
-        .with_min_inner_size([680.0, 480.0]);
+        .with_min_inner_size([820.0, 520.0]);
     if let Some(icon) = tray::load_window_icon() {
         viewport = viewport.with_icon(Arc::new(icon));
     }

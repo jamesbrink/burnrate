@@ -55,6 +55,7 @@ pub(crate) struct AccountEditorState {
     pub refresh_policy: RefreshPolicy,
     pub error: Option<String>,
     pub last_snapshot_error: Option<String>,
+    pub has_managed_cli_dir: bool,
     pub aws_profiles_cache: Vec<String>,
 }
 
@@ -79,6 +80,7 @@ impl AccountEditorState {
             refresh_policy: RefreshPolicy::Inherit,
             error: None,
             last_snapshot_error: None,
+            has_managed_cli_dir: false,
             aws_profiles_cache: aws::discover_aws_profiles(),
         }
     }
@@ -114,6 +116,7 @@ impl AccountEditorState {
             refresh_policy: acc.refresh_policy,
             error: None,
             last_snapshot_error,
+            has_managed_cli_dir: acc.config_dir.is_some(),
             aws_profiles_cache: aws::discover_aws_profiles(),
         }
     }
@@ -326,9 +329,14 @@ pub(crate) fn render_accounts(
                         });
                     },
                     |ui| {
+                        // Sides lays out right slot right-to-left, so add rightmost control first
+                        // to render visually left-to-right as: [↑] [↓] [✓] [Re-auth] [Edit] [Remove].
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 5.0;
                             if confirm_delete_id.as_deref() == Some(account.id.as_str()) {
+                                if widgets::subtle_button(ui, palette, "Keep", true).clicked() {
+                                    *confirm_delete_id = None;
+                                }
                                 if ui
                                     .button(
                                         RichText::new("Confirm Remove").color(palette.crit).small(),
@@ -338,40 +346,27 @@ pub(crate) fn render_accounts(
                                     *confirm_delete_id = None;
                                     action = Some(AccountsAction::RemoveAccount(account.id.clone()));
                                 }
-                                if widgets::subtle_button(ui, palette, "Keep", true).clicked() {
-                                    *confirm_delete_id = None;
-                                }
                             } else {
                                 if ui
-                                    .add_enabled(idx > 0, egui::Button::new("↑").small())
-                                    .on_hover_text("Move up")
+                                    .small_button(RichText::new("Remove").color(palette.crit))
                                     .clicked()
                                 {
-                                    let mut ids: Vec<String> =
-                                        accounts.iter().map(|a| a.id.clone()).collect();
-                                    ids.swap(idx, idx - 1);
-                                    action = Some(AccountsAction::ReorderAccounts(ids));
+                                    *confirm_delete_id = Some(account.id.clone());
                                 }
-                                if ui
-                                    .add_enabled(idx + 1 < total, egui::Button::new("↓").small())
-                                    .on_hover_text("Move down")
-                                    .clicked()
-                                {
-                                    let mut ids: Vec<String> =
-                                        accounts.iter().map(|a| a.id.clone()).collect();
-                                    ids.swap(idx, idx + 1);
-                                    action = Some(AccountsAction::ReorderAccounts(ids));
-                                }
-                                let mut enabled = account.enabled;
-                                if ui
-                                    .checkbox(&mut enabled, "")
-                                    .on_hover_text("Enable / Disable")
-                                    .changed()
-                                {
-                                    action = Some(AccountsAction::ToggleAccount {
-                                        id: account.id.clone(),
-                                        enabled,
-                                    });
+                                if widgets::subtle_button(ui, palette, "Edit", true).clicked() {
+                                    let snap_err = snapshots
+                                        .iter()
+                                        .find(|s| {
+                                            s.account_id == account.id
+                                                && matches!(
+                                                    s.status,
+                                                    crate::models::SnapshotStatus::Error
+                                                        | crate::models::SnapshotStatus::Stale
+                                                )
+                                        })
+                                        .and_then(|s| s.message.clone());
+                                    *editor =
+                                        Some(AccountEditorState::from_account(account, snap_err));
                                 }
                                 if account.can_reauth()
                                     && widgets::subtle_button(ui, palette, "Re-auth", true)
@@ -385,22 +380,36 @@ pub(crate) fn render_accounts(
                                         reauth_id: Some(account.id.clone()),
                                     });
                                 }
-                                if widgets::subtle_button(ui, palette, "Edit", true).clicked() {
-                                    let snap_err = snapshots
-                                        .iter()
-                                        .find(|s| {
-                                            s.account_id == account.id
-                                                && s.status == crate::models::SnapshotStatus::Error
-                                        })
-                                        .and_then(|s| s.message.clone());
-                                    *editor =
-                                        Some(AccountEditorState::from_account(account, snap_err));
+                                let mut enabled = account.enabled;
+                                if ui
+                                    .checkbox(&mut enabled, "")
+                                    .on_hover_text("Enable / Disable")
+                                    .changed()
+                                {
+                                    action = Some(AccountsAction::ToggleAccount {
+                                        id: account.id.clone(),
+                                        enabled,
+                                    });
                                 }
                                 if ui
-                                    .small_button(RichText::new("Remove").color(palette.crit))
+                                    .add_enabled(idx + 1 < total, egui::Button::new("↓").small())
+                                    .on_hover_text("Move down")
                                     .clicked()
                                 {
-                                    *confirm_delete_id = Some(account.id.clone());
+                                    let mut ids: Vec<String> =
+                                        accounts.iter().map(|a| a.id.clone()).collect();
+                                    ids.swap(idx, idx + 1);
+                                    action = Some(AccountsAction::ReorderAccounts(ids));
+                                }
+                                if ui
+                                    .add_enabled(idx > 0, egui::Button::new("↑").small())
+                                    .on_hover_text("Move up")
+                                    .clicked()
+                                {
+                                    let mut ids: Vec<String> =
+                                        accounts.iter().map(|a| a.id.clone()).collect();
+                                    ids.swap(idx, idx - 1);
+                                    action = Some(AccountsAction::ReorderAccounts(ids));
                                 }
                             }
                         });
@@ -447,6 +456,7 @@ pub(crate) fn render_accounts(
                         }
                         if let Some(ref edit_id) = state.editing_id
                             && state.provider.supports_browser_login()
+                            && state.has_managed_cli_dir
                         {
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
@@ -825,9 +835,20 @@ pub(super) fn render_editor_body(
                 && !state.new_cat_service.trim().is_empty()
             {
                 let label = state.new_cat_label.trim().to_string();
-                let id = label
+                let mut base_id = label
                     .to_ascii_lowercase()
-                    .replace(|c: char| !c.is_ascii_alphanumeric(), "-");
+                    .replace(|c: char| !c.is_ascii_alphanumeric(), "-")
+                    .trim_matches('-')
+                    .to_string();
+                if base_id.is_empty() {
+                    base_id = "category".to_string();
+                }
+                let mut id = base_id.clone();
+                let mut suffix = 2usize;
+                while state.aws_categories.iter().any(|c| c.id == id) {
+                    id = format!("{base_id}-{suffix}");
+                    suffix += 1;
+                }
                 state.aws_categories.push(AwsCategoryConfig {
                     id,
                     label,

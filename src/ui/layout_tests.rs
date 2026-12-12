@@ -708,6 +708,7 @@ fn dashboard_two_column_and_one_column_have_no_overlaps_or_overflow() {
         (1040.0, false, "dashboard-1040-light"),
         (820.0, true, "dashboard-820-dark"),
         (640.0, true, "dashboard-640-narrow-dark"),
+        (460.0, true, "dashboard-460-min-width-dark"),
     ] {
         let mut filter = DashboardFilter::All;
         let mut search = String::new();
@@ -962,6 +963,26 @@ fn accounts_view_and_editor_modal_have_no_overlaps_and_show_full_error() {
     assert_no_overlapping_text(&list_out, "accounts-list");
     assert_no_horizontal_overflow(&list_out, 1040.0, "accounts-list");
 
+    // Verify Accounts row buttons read naturally left-to-right: ↑ < ↓ < Re-auth < Edit < Remove
+    let atexts = collect_visible_text(&list_out);
+    let ax = |label: &str| {
+        atexts
+            .iter()
+            .find(|t| t.text == label)
+            .unwrap_or_else(|| panic!("missing accounts control {label:?}"))
+            .rect
+            .center()
+            .x
+    };
+    assert!(
+        ax("↑") < ax("↓") && ax("↓") < ax("Edit") && ax("Edit") < ax("Remove"),
+        "Accounts row actions must read left-to-right: ↑ ({:.1}) < ↓ ({:.1}) < Edit ({:.1}) < Remove ({:.1})",
+        ax("↑"),
+        ax("↓"),
+        ax("Edit"),
+        ax("Remove")
+    );
+
     // Edit modal body for errored Claude account must display full error details cleanly.
     let mut state =
         AccountEditorState::from_account(&accounts[1], Some(RAW_CLAUDE_OAUTH_ERROR.to_string()));
@@ -999,6 +1020,31 @@ fn insights_and_settings_views_have_no_overlaps_or_overflow() {
     });
     assert_no_overlapping_text(&settings_out, "settings-view");
     assert_no_horizontal_overflow(&settings_out, 1040.0, "settings-view");
+
+    // Verify visual left-to-right order of segmented controls inside Sides (never reversed by RTL)
+    let stexts = collect_visible_text(&settings_out);
+    let sx = |label: &str| {
+        stexts
+            .iter()
+            .find(|t| t.text == label)
+            .unwrap_or_else(|| panic!("missing settings label {label:?}"))
+            .rect
+            .center()
+            .x
+    };
+    assert!(
+        sx("System") < sx("Light") && sx("Light") < sx("Dark"),
+        "Settings Appearance options must read left-to-right: System ({:.1}) < Light ({:.1}) < Dark ({:.1})",
+        sx("System"),
+        sx("Light"),
+        sx("Dark")
+    );
+    assert!(
+        sx("Stable") < sx("Nightly"),
+        "Settings Update Channel options must read left-to-right: Stable ({:.1}) < Nightly ({:.1})",
+        sx("Stable"),
+        sx("Nightly")
+    );
 }
 
 #[test]

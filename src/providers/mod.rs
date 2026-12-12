@@ -51,6 +51,7 @@ pub(crate) struct ProviderClient {
     http: Client,
     cache: Arc<Mutex<HashMap<String, ProviderCacheEntry>>>,
     fetch_locks: Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
+    aws_fetch_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 #[derive(Clone)]
@@ -68,6 +69,7 @@ impl ProviderClient {
                 .expect("provider HTTP client should build"),
             cache: Arc::new(Mutex::new(HashMap::new())),
             fetch_locks: Arc::new(Mutex::new(HashMap::new())),
+            aws_fetch_lock: Arc::new(tokio::sync::Mutex::new(())),
         }
     }
 
@@ -75,6 +77,9 @@ impl ProviderClient {
         let mut cache = self.cache.lock().expect("provider cache lock");
         let prefix = cache_key_prefix(account);
         cache.retain(|key, _| !key.starts_with(&prefix));
+        if account.provider == ProviderKind::ClaudeCode {
+            claude::invalidate_cache(&account.id);
+        }
     }
 
     pub(crate) async fn refresh_account(
@@ -100,6 +105,14 @@ impl ProviderClient {
         if let Some(snapshot) = self.resolve_cached_or_manual(account, policy, store, mode, now) {
             return apply_thresholds(snapshot, settings);
         }
+
+        // Serialize billable AWS cap checks + Cost Explorer calls across all AWS accounts
+        // so concurrent fetches cannot overshoot the monthly request cap.
+        let _aws_guard = if account.provider == ProviderKind::Aws {
+            Some(self.aws_fetch_lock.lock().await)
+        } else {
+            None
+        };
 
         // Enforce the hard monthly AWS Cost Explorer request cap BEFORE making any AWS API call.
         if account.provider == ProviderKind::Aws && settings.aws_monthly_request_cap > 0 {
@@ -127,7 +140,9 @@ impl ProviderClient {
 
         let mut aws_billable_requests_made = 0u32;
         let result: Result<UsageSnapshot> = match account.provider {
-            ProviderKind::ClaudeCode => claude::fetch(&self.http, account).await,
+            ProviderKind::ClaudeCode => {
+                claude::fetch_with_force(&self.http, account, mode != FetchMode::Scheduled).await
+            }
             ProviderKind::Codex => codex::fetch(&self.http, account).await,
             ProviderKind::Antigravity => antigravity::fetch(account).await,
             ProviderKind::Copilot => copilot::fetch(&self.http, account).await,

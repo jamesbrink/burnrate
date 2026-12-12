@@ -142,6 +142,7 @@ pub(crate) async fn fetch(
     // for grouped results, so `parse_cost_page` sums the groups back into the
     // overall amount. Simple SERVICE categories can then be derived locally
     // instead of each generating another billable request.
+    let mut requests_made = 0u32;
     let overall = query_cost(
         &client,
         period.clone(),
@@ -150,12 +151,12 @@ pub(crate) async fn fetch(
             kind: AwsGroupByKind::Dimension,
             key: "SERVICE".to_string(),
         })),
+        &mut requests_made,
     )
     .await
     .context("AWS Cost Explorer GetCostAndUsage failed for all AWS spend")
-    .map_err(|err| AwsFetchError::after_cost_explorer(err, 1))?;
+    .map_err(|err| AwsFetchError::after_cost_explorer(err, requests_made.max(1)))?;
 
-    let mut requests_made = overall.pages as u32;
     let categories = enabled_categories(account);
     let mut category_results = Vec::new();
     for category in &categories {
@@ -166,11 +167,16 @@ pub(crate) async fn fetch(
         let filter = category_filter_expression(category)
             .map_err(|err| AwsFetchError::after_cost_explorer(err, requests_made))?;
         let group_by = group_definition(category.group_by.as_ref());
-        let result = query_cost(&client, period.clone(), filter, group_by)
-            .await
-            .with_context(|| format!("AWS Cost Explorer failed for category '{}'", category.label))
-            .map_err(|err| AwsFetchError::after_cost_explorer(err, requests_made + 1))?;
-        requests_made += result.pages as u32;
+        let result = query_cost(
+            &client,
+            period.clone(),
+            filter,
+            group_by,
+            &mut requests_made,
+        )
+        .await
+        .with_context(|| format!("AWS Cost Explorer failed for category '{}'", category.label))
+        .map_err(|err| AwsFetchError::after_cost_explorer(err, requests_made))?;
         category_results.push((category, result));
     }
 
@@ -319,6 +325,7 @@ async fn query_cost(
     period: DateInterval,
     filter: Option<Expression>,
     group_by: Option<GroupDefinition>,
+    requests_made: &mut u32,
 ) -> Result<CostQueryResult> {
     let mut next_page_token: Option<String> = None;
     let mut aggregate = CostQueryResult {
@@ -342,6 +349,9 @@ async fn query_cost(
             request = request.next_page_token(token);
         }
 
+        // Count every attempted Cost Explorer GetCostAndUsage page before awaiting
+        // so mid-pagination failures still accurately record billable pages.
+        *requests_made = requests_made.saturating_add(1);
         let page = request
             .send()
             .await

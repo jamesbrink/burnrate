@@ -84,6 +84,7 @@
           };
 
           linuxGuiInputs = lib.optionals pkgs.stdenv.isLinux [
+            pkgs.fontconfig
             pkgs.libxkbcommon
             pkgs.wayland
             pkgs.vulkan-loader

@@ -137,6 +137,18 @@ impl TrayHandle {
     pub(crate) fn update_summary(&self, summary: &TraySummary) {
         let _ = self.tray.set_tooltip(Some(summary.label.as_str()));
     }
+
+    pub(crate) fn anchor(&self) -> Option<TrayClickAnchor> {
+        let rect = self.tray.rect()?;
+        if rect.size.width > 0 && rect.size.height > 0 {
+            Some(TrayClickAnchor {
+                icon_center_x_px: rect.position.x + f64::from(rect.size.width) * 0.5,
+                icon_bottom_y_px: rect.position.y + f64::from(rect.size.height),
+            })
+        } else {
+            None
+        }
+    }
 }
 
 fn load_tray_icon() -> Result<Icon> {
@@ -301,6 +313,7 @@ pub(crate) fn configure_macos_cmd_q_hides_to_tray() -> bool {
         return false;
     };
     let q_key = NSString::from_str("q");
+    let empty_key = NSString::from_str("");
     let new_title = NSString::from_str("Close to Menu Bar");
     let count = app_submenu.numberOfItems();
     let mut patched = false;
@@ -310,6 +323,10 @@ pub(crate) fn configure_macos_cmd_q_hides_to_tray() -> bool {
             let is_cmd_q = item.keyEquivalent().isEqualToString(&q_key);
             if is_terminate || is_cmd_q {
                 item.setTitle(&new_title);
+                // Clear AppKit's ⌘Q shortcut so Cmd+Q flows to egui without
+                // beeping on the borderless HUD window, and retarget clicks
+                // on the menu item to performClose: instead of terminate:.
+                item.setKeyEquivalent(&empty_key);
                 unsafe {
                     item.setAction(Some(sel!(performClose:)));
                     item.setTarget(None);
@@ -347,13 +364,15 @@ fn compute_clamped_hud_pos(
     egui::Pos2::new(x, y)
 }
 
-/// Computes the multi-monitor-aware logical `(top_left_pos, max_usable_height)`
-/// for the menu-bar HUD popover.
+/// Computes the multi-monitor-aware egui-point `(top_left_pos, max_usable_height)`
+/// for the menu-bar HUD popover. Divides OS logical coordinates by `zoom_factor`
+/// because `egui-winit` multiplies `ViewportBuilder::position` by `zoom_factor`.
 #[cfg(target_os = "macos")]
 pub(crate) fn compute_hud_placement(
     anchor: Option<TrayClickAnchor>,
     hud_width: f32,
     _fallback_ppp: f32,
+    zoom_factor: f32,
 ) -> (Option<egui::Pos2>, f32) {
     use objc2::MainThreadMarker;
     use objc2_app_kit::{NSEvent, NSScreen};
@@ -369,16 +388,27 @@ pub(crate) fn compute_hud_placement(
     };
     let primary_h = primary.frame().size.height;
     let mouse = NSEvent::mouseLocation();
+    let zoom = zoom_factor.max(0.5);
+    let hud_width_pt = hud_width * zoom;
 
-    // Find the exact monitor containing the mouse cursor (works on any multi-monitor layout).
-    let target_screen = screens
-        .iter()
-        .find(|screen| {
-            let f = screen.frame();
-            mouse.x >= f.origin.x
-                && mouse.x <= f.origin.x + f.size.width
-                && mouse.y >= f.origin.y
-                && mouse.y <= f.origin.y + f.size.height
+    // Prefer the screen matching the tray icon anchor when available, else the mouse screen.
+    let target_screen = anchor
+        .and_then(|a| {
+            screens.iter().find(|screen| {
+                let f = screen.frame();
+                let s = screen.backingScaleFactor().max(1.0);
+                let ax = a.icon_center_x_px / s;
+                ax >= f.origin.x - 8.0 && ax <= f.origin.x + f.size.width + 8.0
+            })
+        })
+        .or_else(|| {
+            screens.iter().find(|screen| {
+                let f = screen.frame();
+                mouse.x >= f.origin.x
+                    && mouse.x <= f.origin.x + f.size.width
+                    && mouse.y >= f.origin.y
+                    && mouse.y <= f.origin.y + f.size.height
+            })
         })
         .or_else(|| NSScreen::mainScreen(mtm))
         .unwrap_or(primary);
@@ -392,7 +422,7 @@ pub(crate) fn compute_hud_placement(
     // Cocoa Y increases upward from primary screen's bottom-left; convert the
     // screen's usable top edge (right below that monitor's menu bar) to top-down coords.
     let vis_top = (primary_h - (vis.origin.y + vis.size.height)) as f32;
-    let max_usable_h = ((vis.size.height as f32) - 16.0).clamp(240.0, DEFAULT_MAX_H);
+    let max_usable_h = (((vis.size.height as f32) - 16.0) / zoom).clamp(240.0, DEFAULT_MAX_H);
 
     // Prefer exact tray icon center X when it maps onto this screen, else logical mouse X.
     let screen_left = full.origin.x as f32;
@@ -402,8 +432,11 @@ pub(crate) fn compute_hud_placement(
         .filter(|&x| x >= screen_left - 8.0 && x <= screen_right + 8.0)
         .unwrap_or(mouse.x as f32);
 
-    let pos = compute_clamped_hud_pos(center_x, hud_width, vis_left, vis_right, vis_top);
-    (Some(pos), max_usable_h)
+    let pos_pt = compute_clamped_hud_pos(center_x, hud_width_pt, vis_left, vis_right, vis_top);
+    (
+        Some(egui::Pos2::new(pos_pt.x / zoom, pos_pt.y / zoom)),
+        max_usable_h,
+    )
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -411,13 +444,20 @@ pub(crate) fn compute_hud_placement(
     anchor: Option<TrayClickAnchor>,
     hud_width: f32,
     fallback_ppp: f32,
+    zoom_factor: f32,
 ) -> (Option<egui::Pos2>, f32) {
     const DEFAULT_MAX_H: f32 = 740.0;
     let ppp = fallback_ppp.max(1.0);
-    let pos = anchor.map(|a| {
-        let lx = (a.icon_center_x_px as f32 / ppp) - hud_width * 0.5;
+    let zoom = zoom_factor.max(0.5);
+    let pos = anchor.and_then(|a| {
+        // Wayland compositors commonly report (0, 0) for StatusNotifierItem Activate;
+        // let the window manager place the HUD instead of shoving it half off-screen left.
+        if a.icon_center_x_px.abs() < 1.0 && a.icon_bottom_y_px.abs() < 1.0 {
+            return None;
+        }
+        let lx = ((a.icon_center_x_px as f32 / ppp) - hud_width * 0.5).max(8.0);
         let ly = (a.icon_bottom_y_px as f32 / ppp) + 4.0;
-        egui::Pos2::new(lx, ly)
+        Some(egui::Pos2::new(lx / zoom, ly / zoom))
     });
     (pos, DEFAULT_MAX_H)
 }
