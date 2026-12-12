@@ -1,6 +1,6 @@
 //! Accounts management view, Add/Edit account modal, and interactive Login / Device-Auth modal.
 
-use egui::{ComboBox, RichText, ScrollArea, Ui};
+use egui::{ComboBox, RichText, ScrollArea, Ui, containers::Sides};
 
 use crate::{
     models::{
@@ -194,37 +194,45 @@ pub(crate) fn render_accounts(
 ) -> Option<AccountsAction> {
     let mut action = None;
 
-    ui.horizontal(|ui| {
-        ui.vertical(|ui| {
-            ui.spacing_mut().item_spacing.y = 2.0;
-            ui.label(RichText::new("Accounts").size(22.0).strong().color(palette.fg));
-            ui.label(
-                RichText::new(
-                    "Manage multi-account sign-ins, API keys, device auth, local harnesses, and per-account refresh policies",
-                )
-                .size(12.0)
-                .color(palette.fg_soft),
-            );
-        });
+    Sides::new().shrink_left().show(
+        ui,
+        |ui| {
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 2.0;
+                ui.label(
+                    RichText::new("Accounts")
+                        .size(23.0)
+                        .strong()
+                        .color(palette.fg),
+                );
+                ui.label(
+                    RichText::new(
+                        "Manage multi-account sign-ins, API keys, device auth, local harnesses, and per-account refresh policies",
+                    )
+                    .size(12.0)
+                    .color(palette.fg_soft),
+                );
+            });
+        },
+        |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 7.0;
+                if widgets::primary_button(ui, palette, "+ Add Account").clicked() {
+                    *editor = Some(AccountEditorState::new_blank());
+                }
+                if widgets::subtle_button(ui, palette, "Detect Local", !busy).clicked() {
+                    action = Some(AccountsAction::DetectAccounts);
+                }
+            });
+        },
+    );
 
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if ui.button("+ Add Account").clicked() {
-                *editor = Some(AccountEditorState::new_blank());
-            }
-            if ui
-                .add_enabled(!busy, egui::Button::new("Detect Local"))
-                .clicked()
-            {
-                action = Some(AccountsAction::DetectAccounts);
-            }
-        });
-    });
+    ui.add_space(14.0);
 
-    ui.add_space(10.0);
-
-    ScrollArea::vertical().show(ui, |ui| {
+    ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
         if accounts.is_empty() {
             widgets::card_frame(palette).show(ui, |ui| {
+                ui.set_width(ui.available_width());
                 ui.label(
                     RichText::new(
                         "No accounts configured yet. Click Detect Local to discover installed harnesses, or + Add Account.",
@@ -240,119 +248,137 @@ pub(crate) fn render_accounts(
         for (idx, account) in accounts.iter().enumerate() {
             widgets::card_frame(palette).show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.horizontal(|ui| {
-                    widgets::provider_badge(ui, account.provider, false);
-                    ui.vertical(|ui| {
-                        ui.spacing_mut().item_spacing.y = 1.0;
+                Sides::new().shrink_left().show(
+                    ui,
+                    |ui| {
                         ui.horizontal(|ui| {
-                            ui.label(
-                                RichText::new(&account.label)
-                                    .size(14.0)
-                                    .strong()
-                                    .color(palette.fg),
-                            );
-                            if account.auto_detected {
-                                ui.label(
-                                    RichText::new("Auto")
-                                        .size(10.5)
-                                        .color(palette.accent),
+                            ui.spacing_mut().item_spacing.x = 10.0;
+                            widgets::provider_badge(ui, account.provider, false);
+                            ui.vertical(|ui| {
+                                ui.spacing_mut().item_spacing.y = 2.0;
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                    ui.label(
+                                        RichText::new(&account.label)
+                                            .size(14.0)
+                                            .strong()
+                                            .color(palette.fg),
+                                    );
+                                    if account.auto_detected {
+                                        ui.label(
+                                            RichText::new("Auto")
+                                                .size(10.5)
+                                                .strong()
+                                                .color(palette.accent),
+                                        );
+                                    }
+                                    if account.provider.is_billable() {
+                                        ui.label(
+                                            RichText::new("Billable")
+                                                .size(10.5)
+                                                .strong()
+                                                .color(palette.warn),
+                                        );
+                                    }
+                                });
+                                let mut meta = vec![account.provider.display_name().to_string()];
+                                if let Some(email) = &account.email {
+                                    meta.push(email.clone());
+                                }
+                                meta.push(format!("Refresh: {}", account.refresh_policy.label()));
+                                if let Some(profile) = &account.aws_profile {
+                                    meta.push(format!("Profile: {profile}"));
+                                }
+                                if account.has_secret {
+                                    meta.push(match account.secret_storage {
+                                        SecretStorageMode::Keyring => "Keyring vault".to_string(),
+                                        SecretStorageMode::Plaintext => "Plaintext".to_string(),
+                                    });
+                                }
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(meta.join(" · "))
+                                            .size(11.5)
+                                            .color(palette.fg_soft),
+                                    )
+                                    .truncate(),
                                 );
-                            }
-                            if account.provider.is_billable() {
-                                ui.label(
-                                    RichText::new("Billable")
-                                        .size(10.5)
-                                        .color(palette.warn),
-                                );
+                            });
+                        });
+                    },
+                    |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 5.0;
+                            if confirm_delete_id.as_deref() == Some(account.id.as_str()) {
+                                if ui
+                                    .button(
+                                        RichText::new("Confirm Remove").color(palette.crit).small(),
+                                    )
+                                    .clicked()
+                                {
+                                    *confirm_delete_id = None;
+                                    action = Some(AccountsAction::RemoveAccount(account.id.clone()));
+                                }
+                                if widgets::subtle_button(ui, palette, "Keep", true).clicked() {
+                                    *confirm_delete_id = None;
+                                }
+                            } else {
+                                if ui
+                                    .add_enabled(idx > 0, egui::Button::new("↑").small())
+                                    .on_hover_text("Move up")
+                                    .clicked()
+                                {
+                                    let mut ids: Vec<String> =
+                                        accounts.iter().map(|a| a.id.clone()).collect();
+                                    ids.swap(idx, idx - 1);
+                                    action = Some(AccountsAction::ReorderAccounts(ids));
+                                }
+                                if ui
+                                    .add_enabled(idx + 1 < total, egui::Button::new("↓").small())
+                                    .on_hover_text("Move down")
+                                    .clicked()
+                                {
+                                    let mut ids: Vec<String> =
+                                        accounts.iter().map(|a| a.id.clone()).collect();
+                                    ids.swap(idx, idx + 1);
+                                    action = Some(AccountsAction::ReorderAccounts(ids));
+                                }
+                                let mut enabled = account.enabled;
+                                if ui
+                                    .checkbox(&mut enabled, "")
+                                    .on_hover_text("Enable / Disable")
+                                    .changed()
+                                {
+                                    action = Some(AccountsAction::ToggleAccount {
+                                        id: account.id.clone(),
+                                        enabled,
+                                    });
+                                }
+                                if account.can_reauth()
+                                    && widgets::subtle_button(ui, palette, "Re-auth", true)
+                                        .on_hover_text("Re-authenticate in place via provider CLI")
+                                        .clicked()
+                                {
+                                    action = Some(AccountsAction::StartLogin {
+                                        provider: account.provider,
+                                        method: LoginMethod::Browser,
+                                        label: account.label.clone(),
+                                        reauth_id: Some(account.id.clone()),
+                                    });
+                                }
+                                if widgets::subtle_button(ui, palette, "Edit", true).clicked() {
+                                    *editor = Some(AccountEditorState::from_account(account));
+                                }
+                                if ui
+                                    .small_button(RichText::new("Remove").color(palette.crit))
+                                    .clicked()
+                                {
+                                    *confirm_delete_id = Some(account.id.clone());
+                                }
                             }
                         });
-                        let mut meta = vec![account.provider.display_name().to_string()];
-                        if let Some(email) = &account.email {
-                            meta.push(email.clone());
-                        }
-                        meta.push(format!("Refresh: {}", account.refresh_policy.label()));
-                        if let Some(profile) = &account.aws_profile {
-                            meta.push(format!("Profile: {profile}"));
-                        }
-                        if account.has_secret {
-                            meta.push(match account.secret_storage {
-                                SecretStorageMode::Keyring => "Keyring secret".to_string(),
-                                SecretStorageMode::Plaintext => "Plaintext secret".to_string(),
-                            });
-                        }
-                        ui.label(
-                            RichText::new(meta.join(" · "))
-                                .size(11.5)
-                                .color(palette.fg_soft),
-                        );
-                    });
-
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if confirm_delete_id.as_deref() == Some(account.id.as_str()) {
-                            if ui.small_button("Keep").clicked() {
-                                *confirm_delete_id = None;
-                            }
-                            if ui
-                                .button(RichText::new("Confirm Remove").color(palette.crit).small())
-                                .clicked()
-                            {
-                                *confirm_delete_id = None;
-                                action = Some(AccountsAction::RemoveAccount(account.id.clone()));
-                            }
-                        } else {
-                            if ui
-                                .small_button(RichText::new("Remove").color(palette.crit))
-                                .clicked()
-                            {
-                                *confirm_delete_id = Some(account.id.clone());
-                            }
-                            if ui.small_button("Edit").clicked() {
-                                *editor = Some(AccountEditorState::from_account(account));
-                            }
-                            if account.can_reauth()
-                                && ui
-                                    .small_button("Re-auth")
-                                    .on_hover_text("Re-authenticate in place via provider CLI")
-                                    .clicked()
-                            {
-                                action = Some(AccountsAction::StartLogin {
-                                    provider: account.provider,
-                                    method: LoginMethod::Browser,
-                                    label: account.label.clone(),
-                                    reauth_id: Some(account.id.clone()),
-                                });
-                            }
-                            let mut enabled = account.enabled;
-                            if ui.checkbox(&mut enabled, "").on_hover_text("Enable / Disable").changed()
-                            {
-                                action = Some(AccountsAction::ToggleAccount {
-                                    id: account.id.clone(),
-                                    enabled,
-                                });
-                            }
-                            if ui
-                                .add_enabled(idx + 1 < total, egui::Button::new("↓").small())
-                                .on_hover_text("Move down")
-                                .clicked()
-                            {
-                                let mut ids: Vec<String> =
-                                    accounts.iter().map(|a| a.id.clone()).collect();
-                                ids.swap(idx, idx + 1);
-                                action = Some(AccountsAction::ReorderAccounts(ids));
-                            }
-                            if ui
-                                .add_enabled(idx > 0, egui::Button::new("↑").small())
-                                .on_hover_text("Move up")
-                                .clicked()
-                            {
-                                let mut ids: Vec<String> =
-                                    accounts.iter().map(|a| a.id.clone()).collect();
-                                ids.swap(idx, idx - 1);
-                                action = Some(AccountsAction::ReorderAccounts(ids));
-                            }
-                        }
-                    });
-                });
+                    },
+                );
             });
         }
     });

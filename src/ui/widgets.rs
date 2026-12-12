@@ -1,8 +1,8 @@
-//! Custom reusable egui widgets (badges, status pills, quota meters, sparklines, bar charts).
+//! Modern macOS-inspired reusable egui widgets with rock-solid non-overlapping layouts.
 
 use egui::{
-    Align2, Color32, CornerRadius, FontId, Frame, Margin, Pos2, Rect, RichText, Sense, Stroke, Ui,
-    Vec2,
+    Align, Align2, Color32, CornerRadius, FontId, Frame, Layout, Margin, Pos2, Rect, Response,
+    RichText, Sense, Stroke, Ui, Vec2, containers::Sides,
 };
 
 use crate::models::{LocalDailyUsage, ProviderKind, SnapshotStatus, UsageBucketSnapshot};
@@ -16,43 +16,72 @@ pub(crate) fn card_frame(palette: Palette) -> Frame {
     Frame::NONE
         .fill(palette.bg_card)
         .stroke(Stroke::new(1.0, palette.border))
-        .corner_radius(CornerRadius::same(11))
-        .inner_margin(Margin::same(12))
+        .corner_radius(CornerRadius::same(12))
+        .shadow(palette.card_shadow)
+        .inner_margin(Margin::same(15))
 }
 
 pub(crate) fn compact_card_frame(palette: Palette) -> Frame {
     Frame::NONE
         .fill(palette.bg_card)
         .stroke(Stroke::new(1.0, palette.border))
-        .corner_radius(CornerRadius::same(9))
-        .inner_margin(Margin::symmetric(10, 9))
+        .corner_radius(CornerRadius::same(10))
+        .shadow(palette.card_shadow)
+        .inner_margin(Margin::symmetric(12, 10))
 }
 
+pub(crate) fn primary_button(ui: &mut Ui, palette: Palette, text: &str) -> Response {
+    ui.add(
+        egui::Button::new(
+            RichText::new(text)
+                .size(12.5)
+                .strong()
+                .color(palette.accent_fg),
+        )
+        .fill(palette.accent)
+        .stroke(Stroke::NONE)
+        .corner_radius(CornerRadius::same(8)),
+    )
+}
+
+pub(crate) fn subtle_button(ui: &mut Ui, palette: Palette, text: &str, enabled: bool) -> Response {
+    ui.add_enabled(
+        enabled,
+        egui::Button::new(RichText::new(text).size(12.0).color(palette.fg))
+            .fill(palette.bg_elevated)
+            .stroke(Stroke::new(1.0, palette.border))
+            .corner_radius(CornerRadius::same(7)),
+    )
+}
+
+/// Crisp macOS-style rounded-square provider icon badge.
 pub(crate) fn provider_badge(ui: &mut Ui, provider: ProviderKind, compact: bool) {
     let accent = provider_accent(provider);
-    let bg = Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 34);
-    let stroke = Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 110);
-    let size = if compact { 10.5 } else { 11.0 };
-    let pad = if compact {
-        Margin::symmetric(5, 2)
-    } else {
-        Margin::symmetric(6, 3)
-    };
-    Frame::NONE
-        .fill(bg)
-        .stroke(Stroke::new(1.0, stroke))
-        .corner_radius(CornerRadius::same(6))
-        .inner_margin(pad)
-        .show(ui, |ui| {
-            ui.label(
-                RichText::new(provider.short_badge())
-                    .size(size)
-                    .strong()
-                    .color(accent),
-            );
-        });
+    let bg = Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 30);
+    let border = Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 85);
+    let dim = if compact { 26.0 } else { 32.0 };
+    let font_size = if compact { 10.0 } else { 11.0 };
+
+    let (rect, _) = ui.allocate_exact_size(Vec2::splat(dim), Sense::hover());
+    let radius = CornerRadius::same(if compact { 7 } else { 9 });
+    let painter = ui.painter();
+    painter.rect_filled(rect, radius, bg);
+    painter.rect_stroke(
+        rect,
+        radius,
+        Stroke::new(1.0, border),
+        egui::StrokeKind::Inside,
+    );
+    painter.text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        provider.short_badge(),
+        FontId::proportional(font_size),
+        accent,
+    );
 }
 
+/// Always renders `• Status` left-to-right regardless of parent layout direction.
 pub(crate) fn status_pill(ui: &mut Ui, palette: Palette, status: SnapshotStatus, short: bool) {
     let (fg, bg) = palette.status_colors(status);
     let text = if short {
@@ -64,12 +93,12 @@ pub(crate) fn status_pill(ui: &mut Ui, palette: Palette, status: SnapshotStatus,
         .fill(bg)
         .stroke(Stroke::new(
             1.0,
-            Color32::from_rgba_unmultiplied(fg.r(), fg.g(), fg.b(), 80),
+            Color32::from_rgba_unmultiplied(fg.r(), fg.g(), fg.b(), 65),
         ))
         .corner_radius(CornerRadius::same(99))
-        .inner_margin(Margin::symmetric(7, 2))
+        .inner_margin(Margin::symmetric(8, 3))
         .show(ui, |ui| {
-            ui.horizontal(|ui| {
+            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 5.0;
                 let (dot_rect, _) = ui.allocate_exact_size(Vec2::splat(6.0), Sense::hover());
                 ui.painter().circle_filled(dot_rect.center(), 3.0, fg);
@@ -78,6 +107,67 @@ pub(crate) fn status_pill(ui: &mut Ui, palette: Palette, status: SnapshotStatus,
         });
 }
 
+/// Clean macOS-style segmented control pill group.
+pub(crate) fn segmented_control<T: Copy + PartialEq>(
+    ui: &mut Ui,
+    palette: Palette,
+    current: &mut T,
+    options: &[(T, &str)],
+    compact: bool,
+) -> bool {
+    let mut changed = false;
+    Frame::NONE
+        .fill(palette.bg_segment)
+        .corner_radius(CornerRadius::same(9))
+        .inner_margin(Margin::same(3))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 2.0;
+                for &(value, label) in options {
+                    let selected = *current == value;
+                    let fill = if selected {
+                        palette.bg_segment_active
+                    } else {
+                        Color32::TRANSPARENT
+                    };
+                    let stroke = if selected {
+                        Stroke::new(1.0, palette.border_subtle)
+                    } else {
+                        Stroke::NONE
+                    };
+                    let fg = if selected {
+                        palette.fg
+                    } else {
+                        palette.fg_soft
+                    };
+                    let pad = if compact {
+                        Vec2::new(7.0, 3.0)
+                    } else {
+                        Vec2::new(10.0, 4.5)
+                    };
+                    let text = RichText::new(label)
+                        .size(if compact { 11.0 } else { 12.0 })
+                        .color(fg);
+                    let text = if selected { text.strong() } else { text };
+                    let btn = egui::Button::new(text)
+                        .fill(fill)
+                        .stroke(stroke)
+                        .corner_radius(CornerRadius::same(7));
+                    let resp = ui.scope(|ui| {
+                        ui.spacing_mut().button_padding = pad;
+                        ui.add(btn)
+                    });
+                    if resp.inner.clicked() && !selected {
+                        *current = value;
+                        changed = true;
+                    }
+                }
+            });
+        });
+    changed
+}
+
+/// Full-width non-overlapping quota bucket row (label left, value right, smooth progress bar below).
 pub(crate) fn quota_bucket_row(
     ui: &mut Ui,
     palette: Palette,
@@ -85,26 +175,35 @@ pub(crate) fn quota_bucket_row(
     compact: bool,
 ) {
     let (status_fg, _) = palette.status_colors(bucket.status);
+    let label_size = if compact { 11.5 } else { 12.5 };
+
     ui.vertical(|ui| {
-        ui.spacing_mut().item_spacing.y = if compact { 3.0 } else { 4.0 };
-        ui.horizontal(|ui| {
-            ui.label(
-                RichText::new(&bucket.label)
-                    .size(if compact { 12.0 } else { 12.5 })
-                    .color(palette.fg_soft),
-            );
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        ui.spacing_mut().item_spacing.y = if compact { 4.0 } else { 5.0 };
+
+        Sides::new().shrink_left().show(
+            ui,
+            |ui| {
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(&bucket.label)
+                            .size(label_size)
+                            .color(palette.fg_soft),
+                    )
+                    .truncate(),
+                );
+            },
+            |ui| {
                 ui.label(
                     RichText::new(format::format_bucket_value(bucket))
-                        .size(if compact { 12.0 } else { 12.5 })
+                        .size(label_size)
                         .strong()
                         .color(palette.fg),
                 );
-            });
-        });
+            },
+        );
 
         if let Some(fraction) = format::bucket_bar_fraction(bucket) {
-            let height = if compact { 5.0 } else { 6.5 };
+            let height = if compact { 5.0 } else { 6.0 };
             let desired = Vec2::new(ui.available_width().max(40.0), height);
             let (rect, response) = ui.allocate_exact_size(desired, Sense::hover());
             let radius = CornerRadius::same((height * 0.5) as u8);
@@ -129,6 +228,7 @@ pub(crate) fn quota_bucket_row(
     });
 }
 
+/// Full-width KPI summary card designed to sit inside an equal-width column grid.
 pub(crate) fn kpi_card(
     ui: &mut Ui,
     palette: Palette,
@@ -138,12 +238,20 @@ pub(crate) fn kpi_card(
     accent: Color32,
 ) {
     card_frame(palette).show(ui, |ui| {
-        ui.set_min_width(140.0);
+        ui.set_width(ui.available_width());
         ui.vertical(|ui| {
-            ui.spacing_mut().item_spacing.y = 3.0;
-            ui.label(RichText::new(title).size(11.5).color(palette.fg_soft));
-            ui.label(RichText::new(value).size(20.0).strong().color(accent));
-            ui.label(RichText::new(subtitle).size(11.0).color(palette.fg_faint));
+            ui.spacing_mut().item_spacing.y = 4.0;
+            ui.label(
+                RichText::new(title)
+                    .size(11.5)
+                    .strong()
+                    .color(palette.fg_soft),
+            );
+            ui.label(RichText::new(value).size(22.0).strong().color(accent));
+            ui.add(
+                egui::Label::new(RichText::new(subtitle).size(11.0).color(palette.fg_faint))
+                    .truncate(),
+            );
         });
     });
 }
@@ -167,8 +275,7 @@ pub(crate) fn sparkline(
         .fold(0.0_f64, f64::max)
         .max(0.01);
 
-    let pad = 2.0;
-    let inner = rect.shrink(pad);
+    let inner = rect.shrink(2.0);
     let n = daily.len();
     let step_x = if n > 1 {
         inner.width() / (n - 1) as f32
@@ -229,7 +336,7 @@ pub(crate) fn daily_bar_chart(
     let (rect, response) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
     let painter = ui.painter();
 
-    painter.rect_filled(rect, CornerRadius::same(8), palette.bg_elevated);
+    painter.rect_filled(rect, CornerRadius::same(10), palette.bg_elevated);
     if daily.is_empty() {
         painter.text(
             rect.center(),
@@ -242,8 +349,8 @@ pub(crate) fn daily_bar_chart(
     }
 
     let chart = Rect::from_min_max(
-        Pos2::new(rect.left() + 10.0, rect.top() + 10.0),
-        Pos2::new(rect.right() - 10.0, rect.bottom() - 22.0),
+        Pos2::new(rect.left() + 12.0, rect.top() + 12.0),
+        Pos2::new(rect.right() - 12.0, rect.bottom() - 24.0),
     );
     let max_val = daily
         .iter()
@@ -253,7 +360,7 @@ pub(crate) fn daily_bar_chart(
 
     let count = daily.len();
     let slot_w = chart.width() / count as f32;
-    let bar_w = (slot_w * 0.65).clamp(4.0, 28.0);
+    let bar_w = (slot_w * 0.62).clamp(4.0, 28.0);
     let hover_pos = response.hover_pos();
     let mut hovered_item: Option<&LocalDailyUsage> = None;
 
@@ -270,9 +377,8 @@ pub(crate) fn daily_bar_chart(
             hovered_item = Some(item);
         }
         let color = if is_hovered { palette.ember } else { accent };
-        painter.rect_filled(bar_rect, CornerRadius::same(3), color);
+        painter.rect_filled(bar_rect, CornerRadius::same(4), color);
 
-        // Date labels on first, middle, and last bar.
         if i == 0 || i + 1 == count || (count >= 6 && i == count / 2) {
             let short_date = item.date.get(5..).unwrap_or(&item.date);
             painter.text(

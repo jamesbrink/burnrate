@@ -5,13 +5,33 @@ use chrono::{DateTime, Utc};
 use crate::models::{ProviderKind, UsageBucketSnapshot, UsageSnapshot};
 
 pub(crate) fn format_usd(amount: f64) -> String {
-    if amount.abs() >= 1000.0 {
-        format!("${:.0}", amount)
-    } else if amount.abs() >= 100.0 {
-        format!("${:.1}", amount)
+    let neg = amount < 0.0;
+    let abs = amount.abs();
+    let formatted = if abs >= 1_000.0 {
+        format_with_commas(abs.round() as u64)
+    } else if abs >= 100.0 {
+        format!("{abs:.1}")
     } else {
-        format!("${:.2}", amount)
+        format!("{abs:.2}")
+    };
+    if neg {
+        format!("-${formatted}")
+    } else {
+        format!("${formatted}")
     }
+}
+
+fn format_with_commas(n: u64) -> String {
+    let s = n.to_string();
+    let bytes = s.as_bytes();
+    let mut out = String::with_capacity(s.len() + s.len() / 3);
+    for (i, &b) in bytes.iter().enumerate() {
+        if i > 0 && (bytes.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(b as char);
+    }
+    out
 }
 
 pub(crate) fn format_tokens(tokens: i64) -> String {
@@ -44,14 +64,15 @@ pub(crate) fn format_bucket_value(bucket: &UsageBucketSnapshot) -> String {
             (None, Some(remaining)) if bucket.used <= 0.0 => format_usd(remaining),
             _ => format_usd(bucket.used),
         },
+        "USD/hr" => format!("{}/hr", format_usd(bucket.used)),
         "requests" => match bucket.limit {
             Some(limit) if limit > 0.0 => format!("{:.0} / {:.0} req", bucket.used, limit),
             _ => format!("{:.0} req", bucket.used),
         },
         "credits" => match (bucket.limit, bucket.remaining) {
             (Some(limit), Some(rem)) if limit > 0.0 => format!("{rem:.0} / {limit:.0} cr"),
-            (_, Some(rem)) => format!("{rem:.0} credits"),
-            _ => format!("{:.0} credits", bucket.used),
+            (_, Some(rem)) => format!("{rem:.0} cr"),
+            _ => format!("{:.0} cr", bucket.used),
         },
         _ => match (bucket.limit, bucket.remaining) {
             (Some(limit), Some(rem)) if limit > 0.0 => format!("{rem:.1} / {limit:.1} {unit}"),
@@ -83,17 +104,17 @@ pub(crate) fn format_reset(reset_at: Option<DateTime<Utc>>) -> Option<String> {
     let delta = target.signed_duration_since(Utc::now());
     let secs = delta.num_seconds();
     if secs <= 0 {
-        return Some("resets soon".to_string());
+        return Some("Resets soon".to_string());
     }
     let days = secs / 86_400;
     let hours = (secs % 86_400) / 3_600;
     let mins = (secs % 3_600) / 60;
     if days > 0 {
-        Some(format!("resets in {days}d {hours}h"))
+        Some(format!("Resets in {days}d {hours}h"))
     } else if hours > 0 {
-        Some(format!("resets in {hours}h {mins:02}m"))
+        Some(format!("Resets in {hours}h {mins:02}m"))
     } else {
-        Some(format!("resets in {mins}m"))
+        Some(format!("Resets in {mins}m"))
     }
 }
 
@@ -133,7 +154,8 @@ mod tests {
     fn formats_tokens_and_usd_cleanly() {
         assert_eq!(format_usd(0.0), "$0.00");
         assert_eq!(format_usd(12.345), "$12.35");
-        assert_eq!(format_usd(1250.4), "$1250");
+        assert_eq!(format_usd(1250.4), "$1,250");
+        assert_eq!(format_usd(53478.0), "$53,478");
         assert_eq!(format_tokens(950), "950");
         assert_eq!(format_tokens(12_500), "12.5K");
         assert_eq!(format_tokens(4_200_000), "4.2M");

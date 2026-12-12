@@ -108,6 +108,7 @@ pub(crate) struct BurnrateApp {
     last_background_tick: Instant,
     last_insights_tick: Instant,
     applied_dark_mode: Option<bool>,
+    applied_theme_pref: Option<crate::models::ThemePreference>,
 }
 
 impl BurnrateApp {
@@ -182,6 +183,7 @@ impl BurnrateApp {
             last_background_tick: Instant::now(),
             last_insights_tick: Instant::now(),
             applied_dark_mode: None,
+            applied_theme_pref: None,
         };
 
         // Kick off initial scheduled refresh (respects AWS ManualOnly default!) + detached insights + update check.
@@ -618,6 +620,10 @@ impl eframe::App for BurnrateApp {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        if self.applied_theme_pref != Some(self.settings.theme) {
+            theme::sync_window_theme(&ctx, self.settings.theme);
+            self.applied_theme_pref = Some(self.settings.theme);
+        }
         let palette = theme::resolve_palette(&ctx, self.settings.theme);
         if self.applied_dark_mode != Some(palette.is_dark) {
             theme::apply_theme(&ctx, palette);
@@ -646,42 +652,44 @@ impl eframe::App for BurnrateApp {
             self.active_tab = NavTab::Settings;
         }
 
-        // Left navigation sidebar
+        // Left navigation sidebar (modern macOS sidebar aesthetic)
         let critical_count = self
             .snapshots
             .iter()
             .filter(|s| matches!(s.status, SnapshotStatus::Exhausted | SnapshotStatus::Error))
             .count();
 
+        let mut quick_theme_change: Option<crate::models::ThemePreference> = None;
+
         egui::Panel::left("burnrate_sidebar")
             .resizable(false)
-            .exact_size(196.0)
+            .exact_size(214.0)
             .frame(
                 Frame::NONE
                     .fill(palette.bg_sidebar)
                     .stroke(Stroke::new(1.0, palette.border))
-                    .inner_margin(Margin::symmetric(12, 14)),
+                    .inner_margin(Margin::symmetric(14, 16)),
             )
             .show(ui, |ui| {
                 // Brand header
                 ui.horizontal(|ui| {
-                    Frame::NONE
-                        .fill(palette.ember)
-                        .corner_radius(CornerRadius::same(7))
-                        .inner_margin(Margin::symmetric(6, 3))
-                        .show(ui, |ui| {
-                            ui.label(
-                                RichText::new("BR")
-                                    .size(12.0)
-                                    .strong()
-                                    .color(egui::Color32::WHITE),
-                            );
-                        });
+                    ui.spacing_mut().item_spacing.x = 10.0;
+                    let (badge_rect, _) =
+                        ui.allocate_exact_size(Vec2::splat(30.0), egui::Sense::hover());
+                    ui.painter()
+                        .rect_filled(badge_rect, CornerRadius::same(8), palette.ember);
+                    ui.painter().text(
+                        badge_rect.center(),
+                        egui::Align2::CENTER_CENTER,
+                        "BR",
+                        egui::FontId::proportional(12.0),
+                        egui::Color32::WHITE,
+                    );
                     ui.vertical(|ui| {
                         ui.spacing_mut().item_spacing.y = 0.0;
                         ui.label(
                             RichText::new("Burnrate")
-                                .size(16.0)
+                                .size(15.5)
                                 .strong()
                                 .color(palette.fg),
                         );
@@ -693,7 +701,7 @@ impl eframe::App for BurnrateApp {
                     });
                 });
 
-                ui.add_space(16.0);
+                ui.add_space(18.0);
 
                 for tab in [
                     NavTab::Dashboard,
@@ -707,52 +715,86 @@ impl eframe::App for BurnrateApp {
                     } else {
                         egui::Color32::TRANSPARENT
                     };
-                    let stroke = if selected {
-                        Stroke::new(1.0, palette.accent)
-                    } else {
-                        Stroke::NONE
-                    };
                     let text_color = if selected {
-                        palette.fg
+                        palette.accent
                     } else {
                         palette.fg_soft
                     };
-                    let btn =
-                        egui::Button::new(RichText::new(tab.label()).size(13.5).color(text_color))
-                            .fill(fill)
-                            .stroke(stroke)
-                            .corner_radius(CornerRadius::same(8))
-                            .min_size(Vec2::new(ui.available_width(), 32.0));
+                    let mut label = RichText::new(tab.label()).size(13.0).color(text_color);
+                    if selected {
+                        label = label.strong();
+                    }
+                    let btn = egui::Button::new(label)
+                        .fill(fill)
+                        .stroke(Stroke::NONE)
+                        .corner_radius(CornerRadius::same(8))
+                        .min_size(Vec2::new(ui.available_width(), 32.0));
                     if ui.add(btn).clicked() {
                         self.active_tab = tab;
                     }
-                    ui.add_space(3.0);
+                    ui.add_space(2.0);
                 }
 
                 ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
+                    ui.spacing_mut().item_spacing.y = 8.0;
+
                     if ui
-                        .button("Toggle Quick HUD")
+                        .add(
+                            egui::Button::new(
+                                RichText::new("Toggle Quick HUD")
+                                    .size(12.0)
+                                    .color(palette.fg),
+                            )
+                            .fill(palette.bg_card)
+                            .stroke(Stroke::new(1.0, palette.border))
+                            .corner_radius(CornerRadius::same(8))
+                            .min_size(Vec2::new(ui.available_width(), 30.0)),
+                        )
                         .on_hover_text("Open/close the compact menu-bar HUD popover")
                         .clicked()
                     {
                         self.toggle_hud(&ctx, None);
                     }
-                    ui.add_space(6.0);
-                    if let Some(upd) = &self.update_state.available {
-                        if ui
-                            .button(
-                                RichText::new(format!("Update v{} available", upd.version))
-                                    .size(11.5)
-                                    .color(palette.ember),
+
+                    // One-click macOS Appearance segmented switcher right in sidebar
+                    let mut theme_draft = self.settings.theme;
+                    if widgets::segmented_control(
+                        ui,
+                        palette,
+                        &mut theme_draft,
+                        &[
+                            (crate::models::ThemePreference::System, "Auto"),
+                            (crate::models::ThemePreference::Light, "Light"),
+                            (crate::models::ThemePreference::Dark, "Dark"),
+                        ],
+                        true,
+                    ) {
+                        quick_theme_change = Some(theme_draft);
+                    }
+
+                    if let Some(upd) = &self.update_state.available
+                        && ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new(format!("Update v{} available", upd.version))
+                                        .size(11.5)
+                                        .color(palette.ember),
+                                )
+                                .fill(palette.warn_bg)
+                                .stroke(Stroke::NONE)
+                                .corner_radius(CornerRadius::same(7))
+                                .min_size(Vec2::new(ui.available_width(), 26.0)),
                             )
                             .clicked()
-                        {
-                            self.active_tab = NavTab::Settings;
-                        }
-                        ui.add_space(4.0);
+                    {
+                        self.active_tab = NavTab::Settings;
                     }
+
                     let summary_txt = if critical_count > 0 {
-                        format!("{critical_count} critical alert")
+                        format!(
+                            "{critical_count} critical alert{}",
+                            if critical_count == 1 { "" } else { "s" }
+                        )
                     } else {
                         format!("{} enabled accounts", self.snapshots.len())
                     };
@@ -767,6 +809,12 @@ impl eframe::App for BurnrateApp {
                     );
                 });
             });
+
+        if let Some(next_theme) = quick_theme_change {
+            let mut next = self.settings.clone();
+            next.theme = next_theme;
+            self.handle_save_settings(next);
+        }
 
         // Main content area
         egui::CentralPanel::default()
