@@ -1,12 +1,13 @@
 import { defineConfig } from "vitepress";
 
 const SITE_URL = "https://jamesbrink.online/burnrate/";
+const SITE_DESC =
+  "Pure-Rust egui menu-bar monitor for 18 providers across subscriptions, APIs, cloud billing, and local harnesses — plus 21-source local insights.";
 const CURRENT_YEAR = new Date().getFullYear();
 
 export default defineConfig({
   title: "Burnrate",
-  description:
-    "Pure-Rust egui menu-bar usage monitor for 18 AI coding harnesses, direct APIs, AWS Cost Explorer, and scriber local session insights across 21 harnesses.",
+  description: SITE_DESC,
   base: "/burnrate/",
   lang: "en-US",
   cleanUrls: true,
@@ -18,25 +19,39 @@ export default defineConfig({
     ["link", { rel: "icon", type: "image/png", href: "/burnrate/favicon.png" }],
     ["meta", { name: "theme-color", content: "#f36c3d" }],
     ["meta", { property: "og:type", content: "website" }],
-    ["meta", { property: "og:title", content: "Burnrate" }],
+    ["meta", { property: "og:image", content: `${SITE_URL}og-card.png` }],
+    ["meta", { property: "og:image:width", content: "1200" }],
+    ["meta", { property: "og:image:height", content: "630" }],
     [
       "meta",
       {
-        property: "og:description",
-        content:
-          "Know your burn. A menu-bar monitor for AI provider quotas, credits, and spend.",
-      },
-    ],
-    ["meta", { property: "og:url", content: SITE_URL }],
-    [
-      "meta",
-      {
-        property: "og:image",
-        content: `${SITE_URL}screenshots/preferences.png`,
+        property: "og:image:alt",
+        content: "Burnrate — pure-Rust egui menu-bar usage monitor for AI coding harnesses, direct APIs, and AWS Cost Explorer",
       },
     ],
     ["meta", { name: "twitter:card", content: "summary_large_image" }],
+    ["meta", { name: "twitter:image", content: `${SITE_URL}og-card.png` }],
   ],
+
+  transformHead({ pageData }) {
+    const pageTitle =
+      pageData.relativePath === "index.md"
+        ? "Burnrate — Know your burn before it knows you."
+        : `${pageData.title} | Burnrate`;
+    const pageDesc = pageData.description || SITE_DESC;
+    const relUrl = pageData.relativePath
+      .replace(/(^|\/)index\.md$/, "$1")
+      .replace(/\.md$/, "");
+    const pageUrl = `${SITE_URL}${relUrl}`;
+
+    return [
+      ["meta", { property: "og:title", content: pageTitle }],
+      ["meta", { property: "og:description", content: pageDesc }],
+      ["meta", { property: "og:url", content: pageUrl }],
+      ["meta", { name: "twitter:title", content: pageTitle }],
+      ["meta", { name: "twitter:description", content: pageDesc }],
+    ];
+  },
 
   themeConfig: {
     logo: "/logo.svg",

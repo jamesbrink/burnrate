@@ -10,7 +10,8 @@ Left-click the tray icon for the compact **Quick HUD** popover; click any accoun
 
 Open **Accounts** (`⌘3` / `Ctrl+3`) and click **+ Add Account** (`⌘N` / `Ctrl+N`), or run **Detect Local**:
 
-- **Sign in with browser** (Claude Code, Codex, Antigravity) — launches the official CLI in an isolated per-account config directory and reads back your email and live quota windows.
+- **Sign in with browser** (Claude Code, Codex) — launches the official CLI in an isolated per-account config directory and reads back your email and live quota windows.
+- **Antigravity (`agy login`)** — monitors your active `agy` CLI login directly (no separate isolated directory) and refreshes via `agy login` when needed.
 - **Device Auth** (Codex) — runs `codex login --device-auth` with one-click code copy for headless or secondary sign-in.
 - **Long-lived token / Manual token** — supports `claude setup-token` (`sk-ant-oat01-...`) and manual OAuth tokens.
 - **API keys** (OpenRouter, Runpod, DeepSeek, Anthropic Admin API, OpenAI Admin API) — stored in the OS keyring by default.
