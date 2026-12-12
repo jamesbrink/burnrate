@@ -5,8 +5,8 @@ optional monthly budget and configurable per-service buckets.
 
 ## Setup
 
-Add AWS from **Preferences → Add account → AWS**. Burnrate uses the
-official AWS SDK default credential chain:
+Add AWS from **Accounts → + Add Account → AWS Cost Explorer**. Burnrate uses the
+official AWS SDK default credential chain and auto-discovers named profiles from `~/.aws/config` and `~/.aws/credentials`:
 
 - Leave the profile blank to use `AWS_PROFILE` / `default`.
 - Or enter a shared config/credentials/SSO profile name.
@@ -57,13 +57,12 @@ enabled: service discovery/autocomplete (`ce:GetDimensionValues`), Budgets
 (`freetier:GetFreeTierUsage`), and Bedrock operational CloudWatch metrics
 (`cloudwatch:GetMetricData`, `cloudwatch:ListMetrics`).
 
-## Caveats
+## Cost safety & caveats
 
-- AWS charges **$0.01 per paginated Cost Explorer API request** for a primary
-  billing view. Burnrate caches an AWS snapshot for 24 hours, including manual
-  refreshes during that window, because Cost Explorer data itself refreshes
-  about daily. Other providers retain the normal five-minute cadence. See
-  [AWS Cost Explorer pricing](https://aws.amazon.com/aws-cost-management/aws-cost-explorer/pricing/).
+- AWS charges **$0.01 per paginated Cost Explorer API request** (`GetCostAndUsage`).
+- Burnrate defaults AWS accounts to **Manual Only** (`$0.00/mo` automatically) and persists cached snapshots in SQLite across restarts. Global **Refresh** never polls billable AWS accounts — only an explicit per-account **Fetch ($0.01+)** button or an opted-in schedule (`30m`..`7d`) does.
+- The **Edit Account** and **Settings** schedule pickers calculate the live estimated monthly API cost before you save, and Burnrate enforces a **hard monthly Cost Explorer request cap** (default `60 req/mo` = `$0.60`, configurable in Settings) before every individual paginated API page.
+- See [AWS Cost Explorer pricing](https://aws.amazon.com/aws-cost-management/aws-cost-explorer/pricing/).
 - Cost Explorer data is **not real time** — current-month data can be
   delayed, and AWS may mark fresh results as estimated. Burnrate surfaces
   estimated results and pagination in the account message.

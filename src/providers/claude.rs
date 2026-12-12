@@ -148,11 +148,36 @@ pub(crate) fn detect() -> Option<AccountConfig> {
     let base = std::env::var("CLAUDE_CONFIG_DIR")
         .map(PathBuf::from)
         .ok()
-        .or_else(|| dirs::home_dir().map(|home| home.join(".claude")))?;
+        .or_else(|| {
+            let home_claude = dirs::home_dir().map(|home| home.join(".claude"));
+            if home_claude.as_ref().is_some_and(|p| p.exists()) {
+                return home_claude;
+            }
+            let xdg_claude = std::env::var("XDG_CONFIG_HOME")
+                .map(PathBuf::from)
+                .ok()
+                .map(|xdg| xdg.join("claude"));
+            if xdg_claude.as_ref().is_some_and(|p| p.exists()) {
+                return xdg_claude;
+            }
+            home_claude
+        })?;
+
+    if env_present("CLAUDE_CODE_OAUTH_TOKEN") && !base.exists() {
+        return Some(default_auto_account(
+            "claude-code-local",
+            ProviderKind::ClaudeCode,
+            "Claude Code",
+            PathBuf::from("env:CLAUDE_CODE_OAUTH_TOKEN"),
+        ));
+    }
 
     #[cfg(target_os = "macos")]
     {
-        if base.exists() || std::env::var("CLAUDE_CODE_OAUTH_TOKEN").is_ok() {
+        if base.exists()
+            || env_present("CLAUDE_CODE_OAUTH_TOKEN")
+            || has_macos_keychain_claude_credentials()
+        {
             return Some(default_auto_account(
                 "claude-code-local",
                 ProviderKind::ClaudeCode,
@@ -184,9 +209,43 @@ pub(crate) fn detect() -> Option<AccountConfig> {
     }
 }
 
+/// Metadata-only check (no `-w`, so macOS Keychain never prompts for a password)
+/// to see whether the user has a system-default (or `CLAUDE_CONFIG_DIR`) Claude Code
+/// OAuth entry in Keychain.
+#[cfg(target_os = "macos")]
+fn has_macos_keychain_claude_credentials() -> bool {
+    let env_dir = std::env::var("CLAUDE_CONFIG_DIR")
+        .ok()
+        .filter(|v| !v.trim().is_empty());
+    let service_name = keychain_service_name_for(env_dir.as_deref(), oauth_file_suffix());
+    Command::new("security")
+        .args(["find-generic-password", "-s", &service_name])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+pub(crate) fn invalidate_cache(account_id: &str) {
+    let mut cache = usage_cache()
+        .lock()
+        .expect("Claude usage cache should not be poisoned");
+    cache.remove(account_id);
+}
+
+#[cfg(test)]
 pub(crate) async fn fetch(http: &Client, account: &AccountConfig) -> Result<UsageSnapshot> {
+    fetch_with_force(http, account, false).await
+}
+
+pub(crate) async fn fetch_with_force(
+    http: &Client,
+    account: &AccountConfig,
+    force: bool,
+) -> Result<UsageSnapshot> {
     let now = now_millis();
-    if let Some(cached) = cached_before_fetch(account, now)? {
+    if !force && let Some(cached) = cached_before_fetch(account, now)? {
         return Ok(cached);
     }
 
@@ -198,20 +257,59 @@ pub(crate) async fn fetch(http: &Client, account: &AccountConfig) -> Result<Usag
         }
         Err(error) => {
             let message = error.to_string();
-            if let Some(snapshot) = remember_failure_and_stale(account, now, &message) {
+            if !force && let Some(snapshot) = remember_failure_and_stale(account, now, &message) {
                 return Ok(snapshot);
             }
+            remember_failure_only(account, now, &message);
             Err(anyhow!(message))
         }
     }
 }
 
 async fn fetch_oauth_usage(http: &Client, account: &AccountConfig) -> Result<ClaudeOAuthUsage> {
-    let mut email = None;
-    if should_check_claude_auth(account) {
-        email = ensure_claude_code_auth(account.cli_config_dir()).await?;
+    // 1. Direct manual long-lived setup token (`claude setup-token` / sk-ant-oat01-...)
+    // stored explicitly by the user in Burnrate's keyring or plaintext storage.
+    if let Some(manual_token) = crate::key_store::get_secret(account)? {
+        return fetch_usage_with_bearer(
+            http,
+            account,
+            &manual_token,
+            None,
+            None,
+            account.email.clone(),
+        )
+        .await;
     }
-    let mut loaded = read_credentials(account).await?;
+
+    // 2. Auto-detected or managed CLI credentials (Keychain / `.credentials.json`),
+    // falling back cleanly to `CLAUDE_CODE_OAUTH_TOKEN` if present in the environment.
+    let mut email = None;
+    let loaded = match read_credentials(account).await {
+        Ok(loaded) => {
+            if should_check_claude_auth(account) {
+                email = ensure_claude_code_auth(account.cli_config_dir()).await?;
+            }
+            loaded
+        }
+        Err(cred_err) => {
+            if let Ok(env_token) = std::env::var("CLAUDE_CODE_OAUTH_TOKEN")
+                && !env_token.trim().is_empty()
+            {
+                return fetch_usage_with_bearer(
+                    http,
+                    account,
+                    env_token.trim(),
+                    None,
+                    None,
+                    account.email.clone(),
+                )
+                .await;
+            }
+            return Err(cred_err);
+        }
+    };
+
+    let mut loaded = loaded;
     let now = now_millis();
     validate_oauth_credentials(&loaded.parsed.claude_ai_oauth)?;
     match refresh_decision(account, &loaded.parsed.claude_ai_oauth, now) {
@@ -222,14 +320,6 @@ async fn fetch_oauth_usage(http: &Client, account: &AccountConfig) -> Result<Cla
         RefreshDecision::Refresh => {
             match refresh_oauth_credentials(http, &oauth_token_endpoint()?, &loaded).await {
                 Ok(refreshed) => loaded = refreshed,
-                // The exchange never went through (network error, 4xx/5xx), so
-                // the stored refresh token is untouched. Inside the pre-expiry
-                // margin the current token still works: keep it and let the
-                // next poll retry, so a transient token-endpoint failure (e.g.
-                // a 429) never interrupts usage reporting early. A failure
-                // *after* a successful exchange is never retried away — the
-                // single-use refresh token is consumed, the account is
-                // stranded, and the error must surface.
                 Err(failure)
                     if !failure.token_consumed
                         && loaded.parsed.claude_ai_oauth.expires_at > now => {}
@@ -244,13 +334,32 @@ async fn fetch_oauth_usage(http: &Client, account: &AccountConfig) -> Result<Cla
     }
     let oauth = loaded.parsed.claude_ai_oauth;
 
+    fetch_usage_with_bearer(
+        http,
+        account,
+        &oauth.access_token,
+        oauth.subscription_type,
+        oauth.rate_limit_tier,
+        email.or_else(|| account.email.clone()),
+    )
+    .await
+}
+
+async fn fetch_usage_with_bearer(
+    http: &Client,
+    account: &AccountConfig,
+    bearer_token: &str,
+    subscription_type: Option<String>,
+    rate_limit_tier: Option<String>,
+    email: Option<String>,
+) -> Result<ClaudeOAuthUsage> {
     let resp = http
         .get(endpoint(
             account,
             "BURNRATE_CLAUDE_USAGE_URL",
             DEFAULT_USAGE_ENDPOINT,
         )?)
-        .bearer_auth(&oauth.access_token)
+        .bearer_auth(bearer_token)
         .header("anthropic-beta", ANTHROPIC_BETA)
         .header("Accept", "application/json, text/plain, */*")
         .header("Content-Type", "application/json")
@@ -280,8 +389,8 @@ async fn fetch_oauth_usage(http: &Client, account: &AccountConfig) -> Result<Cla
     let usage = parse_usage_data(&value)?;
 
     Ok(ClaudeOAuthUsage {
-        subscription_type: oauth.subscription_type,
-        rate_limit_tier: oauth.rate_limit_tier,
+        subscription_type,
+        rate_limit_tier,
         usage,
         email,
     })
@@ -373,6 +482,20 @@ fn remember_failure_and_stale(
     snapshot.message = Some(format!("Using cached Claude Code usage; {message}"));
     entry.snapshot = Some(snapshot.clone());
     Some(snapshot)
+}
+
+fn remember_failure_only(account: &AccountConfig, now: u64, message: &str) {
+    let mut cache = usage_cache()
+        .lock()
+        .expect("Claude usage cache should not be poisoned");
+    cache.insert(
+        account.id.clone(),
+        ClaudeUsageCacheEntry {
+            snapshot: None,
+            last_attempt_at: now,
+            last_error: Some(message.to_string()),
+        },
+    );
 }
 
 fn format_http_error(prefix: &str, status: StatusCode, body: &str) -> String {
@@ -484,8 +607,12 @@ pub(crate) fn delete_keychain_credentials_for_dir(config_dir: Option<&str>) {
 #[cfg(target_os = "macos")]
 fn read_macos_keychain_credentials(account: &AccountConfig) -> Result<LoadedCredentials> {
     let user = keychain_username();
-    let service_name = keychain_service_name_for(account.cli_config_dir(), oauth_file_suffix());
-    let output = Command::new("security")
+    let env_dir = std::env::var("CLAUDE_CONFIG_DIR")
+        .ok()
+        .filter(|v| !v.trim().is_empty());
+    let effective_dir = account.cli_config_dir().or(env_dir.as_deref());
+    let service_name = keychain_service_name_for(effective_dir, oauth_file_suffix());
+    let mut output = Command::new("security")
         .args([
             "find-generic-password",
             "-s",
@@ -496,6 +623,18 @@ fn read_macos_keychain_credentials(account: &AccountConfig) -> Result<LoadedCred
         ])
         .output()
         .context("failed to run macOS security command")?;
+
+    // If the Keychain item was stored under a different account label than $USER/$LOGNAME,
+    // retry once matching by service name only.
+    if !output.status.success() {
+        let fallback = Command::new("security")
+            .args(["find-generic-password", "-s", &service_name, "-w"])
+            .output()
+            .context("failed to run macOS security command")?;
+        if fallback.status.success() {
+            output = fallback;
+        }
+    }
 
     if !output.status.success() {
         if env_present("CLAUDE_CODE_OAUTH_TOKEN") {
@@ -1304,6 +1443,9 @@ mod tests {
             aws_categories: Vec::new(),
             copilot_plan: None,
             copilot_custom_limit: None,
+            refresh_policy: crate::models::RefreshPolicy::Inherit,
+            monthly_budget_usd: None,
+            notifications: Default::default(),
             order_index: None,
             created_at: Utc::now(),
             updated_at: Utc::now(),

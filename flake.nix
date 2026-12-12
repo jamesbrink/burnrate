@@ -1,5 +1,5 @@
 {
-  description = "Desktop usage monitor for Claude Code, Codex, GitHub Copilot, OpenRouter, Runpod, and AWS quotas, credits, spend, and subscription limits.";
+  description = "Native egui desktop usage monitor for Claude Code, Codex, Antigravity, GitHub Copilot, Nous Portal, OpenRouter, Runpod, DeepSeek, Anthropic/OpenAI APIs, AWS Cost Explorer, and scriber local harnesses.";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
@@ -74,10 +74,8 @@
                   && builtins.elem rel [
                     ".direnv"
                     ".git"
-                    "coverage"
-                    "dist"
-                    "node_modules"
                     "target"
+                    "website"
                   ]
                 )
                 || name == "result"
@@ -85,32 +83,17 @@
               );
           };
 
-          linuxTauriInputs = lib.optionals pkgs.stdenv.isLinux [
-            pkgs.webkitgtk_4_1
-            pkgs.gtk3
-            pkgs.cairo
-            pkgs.pango
-            pkgs.harfbuzz
-            pkgs.atk
-            pkgs.gdk-pixbuf
-            pkgs.libsoup_3
-            pkgs.glib
-            pkgs.glib-networking
+          linuxGuiInputs = lib.optionals pkgs.stdenv.isLinux [
+            pkgs.fontconfig
+            pkgs.libxkbcommon
+            pkgs.wayland
+            pkgs.vulkan-loader
+            pkgs.libGL
+            pkgs.xorg.libX11
+            pkgs.xorg.libXcursor
+            pkgs.xorg.libXi
+            pkgs.xorg.libXrandr
             pkgs.dbus
-            pkgs.zlib
-            pkgs.openssl
-            pkgs.libayatana-appindicator
-            pkgs.gsettings-desktop-schemas
-          ];
-
-          linuxGSettingsSchemaDirs = lib.optionals pkgs.stdenv.isLinux [
-            "${pkgs.gtk3}/share/gsettings-schemas/${pkgs.gtk3.name}"
-            "${pkgs.gsettings-desktop-schemas}/share/gsettings-schemas/${pkgs.gsettings-desktop-schemas.name}"
-          ];
-
-          linuxPkgConfigPath = lib.concatStringsSep ":" [
-            (lib.makeSearchPath "lib/pkgconfig" (map lib.getDev linuxTauriInputs))
-            (lib.makeSearchPath "share/pkgconfig" (map lib.getDev linuxTauriInputs))
           ];
 
           linuxCargoTarget =
@@ -119,8 +102,6 @@
               aarch64-linux = "AARCH64_UNKNOWN_LINUX_GNU";
             }
             .${system} or null;
-
-          darwinTauriInputs = [ ];
 
           mkScriptApp = name: script: description: {
             type = "app";
@@ -140,66 +121,28 @@
           _module.args.pkgs = pkgs;
 
           packages = rec {
-            burnrate = pkgs.rustPlatform.buildRustPackage (finalAttrs: {
+            burnrate = pkgs.rustPlatform.buildRustPackage {
               pname = cargoPackage.name;
               inherit (cargoPackage) version;
 
               src = source;
-
-              cargoRoot = ".";
-              buildAndTestSubdir = finalAttrs.cargoRoot;
-
               cargoLock.lockFile = ./Cargo.lock;
 
-              # The reproducible Nix build has no Tauri signing key, but
-              # `createUpdaterArtifacts: true` makes `tauri build` try to sign
-              # the updater bundle and fail ("public key found, but no private
-              # key"). Updater artifacts are a release-only concern (produced by
-              # the signed GitHub release/nightly workflows), so disable them
-              # here.
-              postPatch = ''
-                substituteInPlace tauri.conf.json \
-                  --replace-fail '"createUpdaterArtifacts": true' '"createUpdaterArtifacts": false'
-              '';
-
-              # .cargo/config.toml pins /usr/bin/cc as the darwin linker so
-              # `cargo install` survives a non-Apple cc on PATH; inside the
-              # Nix sandbox that path is unavailable, so point cargo back at
-              # the stdenv toolchain (env vars take precedence over the file).
               env = lib.optionalAttrs pkgs.stdenv.isDarwin {
                 CARGO_TARGET_AARCH64_APPLE_DARWIN_LINKER = "${pkgs.stdenv.cc}/bin/cc";
                 CARGO_TARGET_X86_64_APPLE_DARWIN_LINKER = "${pkgs.stdenv.cc}/bin/cc";
               };
 
-              npmRoot = ".";
-              npmDeps = pkgs.fetchNpmDeps {
-                name = "${finalAttrs.pname}-${finalAttrs.version}-npm-deps";
-                inherit (finalAttrs) src;
-                hash = "sha256-6MjiV5pzJ1KGe67bZmja5vPjK91H+7g7G1pq7A4ahSs=";
-              };
-
-              nativeBuildInputs = [
-                pkgs.cargo-tauri.hook
-                pkgs.nodejs_22
-                pkgs.npmHooks.npmConfigHook
-              ]
-              ++ lib.optionals pkgs.stdenv.isLinux [
+              nativeBuildInputs = lib.optionals pkgs.stdenv.isLinux [
                 pkgs.pkg-config
-                pkgs.wrapGAppsHook3
-              ]
-              ++ lib.optionals pkgs.stdenv.isDarwin [
-                pkgs.makeBinaryWrapper
+                pkgs.makeWrapper
               ];
 
-              buildInputs = linuxTauriInputs ++ darwinTauriInputs;
+              buildInputs = linuxGuiInputs;
 
-              tauriBuildFlags = lib.optionals pkgs.stdenv.isDarwin [
-                "--no-sign"
-              ];
-
-              postInstall = lib.optionalString pkgs.stdenv.isDarwin ''
-                mkdir -p "$out/bin"
-                makeWrapper "$out/Applications/Burnrate.app/Contents/MacOS/burnrate" "$out/bin/burnrate"
+              postFixup = lib.optionalString pkgs.stdenv.isLinux ''
+                wrapProgram "$out/bin/burnrate" \
+                  --prefix LD_LIBRARY_PATH : "${lib.makeLibraryPath linuxGuiInputs}"
               '';
 
               meta = {
@@ -209,7 +152,7 @@
                 mainProgram = cargoPackage.name;
                 platforms = lib.platforms.linux ++ lib.platforms.darwin;
               };
-            });
+            };
 
             default = burnrate;
           };
@@ -221,11 +164,14 @@
               meta.description = cargoPackage.description;
             };
             default = config.apps.burnrate;
-            dev = mkScriptApp "dev" "dev" "Start the Burnrate Tauri desktop app and tray icon";
-            build-app = mkScriptApp "build-app" "build-app" "Build frontend assets and the release binary";
-            check = mkScriptApp "check" "check" "Run Rust fmt/clippy and TypeScript typecheck";
-            test = mkScriptApp "test" "test" "Run Rust and frontend tests";
-            fmt = mkScriptApp "fmt" "fmt" "Format Rust and frontend files";
+            dev = mkScriptApp "dev" "dev" "Build and run the debug dev version of Burnrate";
+            run-release =
+              mkScriptApp "run-release" "run-release"
+                "Build and run the optimized release version of Burnrate";
+            build-app = mkScriptApp "build-app" "build-app" "Build the release Rust/egui binary";
+            check = mkScriptApp "check" "check" "Run Rust fmt and clippy";
+            test = mkScriptApp "test" "test" "Run Rust unit tests";
+            fmt = mkScriptApp "fmt" "fmt" "Format Rust, Nix, and TOML files";
             clean = mkScriptApp "clean" "clean" "Remove build artifacts";
             package-dmg = mkScriptApp "package-dmg" "package-dmg" "Package the macOS .dmg bundle";
             package-crate =
@@ -237,26 +183,22 @@
             name = cargoPackage.name;
 
             motd = ''
-              {202}${cargoPackage.name}{reset} — desktop usage monitor ({bold}${system}{reset})
+              {202}${cargoPackage.name}{reset} — native egui usage monitor ({bold}${system}{reset})
               $(type menu &>/dev/null && menu)
             '';
 
             packages = [
               pkgs.cargo
-              pkgs.cargo-tauri
               pkgs.clippy
               pkgs.git
               pkgs.gh
-              pkgs.nodejs_22
-              pkgs.openssl
               pkgs.pkg-config
               pkgs.rustc
               pkgs.rustfmt
               pkgs.stdenv.cc
               config.treefmt.build.wrapper
             ]
-            ++ linuxTauriInputs
-            ++ darwinTauriInputs;
+            ++ linuxGuiInputs;
 
             env = [
               {
@@ -285,9 +227,6 @@
                 name = "CARGO_TARGET_X86_64_APPLE_DARWIN_LINKER";
                 value = "/usr/bin/cc";
               }
-              # The dev codesign runner lives here (not in .cargo/config.toml)
-              # because that file ships in the crates.io package and the
-              # runner script deliberately does not.
               {
                 name = "CARGO_TARGET_AARCH64_APPLE_DARWIN_RUNNER";
                 eval = "$PRJ_ROOT/scripts/dev-codesign-run.sh";
@@ -311,36 +250,28 @@
                 value = "${pkgs.stdenv.cc}/bin/cc";
               }
               {
-                name = "PKG_CONFIG_PATH";
-                value = linuxPkgConfigPath;
-              }
-              {
                 name = "LD_LIBRARY_PATH";
-                value = lib.makeLibraryPath linuxTauriInputs;
-              }
-              {
-                name = "GIO_EXTRA_MODULES";
-                prefix = "${pkgs.glib-networking}/lib/gio/modules";
-              }
-              {
-                name = "XDG_DATA_DIRS";
-                prefix = lib.concatStringsSep ":" (
-                  (map (pkg: "${pkg}/share") linuxTauriInputs) ++ linuxGSettingsSchemaDirs
-                );
+                value = lib.makeLibraryPath linuxGuiInputs;
               }
             ];
 
             commands = [
               {
-                category = "dev";
+                category = "run";
                 name = "dev";
-                help = "Start the Tauri desktop app and tray icon";
+                help = "Build and run the debug dev version of Burnrate";
                 command = "exec ./scripts/dev \"$@\"";
+              }
+              {
+                category = "run";
+                name = "run-release";
+                help = "Build and run the optimized release version of Burnrate";
+                command = "exec ./scripts/run-release \"$@\"";
               }
               {
                 category = "build";
                 name = "build-app";
-                help = "Build frontend assets and the release Rust/Tauri binary";
+                help = "Build the signed release Rust/egui binary";
                 command = "exec ./scripts/build-app \"$@\"";
               }
               {
@@ -352,25 +283,25 @@
               {
                 category = "check";
                 name = "check";
-                help = "Full local gate: Rust fmt/clippy plus TypeScript typecheck";
+                help = "Full local gate: Rust fmt and clippy";
                 command = "exec ./scripts/check \"$@\"";
               }
               {
                 category = "check";
                 name = "test";
-                help = "Run Rust unit tests and Vitest frontend tests";
+                help = "Run Rust unit tests";
                 command = "exec ./scripts/test \"$@\"";
               }
               {
                 category = "check";
                 name = "fmt";
-                help = "Format Rust, Nix, TOML, JSON, Markdown, and CSS";
+                help = "Format Rust, Nix, and TOML files";
                 command = "exec treefmt \"$@\"";
               }
               {
                 category = "build";
                 name = "clean";
-                help = "Remove Rust build artifacts and built frontend assets";
+                help = "Remove Rust build artifacts";
                 command = "exec ./scripts/clean \"$@\"";
               }
               {
@@ -404,30 +335,9 @@
             projectRootFile = "flake.nix";
             programs.nixfmt.enable = true;
             programs.rustfmt.enable = true;
-            programs.prettier.enable = true;
             programs.taplo.enable = true;
-            settings.formatter.prettier.excludes = [
-              "*.cjs"
-              "*.js"
-              "*.jsx"
-              "*.mjs"
-              "*.mts"
-              "*.ts"
-              "*.tsx"
-              "gen/**"
-              "package-lock.json"
-              "website/package-lock.json"
-              "node_modules/**"
-              "dist/**"
-              "coverage/**"
-              "target/**"
-              # Generated by release-plz; not prettier-formatted, so excluding it
-              # keeps `nix flake check`'s treefmt gate green on release PRs.
-              "CHANGELOG.md"
-            ];
             settings.formatter.taplo.excludes = [
               "target/**"
-              "node_modules/**"
             ];
           };
         };

@@ -1,0 +1,849 @@
+//! Core application state & async controller (completely decoupled from GUI).
+//!
+//! Manages the SQLite `ConfigStore`, in-memory `AppConfig`, `ProviderClient`,
+//! `LoginManager`, and `scriber` insights cache. Can be driven both from the
+//! egui UI (via channels) and headlessly from `burnrate debug`.
+
+use std::{
+    collections::HashSet,
+    fs,
+    path::{Path, PathBuf},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+};
+
+use anyhow::{Result, anyhow};
+use chrono::Utc;
+use tokio::sync::mpsc;
+
+use crate::{
+    config::{self, AppConfig},
+    insights, key_store,
+    models::{
+        AccountConfig, AccountInput, AccountNotificationConfig, AccountView, AppSettings,
+        AwsApiUsageStats, DashboardState, LocalUsageReport, LoginComplete, LoginFailed,
+        LoginMethod, LoginProgress, ProviderKind, RefreshPolicy, SecretStorageMode, UsageSnapshot,
+    },
+    notifications::{self, NotificationEvaluator},
+    providers::{
+        self, FetchMode, ProviderClient,
+        login::{self, LoginManager, LoginOutcome},
+    },
+    storage::{self, ConfigStore},
+    tray,
+};
+
+#[derive(Debug, Clone)]
+pub(crate) enum BackendEvent {
+    DashboardUpdated(DashboardState),
+    AccountsMutated(Vec<AccountView>),
+    AccountSnapshotUpdated {
+        snapshot: UsageSnapshot,
+        aws_api_usage: AwsApiUsageStats,
+    },
+    LocalUsageUpdated(LocalUsageReport),
+    LoginStarted {
+        view: AccountView,
+        provider: ProviderKind,
+        method: LoginMethod,
+        activate_app: bool,
+    },
+    LoginProgress(LoginProgress),
+    LoginComplete(LoginComplete),
+    LoginFailed(LoginFailed),
+    SingleAccountError {
+        account_id: String,
+        error: String,
+    },
+    TestNotificationResult(Result<(), String>),
+    #[cfg(feature = "updater")]
+    UpdateChecked {
+        manual: bool,
+        result: Result<Option<crate::models::UpdateInfo>, String>,
+    },
+    StatusError(String),
+}
+
+pub(crate) struct AppState {
+    config_store: Arc<ConfigStore>,
+    config: Mutex<AppConfig>,
+    provider_client: ProviderClient,
+    login_manager: LoginManager,
+    local_usage: tokio::sync::Mutex<Option<LocalUsageReport>>,
+    notifier: Mutex<NotificationEvaluator>,
+    notifications_dispatch_enabled: AtomicBool,
+}
+
+impl AppState {
+    pub(crate) fn load() -> Result<Arc<Self>> {
+        let config_store = Arc::new(ConfigStore::open()?);
+        let mut config = config_store.load_config()?;
+        let detected_changed = config.merge_detected(providers::detect_accounts());
+        if !config_store.created_database() {
+            gc_orphaned_cli_dirs(&config);
+        }
+        if detected_changed {
+            config_store.save_config(&config)?;
+        }
+
+        Ok(Arc::new(Self {
+            config_store,
+            config: Mutex::new(config),
+            provider_client: ProviderClient::new(),
+            login_manager: LoginManager::new(),
+            local_usage: tokio::sync::Mutex::new(None),
+            notifier: Mutex::new(NotificationEvaluator::new()),
+            notifications_dispatch_enabled: AtomicBool::new(false),
+        }))
+    }
+
+    /// Returns `true` when Burnrate created a brand-new SQLite database on this launch.
+    pub(crate) fn is_first_run(&self) -> bool {
+        self.config_store.created_database()
+    }
+
+    /// Enables live desktop notification dispatch (called only by the GUI shell,
+    /// keeping `burnrate debug` and tests completely silent).
+    pub(crate) fn enable_desktop_notifications(&self) {
+        self.notifications_dispatch_enabled
+            .store(true, Ordering::Relaxed);
+    }
+
+    pub(crate) fn list_accounts(&self) -> Vec<AccountView> {
+        self.config.lock().expect("config lock").views()
+    }
+
+    pub(crate) fn settings(&self) -> AppSettings {
+        self.config.lock().expect("config lock").settings.clone()
+    }
+
+    pub(crate) fn aws_api_usage(&self) -> AwsApiUsageStats {
+        let cap = self.settings().aws_monthly_request_cap;
+        let month = storage::current_month_key();
+        self.config_store
+            .aws_api_usage_for_month(&month, cap)
+            .unwrap_or(AwsApiUsageStats {
+                month_key: month,
+                requests_used: 0,
+                monthly_cap: cap,
+            })
+    }
+
+    pub(crate) fn save_settings(&self, settings: AppSettings) -> Result<AppSettings> {
+        self.update_config(|config| {
+            config.settings = settings;
+            Ok(config.settings.clone())
+        })
+    }
+
+    fn update_config<R>(&self, update: impl FnOnce(&mut AppConfig) -> Result<R>) -> Result<R> {
+        let mut current = self.config.lock().expect("config lock");
+        let mut next = current.clone();
+        let result = update(&mut next)?;
+        self.config_store.save_config(&next)?;
+        *current = next;
+        Ok(result)
+    }
+
+    fn update_config_if_changed(
+        &self,
+        update: impl FnOnce(&mut AppConfig) -> Result<bool>,
+    ) -> Result<()> {
+        let mut current = self.config.lock().expect("config lock");
+        let mut next = current.clone();
+        if update(&mut next)? {
+            self.config_store.save_config(&next)?;
+            *current = next;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn save_account(&self, input: AccountInput) -> Result<Vec<AccountView>> {
+        if input.provider == ProviderKind::Nous
+            && input
+                .secret
+                .as_deref()
+                .is_some_and(|secret| !secret.trim().is_empty())
+        {
+            return Err(anyhow!(
+                "Nous credentials are managed by Hermes; manual secrets are not supported."
+            ));
+        }
+        self.update_config(|config| {
+            let previous = input.id.as_ref().and_then(|id| {
+                config
+                    .accounts
+                    .iter()
+                    .find(|account| &account.id == id)
+                    .cloned()
+            });
+            let account = config.upsert_manual(input.clone());
+
+            let account = config
+                .accounts
+                .iter_mut()
+                .find(|item| item.id == account.id)
+                .expect("upserted account exists");
+
+            let aws_identity_changed = previous.as_ref().is_some_and(|prev| {
+                account.provider == ProviderKind::Aws
+                    && (prev.aws_profile != account.aws_profile
+                        || prev.aws_region != account.aws_region)
+            });
+            let aws_meta_changed = previous.as_ref().is_some_and(|prev| {
+                account.provider == ProviderKind::Aws
+                    && (prev.label != account.label
+                        || prev.aws_monthly_budget_usd != account.aws_monthly_budget_usd)
+            });
+
+            if !account.provider.supports_manual_secret() {
+                key_store::clear_secret(account)?;
+            } else if let Some(secret) = input.secret.filter(|s| !s.trim().is_empty()) {
+                key_store::set_secret(account, Some(secret))?;
+                key_store::validate_plaintext_mode(account)?;
+            } else if let Some(previous) = previous {
+                key_store::migrate_secret(&previous, account)?;
+            }
+
+            if aws_identity_changed {
+                let _ = self.config_store.delete_cached_snapshot(&account.id);
+            } else if aws_meta_changed
+                && let Ok(Some(mut cached)) = self.config_store.load_cached_snapshot(&account.id)
+            {
+                cached.snapshot.label = account.label.clone();
+                // Patch AWS monthly budget in-place at $0.00 API cost so budget
+                // edits reflect immediately without forcing a billable fetch.
+                let new_budget = account.aws_monthly_budget_usd;
+                for bucket in &mut cached.snapshot.usage_buckets {
+                    if bucket.id == "aws-mtd" {
+                        bucket.limit = new_budget;
+                        bucket.remaining = new_budget.map(|b| (b - bucket.used).max(0.0));
+                        if new_budget.is_none() {
+                            bucket.status = crate::models::SnapshotStatus::Healthy;
+                        }
+                    }
+                }
+                if new_budget.is_none()
+                    && matches!(
+                        cached.snapshot.status,
+                        crate::models::SnapshotStatus::Warning
+                            | crate::models::SnapshotStatus::Exhausted
+                    )
+                {
+                    cached.snapshot.status = crate::models::SnapshotStatus::Healthy;
+                }
+                let _ = self.config_store.save_cached_snapshot(
+                    &account.id,
+                    &cached.snapshot,
+                    cached.fetched_at_ms,
+                    account.updated_at.timestamp_millis(),
+                );
+            }
+
+            self.provider_client.invalidate_account(account);
+            Ok(config.views())
+        })
+    }
+
+    pub(crate) fn toggle_account(&self, id: &str, enabled: bool) -> Result<Vec<AccountView>> {
+        self.update_config(|config| {
+            if let Some(account) = config.accounts.iter_mut().find(|a| a.id == id) {
+                account.enabled = enabled;
+                account.updated_at = Utc::now();
+            }
+            Ok(config.views())
+        })
+    }
+
+    pub(crate) fn detect_accounts(&self) -> Result<(Vec<AccountView>, usize)> {
+        let mut current = self.config.lock().expect("config lock");
+        let prev_len = current.accounts.len();
+        let mut next = current.clone();
+        if next.merge_detected(providers::detect_accounts()) {
+            let added = next.accounts.len().saturating_sub(prev_len);
+            let views = next.views();
+            self.config_store.save_config(&next)?;
+            *current = next;
+            Ok((views, added))
+        } else {
+            Ok((current.views(), 0))
+        }
+    }
+
+    pub(crate) fn reorder_accounts(&self, ids: &[String]) -> Result<Vec<AccountView>> {
+        self.update_config(|config| {
+            config.reorder(ids);
+            Ok(config.views())
+        })
+    }
+
+    pub(crate) async fn remove_account(&self, id: &str) -> Result<Vec<AccountView>> {
+        let removed = self.update_config(|config| {
+            let removed = config.remove(id);
+            Ok((removed, config.views()))
+        })?;
+        let (removed, views) = removed;
+        let _ = self.config_store.delete_cached_snapshot(id);
+        if let Some(account) = removed {
+            let _ = key_store::remove_secret(&account);
+            teardown_managed_cli(&account).await;
+        }
+        Ok(views)
+    }
+
+    pub(crate) async fn logout_account(&self, id: &str) -> Result<Vec<AccountView>> {
+        // Ensure account exists before removing; `remove_account` handles managed CLI teardown once.
+        let exists = {
+            let config = self.config.lock().expect("config lock");
+            config.accounts.iter().any(|a| a.id == id)
+        };
+        if !exists {
+            return Err(anyhow!("account no longer exists"));
+        }
+        self.remove_account(id).await
+    }
+
+    pub(crate) async fn snapshots(&self, mode: FetchMode) -> Vec<UsageSnapshot> {
+        let (accounts, settings) = {
+            let guard = self.config.lock().expect("config lock");
+            (guard.enabled_accounts_ordered(), guard.settings.clone())
+        };
+
+        let mut tasks = Vec::with_capacity(accounts.len());
+        for (index, account) in accounts.into_iter().enumerate() {
+            let provider_client = self.provider_client.clone();
+            let store = self.config_store.clone();
+            let settings = settings.clone();
+            let task_account = account.clone();
+            let handle = tokio::spawn(async move {
+                provider_client
+                    .refresh_account(&task_account, &settings, &store, mode)
+                    .await
+            });
+            tasks.push((index, account, handle));
+        }
+
+        let mut snapshots = Vec::with_capacity(tasks.len());
+        for (index, account, handle) in tasks {
+            match handle.await {
+                Ok(snapshot) => snapshots.push((index, snapshot)),
+                Err(error) => snapshots.push((
+                    index,
+                    providers::error_snapshot(&account, anyhow!("provider task panicked: {error}")),
+                )),
+            }
+        }
+        snapshots.sort_by_key(|(index, _)| *index);
+        let snapshots: Vec<UsageSnapshot> = snapshots.into_iter().map(|(_, s)| s).collect();
+        self.persist_discovered_emails(&snapshots);
+        self.evaluate_and_dispatch_notifications(&snapshots);
+        snapshots
+    }
+
+    /// Force-refresh a single specific account (including billable AWS Cost Explorer
+    /// accounts when the user explicitly clicks Fetch on that card).
+    pub(crate) async fn refresh_single_account(&self, account_id: &str) -> Result<UsageSnapshot> {
+        let (account, settings) = {
+            let guard = self.config.lock().expect("config lock");
+            let account = guard
+                .accounts
+                .iter()
+                .find(|a| a.id == account_id)
+                .cloned()
+                .ok_or_else(|| anyhow!("account not found"))?;
+            (account, guard.settings.clone())
+        };
+
+        let snapshot = self
+            .provider_client
+            .refresh_account(
+                &account,
+                &settings,
+                &self.config_store,
+                FetchMode::ForceAccount,
+            )
+            .await;
+        self.persist_discovered_emails(std::slice::from_ref(&snapshot));
+        self.evaluate_and_dispatch_notifications(std::slice::from_ref(&snapshot));
+        Ok(snapshot)
+    }
+
+    fn evaluate_and_dispatch_notifications(&self, snapshots: &[UsageSnapshot]) {
+        if !self.notifications_dispatch_enabled.load(Ordering::Relaxed) {
+            return;
+        }
+        let (accounts, settings) = {
+            let guard = self.config.lock().expect("config lock");
+            (guard.accounts.clone(), guard.settings.clone())
+        };
+        let alerts = self
+            .notifier
+            .lock()
+            .expect("notifier lock")
+            .evaluate(&accounts, snapshots, &settings);
+        notifications::dispatch_notifications(alerts);
+    }
+
+    pub(crate) async fn dashboard(&self, mode: FetchMode) -> DashboardState {
+        let snapshots = self.snapshots(mode).await;
+        let accounts = self.list_accounts();
+        let settings = self.settings();
+        let tray_summary = tray::summarize_with_display(&snapshots, settings.menubar_display);
+        let aws_api_usage = self.aws_api_usage();
+        DashboardState {
+            accounts,
+            snapshots,
+            tray_summary,
+            settings,
+            aws_api_usage,
+        }
+    }
+
+    /// Load immediately available state from SQLite cache without hitting any network APIs,
+    /// so the UI renders instantaneously on startup.
+    pub(crate) fn initial_cached_dashboard(&self) -> DashboardState {
+        let accounts = self.list_accounts();
+        let settings = self.settings();
+        let (all_accounts, enabled) = {
+            let guard = self.config.lock().expect("config lock");
+            (guard.accounts.clone(), guard.enabled_accounts_ordered())
+        };
+        let mut snapshots = Vec::new();
+        for account in &enabled {
+            if let Ok(Some(persisted)) = self.config_store.load_cached_snapshot(&account.id) {
+                snapshots.push(persisted.snapshot);
+            }
+        }
+        // Seed deduplication state from persisted startup snapshots so launching
+        // Burnrate never re-spams alerts for already-crossed windows or errors.
+        self.notifier
+            .lock()
+            .expect("notifier lock")
+            .seed_from_cached(&all_accounts, &snapshots, &settings);
+        let tray_summary = tray::summarize_with_display(&snapshots, settings.menubar_display);
+        DashboardState {
+            accounts,
+            snapshots,
+            tray_summary,
+            settings,
+            aws_api_usage: self.aws_api_usage(),
+        }
+    }
+
+    /// Collect scriber 0.17 local usage across ALL 21 local harnesses (not just
+    /// manually-added accounts, so Insights shows every installed coding agent!).
+    pub(crate) async fn local_usage(&self) -> LocalUsageReport {
+        if !self.settings().local_insights {
+            return LocalUsageReport {
+                available: false,
+                message: Some("Local insights are disabled in Settings.".to_string()),
+                providers: Vec::new(),
+                total_today_cost_usd: 0.0,
+                total_week_cost_usd: 0.0,
+                total_month_cost_usd: 0.0,
+                total_projected_month_cost_usd: None,
+                total_today_sessions: 0,
+                total_month_input_tokens: 0,
+                total_month_output_tokens: 0,
+                total_month_cache_read_tokens: 0,
+                total_month_cache_creation_tokens: 0,
+                median_turn_duration_ms: None,
+                total_files_modified: 0,
+                total_prs: 0,
+                top_tools: Vec::new(),
+                top_projects: Vec::new(),
+                combined_daily: Vec::new(),
+                generated_at: Utc::now(),
+            };
+        }
+
+        let mut cached = self.local_usage.lock().await;
+        let report =
+            insights::collect_local_usage(insights::ALL_LOCAL_INSIGHT_PROVIDERS.to_vec()).await;
+        if report.available {
+            *cached = Some(report.clone());
+            report
+        } else if let Some(previous) = cached.clone() {
+            previous
+        } else {
+            report
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn start_account_login(
+        self: &Arc<Self>,
+        provider: ProviderKind,
+        method: LoginMethod,
+        label: String,
+        reauth_id: Option<String>,
+        draft_refresh_policy: Option<RefreshPolicy>,
+        draft_notifications: Option<AccountNotificationConfig>,
+        draft_monthly_budget_usd: Option<f64>,
+        event_tx: mpsc::UnboundedSender<BackendEvent>,
+        wake_ui: Arc<dyn Fn() + Send + Sync>,
+    ) -> Result<AccountView> {
+        login::ensure_provider_login_supported(provider, method).await?;
+
+        let (input_tx, input_rx) = mpsc::unbounded_channel();
+        let is_reauth = reauth_id.is_some();
+        let (id, config_dir, email_hint, view) = match reauth_id {
+            Some(reauth_id) => {
+                let account = {
+                    let config = self.config.lock().expect("config lock");
+                    config
+                        .accounts
+                        .iter()
+                        .find(|a| a.id == reauth_id)
+                        .cloned()
+                        .ok_or_else(|| anyhow!("account no longer exists"))?
+                };
+                if account.config_dir.is_none() && !account.auto_detected {
+                    return Err(anyhow!(
+                        "This account has no isolated CLI home. Remove and re-add via sign-in to get an isolated home."
+                    ));
+                }
+                self.login_manager
+                    .reserve(&account.id, true, input_tx.clone())?;
+                let view = match self.account_view(&account.id) {
+                    Some(v) => v,
+                    None => {
+                        self.login_manager.finish(&account.id);
+                        return Err(anyhow!("account no longer exists"));
+                    }
+                };
+                (account.id, account.config_dir, account.email, view)
+            }
+            None => {
+                let id = format!("{}-{}", provider.as_str(), uuid::Uuid::new_v4().simple());
+                self.login_manager.reserve(&id, false, input_tx.clone())?;
+                let view = match self.create_pending_login(
+                    provider,
+                    &id,
+                    label,
+                    draft_refresh_policy.unwrap_or(RefreshPolicy::Inherit),
+                    draft_notifications.unwrap_or_default(),
+                    draft_monthly_budget_usd,
+                ) {
+                    Ok(v) => v,
+                    Err(err) => {
+                        self.login_manager.finish(&id);
+                        return Err(err);
+                    }
+                };
+                let config_dir = view.config_dir.clone();
+                (id, config_dir, None, view)
+            }
+        };
+
+        let (progress_tx, mut progress_rx) = mpsc::unbounded_channel::<LoginProgress>();
+        let event_tx_prog = event_tx.clone();
+        let wake_prog = wake_ui.clone();
+        tokio::spawn(async move {
+            while let Some(prog) = progress_rx.recv().await {
+                let _ = event_tx_prog.send(BackendEvent::LoginProgress(prog));
+                wake_prog();
+            }
+        });
+
+        let state = Arc::clone(self);
+        let id_task = id.clone();
+        let handle = tokio::spawn(async move {
+            let result = login::run_login(
+                provider,
+                method,
+                id_task.clone(),
+                config_dir,
+                email_hint,
+                input_rx,
+                progress_tx,
+            )
+            .await;
+            state
+                .finalize_login(provider, &id_task, is_reauth, result, &event_tx, &wake_ui)
+                .await;
+        });
+        self.login_manager.attach(&id, handle.abort_handle());
+
+        Ok(view)
+    }
+
+    pub(crate) fn submit_account_login_code(&self, id: &str, code: String) -> Result<()> {
+        let code = code.trim();
+        if code.is_empty() {
+            return Err(anyhow!("Paste the authentication code first."));
+        }
+        self.login_manager.submit_input(id, code.to_string())
+    }
+
+    pub(crate) fn cancel_account_login(&self, id: &str) -> Result<(bool, Vec<AccountView>)> {
+        let Some(is_reauth) = self.login_manager.cancel(id) else {
+            return Ok((false, self.list_accounts()));
+        };
+        if !is_reauth {
+            self.discard_pending_login(id);
+        }
+        Ok((true, self.list_accounts()))
+    }
+
+    fn account_view(&self, id: &str) -> Option<AccountView> {
+        self.list_accounts().into_iter().find(|v| v.id == id)
+    }
+
+    fn create_pending_login(
+        &self,
+        provider: ProviderKind,
+        id: &str,
+        label: String,
+        refresh_policy: RefreshPolicy,
+        notifications: AccountNotificationConfig,
+        monthly_budget_usd: Option<f64>,
+    ) -> Result<AccountView> {
+        let label = {
+            let trimmed = label.trim();
+            if trimmed.is_empty() {
+                provider.display_name().to_string()
+            } else {
+                trimmed.to_string()
+            }
+        };
+        let dir_string = if provider == ProviderKind::Antigravity {
+            None
+        } else {
+            let dir = config::account_cli_dir(provider, id)?;
+            config::create_private_dir(&dir)?;
+            Some(dir.display().to_string())
+        };
+
+        let result = self.update_config(|config| {
+            let now = Utc::now();
+            config.accounts.push(AccountConfig {
+                id: id.to_string(),
+                provider,
+                label,
+                enabled: false,
+                auto_detected: false,
+                credential_path: dir_string.clone(),
+                endpoint_override: None,
+                secret_storage: SecretStorageMode::Keyring,
+                keyring_account: None,
+                plaintext_secret: None,
+                email: None,
+                config_dir: dir_string.clone(),
+                aws_profile: None,
+                aws_region: None,
+                aws_monthly_budget_usd: None,
+                aws_categories: Vec::new(),
+                copilot_plan: None,
+                copilot_custom_limit: None,
+                refresh_policy,
+                monthly_budget_usd,
+                notifications,
+                order_index: None,
+                created_at: now,
+                updated_at: now,
+            });
+            config
+                .views()
+                .into_iter()
+                .find(|v| v.id == id)
+                .ok_or_else(|| anyhow!("pending login account vanished"))
+        });
+        if result.is_err() {
+            cleanup_managed_dir(dir_string.as_deref());
+        }
+        result
+    }
+
+    async fn finalize_login(
+        &self,
+        provider: ProviderKind,
+        id: &str,
+        is_reauth: bool,
+        result: Result<LoginOutcome>,
+        event_tx: &mpsc::UnboundedSender<BackendEvent>,
+        wake_ui: &Arc<dyn Fn() + Send + Sync>,
+    ) {
+        self.login_manager.finish(id);
+        let promoted = result.and_then(|outcome| {
+            if is_reauth {
+                self.refresh_signed_in_account(id, outcome)
+            } else {
+                self.finalize_pending_account(provider, id, outcome)
+            }
+        });
+        match promoted {
+            Ok(_view) => {
+                let _ = event_tx.send(BackendEvent::LoginComplete(LoginComplete {
+                    id: id.to_string(),
+                }));
+                let dashboard = self.dashboard(FetchMode::Scheduled).await;
+                let _ = event_tx.send(BackendEvent::DashboardUpdated(dashboard));
+                wake_ui();
+            }
+            Err(error) => {
+                if !is_reauth {
+                    self.discard_pending_login(id);
+                }
+                let _ = event_tx.send(BackendEvent::LoginFailed(LoginFailed {
+                    id: id.to_string(),
+                    error: error.to_string(),
+                }));
+                wake_ui();
+            }
+        }
+    }
+
+    fn refresh_signed_in_account(&self, id: &str, outcome: LoginOutcome) -> Result<AccountView> {
+        self.update_config(|config| {
+            let account = config
+                .accounts
+                .iter_mut()
+                .find(|a| a.id == id)
+                .ok_or_else(|| anyhow!("account no longer exists"))?;
+            if let Some(email) = outcome.email {
+                account.email = Some(email);
+            }
+            account.enabled = true;
+            account.updated_at = Utc::now();
+            self.provider_client.invalidate_account(account);
+            config
+                .views()
+                .into_iter()
+                .find(|v| v.id == id)
+                .ok_or_else(|| anyhow!("account no longer exists"))
+        })
+    }
+
+    fn finalize_pending_account(
+        &self,
+        provider: ProviderKind,
+        id: &str,
+        outcome: LoginOutcome,
+    ) -> Result<AccountView> {
+        let mut stale_dir_to_clean: Option<String> = None;
+        let view = self.update_config(|config| {
+            let pending_idx = config
+                .accounts
+                .iter()
+                .position(|a| a.id == id)
+                .ok_or_else(|| anyhow!("pending account disappeared"))?;
+
+            if let Some(ref email) = outcome.email
+                && let Some(existing_idx) = config.accounts.iter().position(|a| {
+                    a.id != id
+                        && a.provider == provider
+                        && a.email
+                            .as_deref()
+                            .is_some_and(|e| e.eq_ignore_ascii_case(email))
+                })
+            {
+                let pending = config.accounts.remove(pending_idx);
+                let target_idx = if existing_idx > pending_idx {
+                    existing_idx - 1
+                } else {
+                    existing_idx
+                };
+                let existing = &mut config.accounts[target_idx];
+                stale_dir_to_clean = existing.config_dir.clone();
+                existing.config_dir = pending.config_dir;
+                existing.credential_path = pending.credential_path;
+                existing.enabled = true;
+                existing.updated_at = Utc::now();
+                let target_id = existing.id.clone();
+                return config
+                    .views()
+                    .into_iter()
+                    .find(|v| v.id == target_id)
+                    .ok_or_else(|| anyhow!("adopted account disappeared"));
+            }
+
+            let pending = &mut config.accounts[pending_idx];
+            pending.email = outcome.email;
+            pending.enabled = true;
+            pending.updated_at = Utc::now();
+            config
+                .views()
+                .into_iter()
+                .find(|v| v.id == id)
+                .ok_or_else(|| anyhow!("finalized account disappeared"))
+        })?;
+
+        if let Some(stale_dir) = stale_dir_to_clean {
+            #[cfg(target_os = "macos")]
+            if provider == ProviderKind::ClaudeCode {
+                login::delete_claude_keychain_for_dir(Some(&stale_dir));
+            }
+            cleanup_managed_dir(Some(&stale_dir));
+        }
+
+        Ok(view)
+    }
+
+    fn discard_pending_login(&self, id: &str) {
+        let removed = self.update_config(|config| Ok(config.remove(id)));
+        if let Ok(Some(account)) = removed {
+            cleanup_managed_dir(account.config_dir.as_deref());
+        }
+    }
+
+    fn persist_discovered_emails(&self, snapshots: &[UsageSnapshot]) {
+        let _ = self.update_config_if_changed(|config| {
+            let mut changed = false;
+            for snapshot in snapshots {
+                if let Some(email) = snapshot.email.as_deref()
+                    && let Some(account) = config
+                        .accounts
+                        .iter_mut()
+                        .find(|a| a.id == snapshot.account_id)
+                    && account.email.as_deref() != Some(email)
+                {
+                    account.email = Some(email.to_string());
+                    changed = true;
+                }
+            }
+            Ok(changed)
+        });
+    }
+}
+
+async fn teardown_managed_cli(account: &AccountConfig) {
+    let Some(dir) = account.config_dir.as_deref() else {
+        return;
+    };
+    if !config::is_managed_cli_dir(Path::new(dir)) {
+        return;
+    }
+    let _ = login::run_logout(account.provider, Some(dir)).await;
+    #[cfg(target_os = "macos")]
+    if account.provider == ProviderKind::ClaudeCode {
+        login::delete_claude_keychain(account);
+    }
+    cleanup_managed_dir(Some(dir));
+}
+
+fn cleanup_managed_dir(dir: Option<&str>) {
+    let Some(dir) = dir.filter(|d| !d.trim().is_empty()) else {
+        return;
+    };
+    let path = Path::new(dir);
+    if config::is_managed_cli_dir(path) && path.exists() {
+        let _ = fs::remove_dir_all(path);
+    }
+}
+
+fn gc_orphaned_cli_dirs(config: &AppConfig) {
+    let referenced: HashSet<PathBuf> = config
+        .accounts
+        .iter()
+        .filter_map(|a| a.config_dir.as_deref())
+        .map(PathBuf::from)
+        .collect();
+    for dir in config::existing_managed_cli_dirs() {
+        if !referenced.contains(&dir) && config::is_managed_cli_dir(&dir) {
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+}

@@ -1,22 +1,10 @@
 #!/usr/bin/env sh
 set -eu
 
-# Package Burnrate as a macOS .dmg (and the bundled .app it wraps).
-#
-# `cargo tauri build` enables the custom-protocol feature, embeds the built
-# dist/ assets, and stamps the app with icons/icon.icns + an Info.plist, so the
-# packaged app shows the real Burnrate icon in the Dock -- unlike the bare
-# `cargo build --release` binary, which macOS draws with a generic icon when
-# Preferences makes it Dock-visible.
-#
-# DMG bundling only runs on macOS. Extra args are forwarded to `cargo tauri
-# build` (e.g. `package-dmg --target universal-apple-darwin`).
-#
-# Set APPLE_SIGNING_IDENTITY to code-sign the app with a stable identity. That
-# matters because macOS binds a keychain "Always Allow" grant to the requesting
-# app's code signature: an unsigned binary changes identity every build, so the
-# grant never persists and the app re-prompts on every launch. A Developer
-# ID-signed install gets a stable signature, so "Always Allow" sticks.
+# Package Burnrate as a native macOS .app bundle wrapped in a .dmg image.
+# - Set BURNRATE_UNIVERSAL=1 to build a universal (arm64 + x86_64) binary via lipo.
+# - Set APPLE_SIGNING_IDENTITY to sign with a Developer ID so macOS Keychain
+#   "Always Allow" grants persist across launches and Gatekeeper accepts the app.
 
 os="$(uname -s)"
 if [ "$os" != "Darwin" ]; then
@@ -24,26 +12,83 @@ if [ "$os" != "Darwin" ]; then
   exit 1
 fi
 
-if [ -n "${APPLE_SIGNING_IDENTITY:-}" ]; then
-  echo "package-dmg: signing with APPLE_SIGNING_IDENTITY=\"$APPLE_SIGNING_IDENTITY\""
-  cargo tauri build --bundles dmg "$@"
+version="$(sed -nE 's/^version = "([^"]+)"/\1/p' Cargo.toml | head -1)"
+
+if [ "${BURNRATE_UNIVERSAL:-0}" = "1" ]; then
+  arch="universal"
+  cargo build --release --target aarch64-apple-darwin "$@"
+  cargo build --release --target x86_64-apple-darwin "$@"
+  mkdir -p target/release
+  lipo -create \
+    target/aarch64-apple-darwin/release/burnrate \
+    target/x86_64-apple-darwin/release/burnrate \
+    -output target/release/burnrate
 else
-  echo "package-dmg: building UNSIGNED (--no-sign)." >&2
-  echo "  An unsigned app re-prompts for keychain access on every launch." >&2
-  hint="$(security find-identity -v -p codesigning 2>/dev/null \
-    | sed -nE 's/^[[:space:]]*[0-9]+\)[[:space:]]+[0-9A-F]+[[:space:]]+"(Developer ID Application:.*)"$/\1/p' \
-    | head -1)"
-  if [ -n "$hint" ]; then
-    echo "  To make 'Always Allow' persist, re-run signed:" >&2
-    echo "    APPLE_SIGNING_IDENTITY=\"$hint\" package-dmg" >&2
-  fi
-  cargo tauri build --no-sign --bundles dmg "$@"
+  arch="$(uname -m)"
+  cargo build --release "$@"
 fi
 
-dmg="$(find target -path '*/bundle/dmg/*.dmg' -type f 2>/dev/null | sort | tail -1)"
-if [ -n "$dmg" ]; then
-  echo "package-dmg: built $dmg"
+bundle_root="target/release/bundle"
+app_dir="$bundle_root/Burnrate.app"
+dmg_path="$bundle_root/Burnrate_${version}_${arch}.dmg"
+
+rm -rf "$app_dir" "$dmg_path"
+mkdir -p "$app_dir/Contents/MacOS" "$app_dir/Contents/Resources"
+cp target/release/burnrate "$app_dir/Contents/MacOS/burnrate"
+cp icons/icon.icns "$app_dir/Contents/Resources/icon.icns"
+
+cat > "$app_dir/Contents/Info.plist" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleDevelopmentRegion</key>
+  <string>en</string>
+  <key>CFBundleExecutable</key>
+  <string>burnrate</string>
+  <key>CFBundleIconFile</key>
+  <string>icon.icns</string>
+  <key>CFBundleIdentifier</key>
+  <string>com.jamesbrink.burnrate</string>
+  <key>CFBundleInfoDictionaryVersion</key>
+  <string>6.0</string>
+  <key>CFBundleName</key>
+  <string>Burnrate</string>
+  <key>CFBundlePackageType</key>
+  <string>APPL</string>
+  <key>CFBundleShortVersionString</key>
+  <string>${version}</string>
+  <key>CFBundleVersion</key>
+  <string>${version}</string>
+  <key>LSMinimumSystemVersion</key>
+  <string>13.0</string>
+  <key>LSUIElement</key>
+  <true/>
+  <key>NSHighResolutionCapable</key>
+  <true/>
+</dict>
+</plist>
+EOF
+
+if [ -n "${APPLE_SIGNING_IDENTITY:-}" ]; then
+  echo "package-dmg: signing with APPLE_SIGNING_IDENTITY=\"$APPLE_SIGNING_IDENTITY\""
+  codesign --force --options runtime --entitlements entitlements.macos.plist \
+    --sign "$APPLE_SIGNING_IDENTITY" --timestamp "$app_dir"
+  codesign --verify --deep --strict --verbose=2 "$app_dir"
 else
-  echo "package-dmg: build finished but no .dmg was found under target/**/bundle/dmg" >&2
-  exit 1
+  echo "package-dmg: ad-hoc signing Burnrate.app (set APPLE_SIGNING_IDENTITY for Developer ID)" >&2
+  codesign --force --sign - "$app_dir"
 fi
+
+staging="$(mktemp -d)"
+trap 'rm -rf "$staging"' EXIT
+cp -R "$app_dir" "$staging/Burnrate.app"
+ln -s /Applications "$staging/Applications"
+
+hdiutil create -volname "Burnrate" -srcfolder "$staging" -ov -format UDZO "$dmg_path"
+
+if [ -n "${APPLE_SIGNING_IDENTITY:-}" ]; then
+  codesign --force --sign "$APPLE_SIGNING_IDENTITY" --timestamp "$dmg_path"
+fi
+
+echo "package-dmg: built $dmg_path"

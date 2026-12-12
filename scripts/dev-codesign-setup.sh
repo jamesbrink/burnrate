@@ -2,14 +2,14 @@
 # One-time setup so local dev builds keep a *stable* code signature.
 #
 # Why: macOS binds a keychain "Always Allow" grant to an app's code signature.
-# An unsigned dev binary (`npm run dev` / `cargo run`) gets a brand-new code
+# An unsigned dev binary (`./scripts/dev` / `cargo run`) gets a brand-new code
 # identity on every recompile, so the keychain re-prompts for access after every
 # change — maddening. A signed-with-a-persistent-identity binary keeps the same
 # Designated Requirement across rebuilds, so the grant sticks.
 #
 # This creates a self-signed code-signing certificate named "burnrate-dev" in
 # your login keychain. It is for LOCAL signing only (never distributed). Pair it
-# with the cargo runner in .cargo/config.toml, which re-signs the binary on each
+# with the cargo runner in `scripts/dev` / `flake.nix`, which re-signs the binary on each
 # `cargo run`. After running this once, rebuilds keep the same keychain grant.
 set -eu
 
@@ -111,7 +111,7 @@ fi
 
 echo
 echo "Created '$IDENTITY'. Next:"
-echo "  1. Run: npm run dev"
+echo "  1. Run: ./scripts/dev"
 echo "  2. dev will never ask for your keychain password."
 if [ ! -f "$READY_MARKER" ]; then
   echo "  3. Signing is not yet authorized — run scripts/dev-codesign-setup.sh --authorize-key once."

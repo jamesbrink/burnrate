@@ -5,9 +5,14 @@ use chrono::{Duration as ChronoDuration, Utc};
 use reqwest::{Client, Url};
 use serde_json::json;
 
-use crate::models::{AccountConfig, SnapshotStatus, UsageBucketSnapshot, UsageSnapshot};
+use crate::{
+    config::default_auto_account,
+    models::{AccountConfig, ProviderKind, SnapshotStatus, UsageBucketSnapshot, UsageSnapshot},
+};
 
-use super::{bool_value, endpoint, number, primary_quota, require_token, text, validate_endpoint};
+use super::{
+    bool_value, endpoint, number, primary_quota, text, token_from_config, validate_endpoint,
+};
 
 const DEFAULT_REST_ENDPOINT: &str = "https://rest.runpod.io/v1";
 const DEFAULT_GRAPHQL_ENDPOINT: &str = "https://api.runpod.io/graphql";
@@ -51,8 +56,29 @@ struct ResourceSummary {
     active_endpoints: usize,
 }
 
+pub(crate) fn detect() -> Option<AccountConfig> {
+    let key = std::env::var("RUNPOD_API_KEY").ok()?;
+    if key.trim().is_empty() {
+        return None;
+    }
+    Some(default_auto_account(
+        "runpod-env",
+        ProviderKind::Runpod,
+        "Runpod",
+        std::path::PathBuf::from("env:RUNPOD_API_KEY"),
+    ))
+}
+
 pub(crate) async fn fetch(http: &Client, account: &AccountConfig) -> Result<UsageSnapshot> {
-    let token = require_token(account)?;
+    let token = token_from_config(account)?
+        .or_else(|| {
+            std::env::var("RUNPOD_API_KEY")
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+        })
+        .ok_or_else(|| {
+            anyhow!("Missing Runpod API key. Add one in Accounts or set RUNPOD_API_KEY.")
+        })?;
     let rest_base = endpoint(account, "BURNRATE_RUNPOD_REST_URL", DEFAULT_REST_ENDPOINT)?;
     let graphql_url = graphql_endpoint(account, &rest_base)?;
 
@@ -567,6 +593,9 @@ mod tests {
             aws_categories: Vec::new(),
             copilot_plan: None,
             copilot_custom_limit: None,
+            refresh_policy: crate::models::RefreshPolicy::Inherit,
+            monthly_budget_usd: None,
+            notifications: Default::default(),
             order_index: None,
             created_at: Utc::now(),
             updated_at: Utc::now(),

@@ -1,163 +1,247 @@
-use std::sync::Mutex;
-use std::time::{Duration, Instant};
+//! Native system tray (`tray-icon` + `muda`), macOS Dock/Activation policy,
+//! and tray summary aggregation.
 
-use chrono::Utc;
-use tauri::{
-    App, AppHandle, Emitter, Manager, PhysicalPosition, PhysicalRect, PhysicalSize, Wry,
-    image::Image,
-    menu::{IsMenuItem, Menu, MenuItem},
-    tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    mpsc::Sender,
 };
 
-use crate::models::{SnapshotStatus, TraySummary, UsageSnapshot};
+use anyhow::{Context, Result};
+use chrono::Utc;
+use muda::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
+use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
-const TRAY_ID: &str = "main";
-pub(crate) const MAIN_WINDOW: &str = "main";
-pub(crate) const TRAY_WINDOW: &str = "tray";
+use crate::models::{MenuBarDisplay, SnapshotStatus, TraySummary, UsageSnapshot};
 
-/// After the popover hides (toggle or blur), ignore a re-show for this long.
-/// Clicking the status item first blurs the popover (hiding it) and then fires
-/// a click event; without this guard the click would immediately reopen it.
-const TRAY_REOPEN_GUARD: Duration = Duration::from_millis(250);
-/// Gap (in logical px, scaled to physical at use) between the popover and the
-/// work-area edges, and the drop below the cursor.
-const TRAY_MARGIN: f64 = 8.0;
-const TRAY_OFFSET_Y: f64 = 12.0;
+const MENU_TOGGLE_HUD: &str = "toggle-hud";
+const MENU_OPEN_DASHBOARD: &str = "open-dashboard";
+const MENU_REFRESH: &str = "refresh";
+#[cfg(feature = "updater")]
+const MENU_CHECK_UPDATES: &str = "check-updates";
+const MENU_QUIT: &str = "quit";
 
-/// Runtime UI state for the tray popover window, managed by Tauri. Kept separate
-/// from `AppState` so window concerns don't leak into config/provider state.
-#[derive(Default)]
-pub(crate) struct TrayWindowState {
-    inner: Mutex<TrayWindowInner>,
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct TrayClickAnchor {
+    pub icon_center_x_px: f64,
+    /// Used on non-macOS platforms; macOS derives the exact menu-bar bottom from `NSScreen::visibleFrame`.
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
+    pub icon_bottom_y_px: f64,
 }
 
-#[derive(Default)]
-struct TrayWindowInner {
-    /// When the popover was last hidden (toggle or blur), to drive the reopen guard.
-    last_hidden_at: Option<Instant>,
-    /// Cursor anchor (global physical desktop coords) recorded at show time, so a
-    /// later content resize can re-run `popup_position` and stay anchored on the
-    /// monitor where the tray was clicked.
-    last_anchor: Option<PhysicalPosition<f64>>,
+static HUD_IS_OPEN: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn set_hud_open_flag(open: bool) {
+    HUD_IS_OPEN.store(open, Ordering::Relaxed);
 }
 
-impl TrayWindowState {
-    fn mark_hidden(&self) {
-        self.inner
-            .lock()
-            .expect("tray window state lock")
-            .last_hidden_at = Some(Instant::now());
-    }
-
-    fn set_anchor(&self, anchor: PhysicalPosition<f64>) {
-        self.inner
-            .lock()
-            .expect("tray window state lock")
-            .last_anchor = Some(anchor);
-    }
-
-    pub(crate) fn anchor(&self) -> Option<PhysicalPosition<f64>> {
-        self.inner
-            .lock()
-            .expect("tray window state lock")
-            .last_anchor
-    }
-
-    fn should_suppress_show(&self, now: Instant) -> bool {
-        self.inner
-            .lock()
-            .expect("tray window state lock")
-            .last_hidden_at
-            .is_some_and(|hidden| should_suppress_show(hidden, now, TRAY_REOPEN_GUARD))
-    }
+#[derive(Debug, Clone)]
+pub(crate) enum TrayAction {
+    ToggleHud {
+        anchor: Option<TrayClickAnchor>,
+    },
+    #[cfg(target_os = "macos")]
+    DismissHud,
+    OpenDashboard,
+    OpenFromNotification {
+        account_id: Option<String>,
+    },
+    RefreshFree,
+    #[cfg(feature = "updater")]
+    CheckUpdates,
+    Quit,
 }
 
-/// Pure timing decision for the reopen guard (unit-tested).
-fn should_suppress_show(last_hidden_at: Instant, now: Instant, guard: Duration) -> bool {
-    now.duration_since(last_hidden_at) < guard
+pub(crate) struct TrayHandle {
+    tray: TrayIcon,
+    #[cfg(target_os = "macos")]
+    _outside_click_monitor: Option<objc2::rc::Retained<objc2::runtime::AnyObject>>,
 }
 
-/// Pure height clamp for the tray content resize (unit-tested): fit `content +
-/// chrome` into `[min, work_height - 2*margin]`, never returning a height taller
-/// than the available work area even on a very small screen.
-pub(crate) fn clamp_tray_height(
-    content_height: f64,
-    chrome: f64,
-    work_height: f64,
-    margin: f64,
-    min: f64,
-) -> f64 {
-    let available = (work_height - 2.0 * margin).max(1.0);
-    let lower = min.min(available);
-    (content_height + chrome).ceil().clamp(lower, available)
-}
+impl TrayHandle {
+    pub(crate) fn install(
+        action_tx: Sender<TrayAction>,
+        wake_ui: impl Fn() + Send + Sync + 'static,
+    ) -> Result<Self> {
+        let toggle_hud = MenuItem::with_id(MENU_TOGGLE_HUD, "Toggle Quick HUD", true, None);
+        let open_dashboard =
+            MenuItem::with_id(MENU_OPEN_DASHBOARD, "Open Dashboard & Settings", true, None);
+        let refresh = MenuItem::with_id(MENU_REFRESH, "Refresh Providers", true, None);
+        #[cfg(feature = "updater")]
+        let check_updates = MenuItem::with_id(MENU_CHECK_UPDATES, "Check for Updates…", true, None);
+        let separator = PredefinedMenuItem::separator();
+        let quit = MenuItem::with_id(MENU_QUIT, "Quit Burnrate", true, None);
 
-pub(crate) struct TraySizeInput {
-    pub(crate) content_width: f64,
-    pub(crate) content_height: f64,
-    pub(crate) chrome_width: f64,
-    pub(crate) chrome_height: f64,
-}
+        let menu = Menu::new();
+        menu.append(&toggle_hud)?;
+        menu.append(&open_dashboard)?;
+        menu.append(&refresh)?;
+        #[cfg(feature = "updater")]
+        menu.append(&check_updates)?;
+        menu.append(&separator)?;
+        menu.append(&quit)?;
 
-pub(crate) struct TraySizeLimits {
-    pub(crate) work_width: f64,
-    pub(crate) work_height: f64,
-    pub(crate) margin: f64,
-    pub(crate) min_content_width: f64,
-    pub(crate) min_height: f64,
-    pub(crate) max_height: f64,
-    pub(crate) max_content_width: f64,
-}
+        let icon = load_tray_icon()?;
+        let builder = TrayIconBuilder::new()
+            .with_tooltip("Burnrate")
+            .with_menu(Box::new(menu))
+            .with_menu_on_left_click(false);
+        #[cfg(target_os = "macos")]
+        let builder = builder.with_icon_templated(icon);
+        #[cfg(not(target_os = "macos"))]
+        let builder = builder.with_icon(icon);
+        let tray = builder
+            .build()
+            .context("failed to create system tray icon")?;
 
-/// Pure size clamp for the tray content resize (unit-tested): fit reported
-/// content plus native chrome inside the clicked monitor's safe work area while
-/// preserving compact minimums and capping adaptive width to the design maximum.
-pub(crate) fn clamp_tray_size(input: TraySizeInput, limits: TraySizeLimits) -> (f64, f64) {
-    let available_width = (limits.work_width - 2.0 * limits.margin).max(1.0);
-    let width_floor = (limits.min_content_width + input.chrome_width)
-        .ceil()
-        .min(available_width);
-    let width_ceiling = (limits.max_content_width + input.chrome_width)
-        .ceil()
-        .min(available_width)
-        .max(width_floor);
-    let width = (input.content_width + input.chrome_width)
-        .ceil()
-        .clamp(width_floor, width_ceiling);
-    let available_height = (limits.work_height - 2.0 * limits.margin).max(1.0);
-    let height_floor = limits.min_height.min(available_height);
-    let height_ceiling = limits.max_height.min(available_height).max(height_floor);
-    let height = clamp_tray_height(
-        input.content_height,
-        input.chrome_height,
-        limits.work_height,
-        limits.margin,
-        limits.min_height,
-    )
-    .clamp(height_floor, height_ceiling);
-    (width, height)
-}
+        // Forward tray icon left-clicks & menu item selections on lightweight threads
+        // and immediately wake the egui event loop (including while hidden).
+        let wake = std::sync::Arc::new(wake_ui);
+        let tx_click = action_tx.clone();
+        let wake_click = wake.clone();
+        std::thread::Builder::new()
+            .name("burnrate-tray-clicks".to_string())
+            .spawn(move || {
+                let rx = TrayIconEvent::receiver();
+                while let Ok(event) = rx.recv() {
+                    if let TrayIconEvent::Click {
+                        button: MouseButton::Left,
+                        button_state: MouseButtonState::Up,
+                        position,
+                        rect,
+                        ..
+                    } = event
+                    {
+                        let anchor = if rect.size.width > 0 && rect.size.height > 0 {
+                            TrayClickAnchor {
+                                icon_center_x_px: rect.position.x
+                                    + f64::from(rect.size.width) * 0.5,
+                                icon_bottom_y_px: rect.position.y + f64::from(rect.size.height),
+                            }
+                        } else {
+                            TrayClickAnchor {
+                                icon_center_x_px: position.x,
+                                icon_bottom_y_px: position.y,
+                            }
+                        };
+                        let _ = tx_click.send(TrayAction::ToggleHud {
+                            anchor: Some(anchor),
+                        });
+                        wake_click();
+                    }
+                }
+            })
+            .ok();
 
-pub(crate) fn summarize(snapshots: &[UsageSnapshot]) -> TraySummary {
-    let critical_count = snapshots
-        .iter()
-        .filter(|snapshot| {
-            matches!(
-                snapshot.status,
-                SnapshotStatus::Exhausted | SnapshotStatus::Error
-            )
+        let tx_menu = action_tx.clone();
+        let wake_menu = wake.clone();
+        std::thread::Builder::new()
+            .name("burnrate-tray-menu".to_string())
+            .spawn(move || {
+                let rx = MenuEvent::receiver();
+                while let Ok(event) = rx.recv() {
+                    let action = match event.id.as_ref() {
+                        MENU_TOGGLE_HUD => Some(TrayAction::ToggleHud { anchor: None }),
+                        MENU_OPEN_DASHBOARD => Some(TrayAction::OpenDashboard),
+                        MENU_REFRESH => Some(TrayAction::RefreshFree),
+                        #[cfg(feature = "updater")]
+                        MENU_CHECK_UPDATES => Some(TrayAction::CheckUpdates),
+                        MENU_QUIT => Some(TrayAction::Quit),
+                        _ => None,
+                    };
+                    if let Some(action) = action {
+                        let _ = tx_menu.send(action);
+                        wake_menu();
+                    }
+                }
+            })
+            .ok();
+
+        #[cfg(target_os = "macos")]
+        let outside_click_monitor = install_macos_outside_click_monitor(action_tx, wake);
+
+        Ok(Self {
+            tray,
+            #[cfg(target_os = "macos")]
+            _outside_click_monitor: outside_click_monitor,
         })
+    }
+
+    pub(crate) fn update_summary(&self, summary: &TraySummary) {
+        let _ = self.tray.set_tooltip(Some(summary.label.as_str()));
+        self.tray.set_title(summary.menubar_title.as_deref());
+    }
+
+    pub(crate) fn anchor(&self) -> Option<TrayClickAnchor> {
+        let rect = self.tray.rect()?;
+        if rect.size.width > 0 && rect.size.height > 0 {
+            Some(TrayClickAnchor {
+                icon_center_x_px: rect.position.x + f64::from(rect.size.width) * 0.5,
+                icon_bottom_y_px: rect.position.y + f64::from(rect.size.height),
+            })
+        } else {
+            None
+        }
+    }
+}
+
+fn load_tray_icon() -> Result<Icon> {
+    #[cfg(target_os = "linux")]
+    const PNG_BYTES: &[u8] = include_bytes!("../icons/tray-linux@2x.png");
+    #[cfg(not(target_os = "linux"))]
+    const PNG_BYTES: &[u8] = include_bytes!("../icons/tray@2x.png");
+
+    let decoded = image::load_from_memory(PNG_BYTES)
+        .context("failed to decode embedded tray icon PNG")?
+        .into_rgba8();
+    let (width, height) = decoded.dimensions();
+    Icon::from_rgba(decoded.into_raw(), width, height).context("failed to construct tray Icon")
+}
+
+pub(crate) fn load_window_icon() -> Option<egui::IconData> {
+    const ICON_PNG: &[u8] = include_bytes!("../icons/128x128.png");
+    let decoded = image::load_from_memory(ICON_PNG).ok()?.into_rgba8();
+    let (width, height) = decoded.dimensions();
+    Some(egui::IconData {
+        rgba: decoded.into_raw(),
+        width,
+        height,
+    })
+}
+
+#[cfg(test)]
+pub(crate) fn summarize(snapshots: &[UsageSnapshot]) -> TraySummary {
+    summarize_with_display(snapshots, MenuBarDisplay::StatusBadge)
+}
+
+pub(crate) fn summarize_with_display(
+    snapshots: &[UsageSnapshot],
+    display: MenuBarDisplay,
+) -> TraySummary {
+    let error_count = snapshots
+        .iter()
+        .filter(|s| s.status == SnapshotStatus::Error)
         .count();
+    let exhausted_count = snapshots
+        .iter()
+        .filter(|s| s.status == SnapshotStatus::Exhausted)
+        .count();
+    let critical_count = error_count + exhausted_count;
     let warning_count = snapshots
         .iter()
-        .filter(|snapshot| snapshot.status == SnapshotStatus::Warning)
+        .filter(|s| s.status == SnapshotStatus::Warning)
         .count();
     let stale_count = snapshots
         .iter()
-        .filter(|snapshot| snapshot.status == SnapshotStatus::Stale)
+        .filter(|s| s.status == SnapshotStatus::Stale)
+        .count();
+    let pending_count = snapshots
+        .iter()
+        .filter(|s| s.status == SnapshotStatus::ManualPending)
         .count();
 
-    let status = if critical_count > 0 {
+    let status = if error_count > 0 {
+        SnapshotStatus::Error
+    } else if exhausted_count > 0 {
         SnapshotStatus::Exhausted
     } else if warning_count > 0 {
         SnapshotStatus::Warning
@@ -165,17 +249,91 @@ pub(crate) fn summarize(snapshots: &[UsageSnapshot]) -> TraySummary {
         SnapshotStatus::Stale
     } else if snapshots.is_empty() {
         SnapshotStatus::NotConfigured
+    } else if pending_count == snapshots.len() {
+        SnapshotStatus::ManualPending
     } else {
         SnapshotStatus::Healthy
     };
 
+    let plural = |n: usize, singular: &str, plural: &str| {
+        if n == 1 {
+            format!("{n} {singular}")
+        } else {
+            format!("{n} {plural}")
+        }
+    };
     let label = match status {
         SnapshotStatus::Healthy => "Burnrate: all quotas healthy".to_string(),
-        SnapshotStatus::Warning => format!("Burnrate: {warning_count} warning"),
-        SnapshotStatus::Exhausted => format!("Burnrate: {critical_count} critical"),
+        SnapshotStatus::Warning => {
+            format!(
+                "Burnrate: {}",
+                plural(warning_count, "low quota", "low quotas")
+            )
+        }
+        SnapshotStatus::Exhausted => format!("Burnrate: {exhausted_count} critical"),
+        SnapshotStatus::Error => {
+            format!(
+                "Burnrate: {}",
+                plural(error_count, "refresh error", "refresh errors")
+            )
+        }
+        SnapshotStatus::Stale => {
+            format!(
+                "Burnrate: {}",
+                plural(stale_count, "stale reading", "stale readings")
+            )
+        }
         SnapshotStatus::NotConfigured => "Burnrate: no enabled accounts".to_string(),
-        SnapshotStatus::Error => "Burnrate: refresh error".to_string(),
-        SnapshotStatus::Stale => "Burnrate: data is stale".to_string(),
+        SnapshotStatus::ManualPending => format!(
+            "Burnrate: {} awaiting fetch",
+            plural(pending_count, "account", "accounts")
+        ),
+    };
+
+    let menubar_title = match display {
+        MenuBarDisplay::IconOnly => None,
+        MenuBarDisplay::StatusBadge => {
+            if critical_count > 0 {
+                Some(format!("!{critical_count}"))
+            } else if warning_count > 0 {
+                Some(format!("⚠{warning_count}"))
+            } else if stale_count > 0 {
+                Some("~".to_string())
+            } else {
+                None
+            }
+        }
+        MenuBarDisplay::WorstQuota => {
+            if error_count > 0 {
+                Some(format!("!{error_count}"))
+            } else {
+                // Find the lowest remaining % across ALL bounded buckets (skipping local-projected).
+                let worst_rem = snapshots
+                    .iter()
+                    .filter(|s| {
+                        !matches!(
+                            s.status,
+                            SnapshotStatus::ManualPending | SnapshotStatus::NotConfigured
+                        )
+                    })
+                    .flat_map(|s| s.usage_buckets.iter())
+                    .filter(|b| !b.id.eq_ignore_ascii_case("local-projected"))
+                    .filter_map(|b| {
+                        crate::notifications::bucket_used_pct(b)
+                            .map(|used| (100.0 - used).clamp(0.0, 100.0))
+                    })
+                    .fold(f64::INFINITY, f64::min);
+                if worst_rem.is_finite() {
+                    Some(format!("{:.0}% left", worst_rem.clamp(0.0, 100.0)))
+                } else if critical_count > 0 {
+                    Some(format!("!{critical_count}"))
+                } else if warning_count > 0 {
+                    Some(format!("⚠{warning_count}"))
+                } else {
+                    None
+                }
+            }
+        }
     };
 
     TraySummary {
@@ -183,112 +341,50 @@ pub(crate) fn summarize(snapshots: &[UsageSnapshot]) -> TraySummary {
         status,
         critical_count,
         warning_count,
+        error_count,
+        exhausted_count,
+        stale_count,
+        menubar_title,
         updated_at: Utc::now(),
     }
 }
 
-pub(crate) fn install(app: &mut App<Wry>) -> tauri::Result<()> {
-    rebuild(app.handle())
-}
-
-pub(crate) fn rebuild(app: &AppHandle<Wry>) -> tauri::Result<()> {
-    let panel = MenuItem::with_id(app, "panel", "Open Panel", true, None::<&str>)?;
-    let preferences =
-        MenuItem::with_id(app, "preferences", "Open Preferences", true, None::<&str>)?;
-    let refresh = MenuItem::with_id(app, "refresh", "Refresh", true, None::<&str>)?;
-    let quit = MenuItem::with_id(app, "quit", "Quit Burnrate", true, None::<&str>)?;
-    // Only advertise "Check for Updates…" where the in-app updater actually
-    // works (a signed, bundled macOS app); on other builds it would be a no-op.
-    let check_updates = if crate::updater::updater_available() {
-        Some(MenuItem::with_id(
-            app,
-            "check-updates",
-            "Check for Updates…",
-            true,
-            None::<&str>,
-        )?)
-    } else {
-        None
-    };
-    let mut items: Vec<&dyn IsMenuItem<Wry>> = vec![&panel, &preferences, &refresh];
-    if let Some(ref check_updates) = check_updates {
-        items.push(check_updates);
-    }
-    items.push(&quit);
-    let menu = Menu::with_items(app, &items)?;
-
-    let _ = app.remove_tray_by_id(TRAY_ID);
-
-    let tray_builder = TrayIconBuilder::with_id(TRAY_ID).icon(tray_icon()?);
-    #[cfg(target_os = "macos")]
-    let tray_builder = tray_builder.icon_as_template(true);
-
-    tray_builder
-        .tooltip("Burnrate")
-        .menu(&menu)
-        // Linux uses tray-icon's AppIndicator backend, where this flag is
-        // unsupported; Waybar may still open the menu on primary click instead
-        // of emitting a Click event. Keep the handler below for hosts that do
-        // emit activation, and keep "Open Panel" first in the menu as the
-        // Linux fallback.
-        .show_menu_on_left_click(false)
-        .on_menu_event(|app, event| match event.id().as_ref() {
-            "panel" => show_tray_window_near_cursor(app),
-            "preferences" => show_main_window(app),
-            "refresh" => {
-                let _ = app.emit("burnrate-refresh-requested", ());
-            }
-            "check-updates" => {
-                // Surface the window first: the manual check's feedback is a
-                // dialog in Preferences, useless while the window is hidden.
-                show_main_window(app);
-                let _ = app.emit("burnrate-check-update-requested", ());
-            }
-            "quit" => app.exit(0),
-            _ => {}
-        })
-        .on_tray_icon_event(|tray, event| {
-            if let TrayIconEvent::Click {
-                button: MouseButton::Left,
-                button_state: MouseButtonState::Up,
-                position,
-                ..
-            } = event
-            {
-                show_tray_window(tray.app_handle(), position);
-            }
-        })
-        .build(app)?;
-
-    Ok(())
-}
-
-fn show_tray_window_near_cursor(app: &AppHandle<Wry>) {
-    let position = app
-        .cursor_position()
-        .unwrap_or_else(|_| fallback_tray_anchor(app));
-    show_tray_window(app, position);
-}
-
 #[cfg(target_os = "macos")]
-pub(crate) fn apply_activation_policy(app: &AppHandle<Wry>, hide_from_dock: bool) {
-    let policy = if hide_from_dock {
-        tauri::ActivationPolicy::Accessory
-    } else {
-        tauri::ActivationPolicy::Regular
+pub(crate) fn apply_activation_policy(hide_from_dock: bool) {
+    use objc2::MainThreadMarker;
+    use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy};
+
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
     };
-    let _ = app.set_activation_policy(policy);
+    let app = NSApplication::sharedApplication(mtm);
+    let policy = if hide_from_dock {
+        NSApplicationActivationPolicy::Accessory
+    } else {
+        NSApplicationActivationPolicy::Regular
+    };
+    app.setActivationPolicy(policy);
 }
 
 #[cfg(not(target_os = "macos"))]
-pub(crate) fn apply_activation_policy(_app: &AppHandle<Wry>, _hide_from_dock: bool) {}
+pub(crate) fn apply_activation_policy(_hide_from_dock: bool) {}
 
-/// On macOS the Dock icon comes from the `.app` bundle's `CFBundleIconFile`. A
-/// bare binary (`cargo build` / `cargo install burnrate`) has no bundle, so
-/// when Preferences flips the activation policy to `Regular` the Dock shows a
-/// generic executable icon. Set the application icon at runtime from the
-/// embedded PNG so the unbundled binary still shows the Burnrate icon. The
-/// bundled app already ships a multi-resolution `icon.icns`, so leave it be.
+#[cfg(target_os = "macos")]
+pub(crate) fn activate_app() {
+    use objc2::MainThreadMarker;
+    use objc2_app_kit::NSApplication;
+
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    let app = NSApplication::sharedApplication(mtm);
+    #[allow(deprecated)]
+    app.activateIgnoringOtherApps(true);
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn activate_app() {}
+
 #[cfg(target_os = "macos")]
 pub(crate) fn set_dock_icon_if_unbundled() {
     use objc2::{AnyThread, MainThreadMarker};
@@ -297,7 +393,10 @@ pub(crate) fn set_dock_icon_if_unbundled() {
 
     const ICON_PNG: &[u8] = include_bytes!("../icons/icon.png");
 
-    if running_in_app_bundle() {
+    let in_bundle = std::env::current_exe()
+        .map(|p| p.to_string_lossy().contains(".app/Contents/MacOS/"))
+        .unwrap_or(false);
+    if in_bundle {
         return;
     }
     let Some(mtm) = MainThreadMarker::new() else {
@@ -308,247 +407,283 @@ pub(crate) fn set_dock_icon_if_unbundled() {
         return;
     };
     let app = NSApplication::sharedApplication(mtm);
-    // SAFETY: `NSApplication` is touched on the main thread (proven by `mtm`)
-    // and `image` is a valid, freshly-decoded `NSImage`.
     unsafe { app.setApplicationIconImage(Some(&image)) };
 }
 
 #[cfg(not(target_os = "macos"))]
 pub(crate) fn set_dock_icon_if_unbundled() {}
 
+/// Rebinds macOS's default winit `⌘Q` ("Quit Burnrate" → `terminate:`) menu item
+/// to `performClose:` so pressing `Cmd+Q` hides the Dashboard to the menu bar
+/// instead of terminating the background tray agent. Users can still fully exit
+/// via "Quit Burnrate" in the system tray menu.
 #[cfg(target_os = "macos")]
-pub(crate) fn running_in_app_bundle() -> bool {
-    std::env::current_exe()
-        .map(|path| path_is_in_app_bundle(&path.to_string_lossy()))
-        .unwrap_or(false)
-}
+pub(crate) fn configure_macos_cmd_q_hides_to_tray() -> bool {
+    use objc2::{MainThreadMarker, sel};
+    use objc2_app_kit::NSApplication;
+    use objc2_foundation::NSString;
 
-#[cfg(target_os = "macos")]
-fn path_is_in_app_bundle(path: &str) -> bool {
-    path.contains(".app/Contents/MacOS/")
-}
-
-pub(crate) fn update_summary(app: &AppHandle<Wry>, summary: &TraySummary) {
-    if let Some(tray) = app.tray_by_id(TRAY_ID) {
-        let _ = tray.set_tooltip(Some(summary.label.as_str()));
-    }
-}
-
-pub(crate) fn show_main_window(app: &AppHandle<Wry>) {
-    if let Some(window) = app.get_webview_window(MAIN_WINDOW) {
-        if let Ok(icon) = app_icon() {
-            let _ = window.set_icon(icon);
-        }
-        #[cfg(target_os = "macos")]
-        {
-            apply_activation_policy(app, false);
-            let _ = app.show();
-        }
-        let _ = window.unminimize();
-        let _ = window.show();
-        let _ = window.set_focus();
-    }
-}
-
-pub(crate) fn close_main_window(app: &AppHandle<Wry>) {
-    if let Some(window) = app.get_webview_window(MAIN_WINDOW) {
-        let _ = window.hide();
-    }
-    #[cfg(target_os = "macos")]
-    apply_activation_policy(app, true);
-}
-
-fn show_tray_window(app: &AppHandle<Wry>, position: tauri::PhysicalPosition<f64>) {
-    let Some(window) = app.get_webview_window(TRAY_WINDOW) else {
-        return;
+    let Some(mtm) = MainThreadMarker::new() else {
+        return false;
     };
-    // Clicking the tray icon while open closes it.
-    if window.is_visible().unwrap_or(false) {
-        hide_tray_window(app);
-        return;
-    }
-    let tray_state = app.state::<TrayWindowState>();
-    // Beat the blur→click race: a status-item click first blurs (hides) the
-    // popover, then fires this event; suppress the immediate reopen.
-    if tray_state.should_suppress_show(Instant::now()) {
-        return;
-    }
-
-    // Work in global physical pixels anchored to the monitor under the cursor —
-    // not the window's current monitor — so the popover opens on whichever
-    // display the tray was clicked on, and lands correctly under mixed DPI.
-    let (scale, work_pos, work_size) = cursor_monitor_geometry(app, position);
-    // outer_size() is physical at the window's *current* monitor scale; the
-    // popover will render at the cursor monitor's scale, so convert through
-    // logical to size it for the target display (mixed-DPI correctness).
-    let current_scale = window.scale_factor().unwrap_or(scale);
-    let window_size = window
-        .outer_size()
-        .map(|size| {
-            let logical = size.to_logical::<f64>(current_scale);
-            PhysicalSize::new(logical.width * scale, logical.height * scale)
-        })
-        .unwrap_or_else(|_| PhysicalSize::new(360.0 * scale, 440.0 * scale));
-    tray_state.set_anchor(position);
-    let target = popup_position(
-        position,
-        window_size,
-        work_pos,
-        work_size,
-        TRAY_MARGIN * scale,
-        TRAY_OFFSET_Y * scale,
-    );
-    // Position while still hidden (physical coords are unambiguous across
-    // monitors), then reveal.
-    let _ = window.set_position(PhysicalPosition::new(
-        target.x.round() as i32,
-        target.y.round() as i32,
-    ));
-    let _ = window.show();
-    #[cfg(target_os = "macos")]
-    activate_app();
-    let _ = window.set_focus();
-    let _ = app.emit("burnrate-refresh-requested", ());
-}
-
-/// Physical work-area geometry (scale, origin, size) of the monitor under
-/// `point`, falling back to the primary monitor, then a sane default.
-pub(crate) fn cursor_monitor_geometry(
-    app: &AppHandle<Wry>,
-    point: PhysicalPosition<f64>,
-) -> (f64, PhysicalPosition<f64>, PhysicalSize<f64>) {
-    let monitor = app
-        .monitor_from_point(point.x, point.y)
-        .ok()
-        .flatten()
-        .or_else(|| app.primary_monitor().ok().flatten());
-    match monitor {
-        Some(monitor) => {
-            let area = monitor.work_area();
-            (
-                monitor.scale_factor(),
-                PhysicalPosition::new(area.position.x as f64, area.position.y as f64),
-                PhysicalSize::new(area.size.width as f64, area.size.height as f64),
-            )
+    let app = NSApplication::sharedApplication(mtm);
+    let Some(main_menu) = app.mainMenu() else {
+        return false;
+    };
+    let Some(app_item) = main_menu.itemAtIndex(0) else {
+        return false;
+    };
+    let Some(app_submenu) = app_item.submenu() else {
+        return false;
+    };
+    let q_key = NSString::from_str("q");
+    let empty_key = NSString::from_str("");
+    let new_title = NSString::from_str("Close to Menu Bar");
+    let count = app_submenu.numberOfItems();
+    let mut patched = false;
+    for idx in 0..count {
+        if let Some(item) = app_submenu.itemAtIndex(idx) {
+            let is_terminate = item.action() == Some(sel!(terminate:));
+            let is_cmd_q = item.keyEquivalent().isEqualToString(&q_key);
+            if is_terminate || is_cmd_q {
+                item.setTitle(&new_title);
+                // Clear AppKit's ⌘Q shortcut so Cmd+Q flows to egui without
+                // beeping on the borderless HUD window, and retarget clicks
+                // on the menu item to performClose: instead of terminate:.
+                item.setKeyEquivalent(&empty_key);
+                unsafe {
+                    item.setAction(Some(sel!(performClose:)));
+                    item.setTarget(None);
+                }
+                patched = true;
+            }
         }
-        None => (
-            1.0,
-            PhysicalPosition::new(0.0, 0.0),
-            PhysicalSize::new(1920.0, 1080.0),
-        ),
     }
+    patched
 }
 
-fn fallback_tray_anchor(app: &AppHandle<Wry>) -> PhysicalPosition<f64> {
-    app.primary_monitor()
-        .ok()
-        .flatten()
-        .map(|monitor| fallback_anchor_for_work_area(monitor.work_area()))
-        .unwrap_or_else(|| PhysicalPosition::new(1920.0 - TRAY_MARGIN, TRAY_MARGIN))
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn configure_macos_cmd_q_hides_to_tray() -> bool {
+    true
 }
 
-fn fallback_anchor_for_work_area(work_area: &PhysicalRect<i32, u32>) -> PhysicalPosition<f64> {
-    PhysicalPosition::new(
-        work_area.position.x as f64 + work_area.size.width as f64 - TRAY_MARGIN,
-        work_area.position.y as f64 + TRAY_MARGIN,
-    )
-}
-
-pub(crate) fn hide_tray_window(app: &AppHandle<Wry>) {
-    if let Some(window) = app.get_webview_window(TRAY_WINDOW) {
-        let _ = window.hide();
-    }
-    app.state::<TrayWindowState>().mark_hidden();
-}
-
-/// Bring the process to the foreground so the borderless popover can become the
-/// key window under Accessory activation policy (otherwise it never receives the
-/// blur that dismisses it).
+/// Installs a permission-free AppKit global mouse-down monitor that fires ONLY
+/// for clicks in OTHER apps, dismissing the non-activating Burnrate HUD without
+/// ever stealing focus from the user's active window.
 #[cfg(target_os = "macos")]
-fn activate_app() {
+fn install_macos_outside_click_monitor(
+    action_tx: Sender<TrayAction>,
+    wake: std::sync::Arc<dyn Fn() + Send + Sync>,
+) -> Option<objc2::rc::Retained<objc2::runtime::AnyObject>> {
+    use std::ptr::NonNull;
+
+    use block2::RcBlock;
+    use objc2_app_kit::{NSEvent, NSEventMask};
+
+    let mask =
+        NSEventMask::LeftMouseDown | NSEventMask::RightMouseDown | NSEventMask::OtherMouseDown;
+    let block = RcBlock::new(move |_event: NonNull<NSEvent>| {
+        if HUD_IS_OPEN.load(Ordering::Relaxed) {
+            let _ = action_tx.send(TrayAction::DismissHud);
+            wake();
+        }
+    });
+    NSEvent::addGlobalMonitorForEventsMatchingMask_handler(mask, &block)
+}
+
+/// Configures the borderless HUD window on macOS so it floats over all Spaces
+/// and fullscreen apps via `orderFrontRegardless` without activating Burnrate
+/// or defocusing the user's current foreground application.
+#[cfg(target_os = "macos")]
+pub(crate) fn configure_macos_hud_window() -> bool {
+    use objc2::MainThreadMarker;
+    use objc2_app_kit::{NSApplication, NSWindowCollectionBehavior};
+    use objc2_foundation::NSString;
+
+    let Some(mtm) = MainThreadMarker::new() else {
+        return false;
+    };
+    let app = NSApplication::sharedApplication(mtm);
+    let target_title = NSString::from_str("Burnrate HUD");
+    let windows = app.windows();
+    for window in windows.iter() {
+        if window.title().isEqualToString(&target_title) {
+            window.setOpaque(false);
+            window.setHasShadow(true);
+            window.setCollectionBehavior(
+                NSWindowCollectionBehavior::CanJoinAllSpaces
+                    | NSWindowCollectionBehavior::FullScreenAuxiliary
+                    | NSWindowCollectionBehavior::Transient,
+            );
+            window.orderFrontRegardless();
+            window.invalidateShadow();
+            return true;
+        }
+    }
+    false
+}
+
+/// Refreshes macOS's native drop shadow mask for the transparent rounded HUD window
+/// after a height change (e.g. expanding/collapsing an account row).
+#[cfg(target_os = "macos")]
+pub(crate) fn invalidate_macos_hud_shadow() {
     use objc2::MainThreadMarker;
     use objc2_app_kit::NSApplication;
+    use objc2_foundation::NSString;
 
     let Some(mtm) = MainThreadMarker::new() else {
         return;
     };
     let app = NSApplication::sharedApplication(mtm);
-    // `activateIgnoringOtherApps` is deprecated in favor of `NSApp.activate`, but
-    // it's the variant that reliably activates across the macOS versions we ship.
-    #[allow(deprecated)]
-    app.activateIgnoringOtherApps(true);
-}
-
-/// Give the tray popover the native macOS translucent material + rounded corners.
-#[cfg(target_os = "macos")]
-pub(crate) fn apply_tray_vibrancy(app: &AppHandle<Wry>) {
-    use window_vibrancy::{NSVisualEffectMaterial, NSVisualEffectState, apply_vibrancy};
-
-    if let Some(window) = app.get_webview_window(TRAY_WINDOW) {
-        let _ = apply_vibrancy(
-            &window,
-            NSVisualEffectMaterial::Popover,
-            Some(NSVisualEffectState::Active),
-            Some(12.0),
-        );
+    let target_title = NSString::from_str("Burnrate HUD");
+    for window in app.windows().iter() {
+        if window.title().isEqualToString(&target_title) {
+            window.invalidateShadow();
+            break;
+        }
     }
 }
 
 #[cfg(not(target_os = "macos"))]
-pub(crate) fn apply_tray_vibrancy(_app: &AppHandle<Wry>) {}
+pub(crate) fn configure_macos_hud_window() -> bool {
+    true
+}
 
-/// Place the popover's top-left so it's centered under `cursor` and dropped
-/// `offset_y` below it, clamped to stay fully within the work area. All inputs
-/// and the result are in the same physical-pixel space (the monitor under the
-/// cursor), which keeps multi-monitor and mixed-DPI placement correct.
-pub(crate) fn popup_position(
-    cursor: PhysicalPosition<f64>,
-    window_size: PhysicalSize<f64>,
-    work_position: PhysicalPosition<f64>,
-    work_size: PhysicalSize<f64>,
-    margin: f64,
-    offset_y: f64,
-) -> PhysicalPosition<f64> {
-    let min_x = work_position.x + margin;
-    let min_y = work_position.y + margin;
-    let max_x = (work_position.x + work_size.width - window_size.width - margin).max(min_x);
-    let max_y = (work_position.y + work_size.height - window_size.height - margin).max(min_y);
-    PhysicalPosition::new(
-        (cursor.x - window_size.width / 2.0).clamp(min_x, max_x),
-        (cursor.y + offset_y).clamp(min_y, max_y),
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn invalidate_macos_hud_shadow() {}
+
+/// Pure helper: compute top-left `(x, y)` in top-down logical coordinates for
+/// a HUD popover centered under `anchor_center_x`, tucked `4pt` below the
+/// screen's usable top edge (`visible_top`), and clamped inside `[vis_left + 8, vis_right - width - 8]`.
+/// Works cleanly across multi-monitor setups including monitors to the left
+/// (`vis_left < 0`) or above (`vis_top < 0`) the primary display.
+#[cfg(any(target_os = "macos", test))]
+fn compute_clamped_hud_pos(
+    anchor_center_x: f32,
+    hud_width: f32,
+    vis_left: f32,
+    vis_right: f32,
+    vis_top: f32,
+) -> egui::Pos2 {
+    const EDGE_PAD: f32 = 8.0;
+    const MENU_BAR_GAP: f32 = 4.0;
+    let min_x = vis_left + EDGE_PAD;
+    let max_x = (vis_right - hud_width - EDGE_PAD).max(min_x);
+    let x = (anchor_center_x - hud_width * 0.5).clamp(min_x, max_x);
+    let y = vis_top + MENU_BAR_GAP;
+    egui::Pos2::new(x, y)
+}
+
+/// Computes the multi-monitor-aware egui-point `(top_left_pos, max_usable_height)`
+/// for the menu-bar HUD popover. Divides OS logical coordinates by `zoom_factor`
+/// because `egui-winit` multiplies `ViewportBuilder::position` by `zoom_factor`.
+#[cfg(target_os = "macos")]
+pub(crate) fn compute_hud_placement(
+    anchor: Option<TrayClickAnchor>,
+    hud_width: f32,
+    _fallback_ppp: f32,
+    zoom_factor: f32,
+) -> (Option<egui::Pos2>, f32) {
+    use objc2::MainThreadMarker;
+    use objc2_app_kit::{NSEvent, NSScreen};
+
+    const DEFAULT_MAX_H: f32 = 740.0;
+
+    let Some(mtm) = MainThreadMarker::new() else {
+        return (None, DEFAULT_MAX_H);
+    };
+    let screens = NSScreen::screens(mtm);
+    let Some(primary) = screens.firstObject() else {
+        return (None, DEFAULT_MAX_H);
+    };
+    let primary_h = primary.frame().size.height;
+    let mouse = NSEvent::mouseLocation();
+    let zoom = zoom_factor.max(0.5);
+    let hud_width_pt = hud_width * zoom;
+
+    // Prefer the screen containing the live mouse cursor (handles vertically stacked
+    // multi-monitor setups cleanly), then the tray icon anchor X/Y, then mainScreen.
+    let target_screen = screens
+        .iter()
+        .find(|screen| {
+            let f = screen.frame();
+            mouse.x >= f.origin.x
+                && mouse.x <= f.origin.x + f.size.width
+                && mouse.y >= f.origin.y
+                && mouse.y <= f.origin.y + f.size.height
+        })
+        .or_else(|| {
+            anchor.and_then(|a| {
+                screens.iter().find(|screen| {
+                    let f = screen.frame();
+                    let s = screen.backingScaleFactor().max(1.0);
+                    let ax = a.icon_center_x_px / s;
+                    ax >= f.origin.x - 8.0 && ax <= f.origin.x + f.size.width + 8.0
+                })
+            })
+        })
+        .or_else(|| NSScreen::mainScreen(mtm))
+        .unwrap_or(primary);
+
+    let full = target_screen.frame();
+    let vis = target_screen.visibleFrame();
+    let scale = target_screen.backingScaleFactor().max(1.0);
+
+    let vis_left = vis.origin.x as f32;
+    let vis_right = (vis.origin.x + vis.size.width) as f32;
+    // Cocoa Y increases upward from primary screen's bottom-left; convert the
+    // screen's usable top edge (right below that monitor's menu bar) to top-down coords.
+    let vis_top = (primary_h - (vis.origin.y + vis.size.height)) as f32;
+    let max_usable_h = (((vis.size.height as f32) - 16.0) / zoom).clamp(240.0, DEFAULT_MAX_H);
+
+    // Prefer exact tray icon center X when it maps onto this screen, else logical mouse X.
+    let screen_left = full.origin.x as f32;
+    let screen_right = (full.origin.x + full.size.width) as f32;
+    let center_x = anchor
+        .map(|a| (a.icon_center_x_px / scale) as f32)
+        .filter(|&x| x >= screen_left - 8.0 && x <= screen_right + 8.0)
+        .unwrap_or(mouse.x as f32);
+
+    let pos_pt = compute_clamped_hud_pos(center_x, hud_width_pt, vis_left, vis_right, vis_top);
+    (
+        Some(egui::Pos2::new(pos_pt.x / zoom, pos_pt.y / zoom)),
+        max_usable_h,
     )
 }
 
-fn tray_icon() -> tauri::Result<Image<'static>> {
-    Image::from_bytes(tray_icon_bytes())
-}
-
-#[cfg(target_os = "linux")]
-fn tray_icon_bytes() -> &'static [u8] {
-    include_bytes!("../icons/tray-linux.png")
-}
-
-#[cfg(not(target_os = "linux"))]
-fn tray_icon_bytes() -> &'static [u8] {
-    include_bytes!("../icons/tray.png")
-}
-
-fn app_icon() -> tauri::Result<Image<'static>> {
-    Image::from_bytes(include_bytes!("../icons/icon.png"))
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn compute_hud_placement(
+    anchor: Option<TrayClickAnchor>,
+    hud_width: f32,
+    fallback_ppp: f32,
+    zoom_factor: f32,
+) -> (Option<egui::Pos2>, f32) {
+    const DEFAULT_MAX_H: f32 = 740.0;
+    let ppp = fallback_ppp.max(1.0);
+    let zoom = zoom_factor.max(0.5);
+    let pos = anchor.and_then(|a| {
+        // Wayland compositors commonly report (0, 0) for StatusNotifierItem Activate;
+        // let the window manager place the HUD instead of shoving it half off-screen left.
+        if a.icon_center_x_px.abs() < 1.0 && a.icon_bottom_y_px.abs() < 1.0 {
+            return None;
+        }
+        let lx = ((a.icon_center_x_px as f32 / ppp) - hud_width * 0.5).max(8.0);
+        let ly = (a.icon_bottom_y_px as f32 / ppp) + 4.0;
+        Some(egui::Pos2::new(lx / zoom, ly / zoom))
+    });
+    (pos, DEFAULT_MAX_H)
 }
 
 #[cfg(test)]
 mod tests {
-    use chrono::Utc;
-
     use super::*;
-    use crate::models::{ProviderKind, UsageSnapshot};
+    use crate::models::ProviderKind;
 
-    fn snapshot(status: SnapshotStatus) -> UsageSnapshot {
+    fn snap(status: SnapshotStatus) -> UsageSnapshot {
         UsageSnapshot {
-            account_id: "account".to_string(),
-            provider: ProviderKind::OpenRouter,
-            label: "OpenRouter".to_string(),
+            account_id: "id".to_string(),
+            provider: ProviderKind::ClaudeCode,
+            label: "Claude".to_string(),
             status,
             email: None,
             subscription: None,
@@ -560,281 +695,29 @@ mod tests {
     }
 
     #[test]
-    fn summary_promotes_errors_to_critical() {
-        let summary = summarize(&[
-            snapshot(SnapshotStatus::Healthy),
-            snapshot(SnapshotStatus::Error),
+    fn summarize_prioritizes_critical_over_warning_and_healthy() {
+        let summary = summarize(&[snap(SnapshotStatus::Healthy), snap(SnapshotStatus::Warning)]);
+        assert_eq!(summary.status, SnapshotStatus::Warning);
+        assert_eq!(summary.warning_count, 1);
+
+        let critical = summarize(&[
+            snap(SnapshotStatus::Warning),
+            snap(SnapshotStatus::Exhausted),
         ]);
-
-        assert_eq!(summary.status, SnapshotStatus::Exhausted);
-        assert_eq!(summary.critical_count, 1);
+        assert_eq!(critical.status, SnapshotStatus::Exhausted);
+        assert_eq!(critical.critical_count, 1);
     }
 
     #[test]
-    fn summary_reports_empty_state() {
-        let summary = summarize(&[]);
+    fn hud_placement_clamps_cleanly_across_primary_and_negative_secondary_monitors() {
+        // Primary notched MacBook Pro (1512x982, menu bar 38pt) — tray near right edge
+        let pos = compute_clamped_hud_pos(1480.0, 420.0, 0.0, 1512.0, 38.0);
+        assert_eq!(pos.x, 1512.0 - 420.0 - 8.0);
+        assert_eq!(pos.y, 42.0);
 
-        assert_eq!(summary.status, SnapshotStatus::NotConfigured);
-    }
-
-    #[test]
-    fn summary_reports_stale_when_cached_data_is_used() {
-        let summary = summarize(&[snapshot(SnapshotStatus::Stale)]);
-
-        assert_eq!(summary.status, SnapshotStatus::Stale);
-        assert_eq!(summary.label, "Burnrate: data is stale");
-    }
-
-    #[test]
-    fn tray_icon_loads_packaged_asset() {
-        let icon = tray_icon().expect("tray icon should decode");
-
-        assert_eq!(icon.width(), 32);
-        assert_eq!(icon.height(), 32);
-    }
-
-    #[test]
-    fn app_icon_loads_packaged_asset() {
-        let icon = app_icon().expect("app icon should decode");
-
-        assert!(icon.width() >= 128);
-        assert!(icon.height() >= 128);
-    }
-
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn detects_app_bundle_versus_bare_binary() {
-        assert!(path_is_in_app_bundle(
-            "/Applications/Burnrate.app/Contents/MacOS/burnrate"
-        ));
-        assert!(!path_is_in_app_bundle(
-            "/Users/dev/Projects/burnrate/target/release/burnrate"
-        ));
-        assert!(!path_is_in_app_bundle("/usr/local/bin/burnrate"));
-    }
-
-    #[test]
-    fn popup_position_clamps_to_work_area() {
-        let size = PhysicalSize::new(380.0, 520.0);
-        let work_pos = PhysicalPosition::new(0.0, 0.0);
-        let work_size = PhysicalSize::new(1024.0, 768.0);
-        let position = popup_position(
-            PhysicalPosition::new(20.0, -40.0),
-            size,
-            work_pos,
-            work_size,
-            8.0,
-            12.0,
-        );
-
-        assert_eq!(position.x, 8.0);
-        assert_eq!(position.y, 8.0);
-
-        let position = popup_position(
-            PhysicalPosition::new(1000.0, 760.0),
-            size,
-            work_pos,
-            work_size,
-            8.0,
-            12.0,
-        );
-
-        assert_eq!(position.x, 636.0);
-        assert_eq!(position.y, 240.0);
-    }
-
-    #[test]
-    fn popup_position_anchors_to_a_secondary_monitor() {
-        // A second monitor sitting to the right of the primary (origin 1440,0).
-        // The popover must land on it, not be clamped back to the primary.
-        let size = PhysicalSize::new(360.0, 440.0);
-        let work_pos = PhysicalPosition::new(1440.0, 0.0);
-        let work_size = PhysicalSize::new(1440.0, 900.0);
-        let position = popup_position(
-            PhysicalPosition::new(1700.0, 100.0),
-            size,
-            work_pos,
-            work_size,
-            8.0,
-            12.0,
-        );
-
-        // x: 1700 - 180 = 1520 (within [1448, 2512]); y: 100 + 12 = 112.
-        assert_eq!(position.x, 1520.0);
-        assert_eq!(position.y, 112.0);
-        assert!(position.x >= 1448.0, "stays on the secondary monitor");
-    }
-
-    #[test]
-    fn fallback_anchor_uses_work_area_top_right() {
-        let work_area = PhysicalRect {
-            position: PhysicalPosition::new(100, 20),
-            size: PhysicalSize::new(1200, 700),
-        };
-
-        let anchor = fallback_anchor_for_work_area(&work_area);
-
-        assert_eq!(anchor.x, 1292.0);
-        assert_eq!(anchor.y, 28.0);
-    }
-
-    #[test]
-    fn install_removes_existing_tray_before_rebuild() {
-        let src = include_str!("tray.rs");
-        let remove_pos = src
-            .find("remove_tray_by_id(TRAY_ID)")
-            .expect("tray rebuild should remove the previous tray by id");
-        let build_pos = src
-            .find("TrayIconBuilder::with_id(TRAY_ID)")
-            .expect("tray rebuild should build the tray by id");
-
-        assert!(remove_pos < build_pos);
-    }
-
-    #[test]
-    fn suppresses_reopen_within_guard_window() {
-        let now = Instant::now();
-        let guard = Duration::from_millis(250);
-        // Hidden 50ms ago → within the guard → suppress the reopen.
-        assert!(should_suppress_show(
-            now - Duration::from_millis(50),
-            now,
-            guard
-        ));
-        // Hidden 300ms ago → guard elapsed → allow the show.
-        assert!(!should_suppress_show(
-            now - Duration::from_millis(300),
-            now,
-            guard
-        ));
-        // Exactly at the boundary → allowed (strict `<`).
-        assert!(!should_suppress_show(now - guard, now, guard));
-    }
-
-    #[test]
-    fn clamp_tray_height_fits_content_within_work_area() {
-        let margin = 8.0;
-        // Below the floor → clamped up to the minimum.
-        assert_eq!(clamp_tray_height(50.0, 0.0, 1000.0, margin, 200.0), 200.0);
-        // Normal content → ceil(content + chrome).
-        assert_eq!(clamp_tray_height(500.4, 2.0, 1000.0, margin, 200.0), 503.0);
-        // Taller than the work area → clamped down to the available height.
-        assert_eq!(
-            clamp_tray_height(5000.0, 0.0, 1000.0, margin, 200.0),
-            1000.0 - 2.0 * margin
-        );
-        // Tiny screen (available < min) → fit the screen, not the minimum.
-        assert_eq!(clamp_tray_height(500.0, 0.0, 10.0, margin, 200.0), 1.0);
-    }
-
-    #[test]
-    fn clamp_tray_size_adapts_width_and_height_to_work_area() {
-        let size = |input: TraySizeInput, work_width: f64, work_height: f64| {
-            clamp_tray_size(
-                input,
-                TraySizeLimits {
-                    work_width,
-                    work_height,
-                    margin: 8.0,
-                    min_content_width: 360.0,
-                    min_height: 200.0,
-                    max_height: 760.0,
-                    max_content_width: 360.0,
-                },
-            )
-        };
-
-        // Compact content keeps the menu-sized width and minimum height.
-        assert_eq!(
-            size(
-                TraySizeInput {
-                    content_width: 320.0,
-                    content_height: 80.0,
-                    chrome_width: 0.0,
-                    chrome_height: 0.0,
-                },
-                1440.0,
-                900.0,
-            ),
-            (360.0, 200.0)
-        );
-
-        // Wider content is capped to the compact native-menu width.
-        assert_eq!(
-            size(
-                TraySizeInput {
-                    content_width: 400.2,
-                    content_height: 500.2,
-                    chrome_width: 2.0,
-                    chrome_height: 1.0,
-                },
-                1440.0,
-                900.0,
-            ),
-            (362.0, 502.0)
-        );
-        assert_eq!(
-            size(
-                TraySizeInput {
-                    content_width: 900.0,
-                    content_height: 1200.0,
-                    chrome_width: 0.0,
-                    chrome_height: 0.0,
-                },
-                1440.0,
-                900.0,
-            ),
-            (360.0, 760.0)
-        );
-
-        // Tiny work areas win over both minimums so the popover still fits.
-        assert_eq!(
-            size(
-                TraySizeInput {
-                    content_width: 900.0,
-                    content_height: 1200.0,
-                    chrome_width: 0.0,
-                    chrome_height: 0.0,
-                },
-                300.0,
-                120.0,
-            ),
-            (284.0, 104.0)
-        );
-    }
-
-    #[test]
-    fn popup_position_keeps_wide_window_on_screen() {
-        let size = PhysicalSize::new(360.0, 440.0);
-        let position = popup_position(
-            PhysicalPosition::new(1000.0, 100.0),
-            size,
-            PhysicalPosition::new(0.0, 0.0),
-            PhysicalSize::new(1024.0, 768.0),
-            8.0,
-            12.0,
-        );
-
-        assert_eq!(position.x, 1024.0 - 360.0 - 8.0);
-        assert_eq!(position.y, 112.0);
-    }
-
-    #[test]
-    fn popup_position_keeps_tall_window_on_screen() {
-        // A resized (taller) popover anchored near the bottom edge still clamps
-        // fully on-screen.
-        let size = PhysicalSize::new(360.0, 700.0);
-        let position = popup_position(
-            PhysicalPosition::new(500.0, 760.0),
-            size,
-            PhysicalPosition::new(0.0, 0.0),
-            PhysicalSize::new(1024.0, 768.0),
-            8.0,
-            12.0,
-        );
-
-        assert_eq!(position.y, 768.0 - 700.0 - 8.0);
-        assert!(position.y >= 8.0);
-        assert_eq!(position.x, 320.0);
+        // External display to the left of primary (x in [-1920, 0], menu bar 24pt)
+        let left_pos = compute_clamped_hud_pos(-300.0, 420.0, -1920.0, 0.0, 24.0);
+        assert_eq!(left_pos.x, -510.0);
+        assert_eq!(left_pos.y, 28.0);
     }
 }

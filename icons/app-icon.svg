@@ -1,31 +1,143 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" role="img" aria-label="Burnrate app icon">
   <defs>
-    <linearGradient id="bg" x1="190" y1="110" x2="828" y2="900" gradientUnits="userSpaceOnUse">
-      <stop offset="0" stop-color="#143648"/>
-      <stop offset="0.56" stop-color="#255F77"/>
-      <stop offset="1" stop-color="#101F2A"/>
+    <!-- Tactile Obsidian Carbon Tile -->
+    <linearGradient id="tileBg" x1="180" y1="32" x2="844" y2="992" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#262A36"/>
+      <stop offset="0.46" stop-color="#161822"/>
+      <stop offset="1" stop-color="#0B0C11"/>
     </linearGradient>
-    <linearGradient id="heat" x1="284" y1="740" x2="733" y2="273" gradientUnits="userSpaceOnUse">
-      <stop offset="0" stop-color="#FFB13D"/>
-      <stop offset="0.48" stop-color="#F36C3D"/>
-      <stop offset="1" stop-color="#E3375F"/>
+
+    <!-- Soft diffused top light sheen -->
+    <radialGradient id="topSheen" cx="512" cy="70" r="580" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#FFFFFF" stop-opacity="0.10"/>
+      <stop offset="0.52" stop-color="#FFFFFF" stop-opacity="0.02"/>
+      <stop offset="1" stop-color="#FFFFFF" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- Subtle top-lit glass rim -->
+    <linearGradient id="tileRim" x1="512" y1="0" x2="512" y2="1024" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#FFFFFF" stop-opacity="0.25"/>
+      <stop offset="0.34" stop-color="#FFFFFF" stop-opacity="0.07"/>
+      <stop offset="1" stop-color="#FFFFFF" stop-opacity="0.03"/>
     </linearGradient>
-    <linearGradient id="cool" x1="332" y1="438" x2="740" y2="678" gradientUnits="userSpaceOnUse">
-      <stop offset="0" stop-color="#8FE3D1"/>
-      <stop offset="1" stop-color="#4EA5CF"/>
+
+    <!-- Warm ambient ember glow behind flame -->
+    <radialGradient id="ambientGlow" cx="512" cy="610" r="460" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#FF5A1F" stop-opacity="0.44"/>
+      <stop offset="0.48" stop-color="#E62A4F" stop-opacity="0.16"/>
+      <stop offset="1" stop-color="#0B0C11" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- Outer sculpted ember flame -->
+    <linearGradient id="outerFlame" x1="490" y1="115" x2="520" y2="862" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#FF2956"/>
+      <stop offset="0.38" stop-color="#FF5226"/>
+      <stop offset="0.76" stop-color="#FF8322"/>
+      <stop offset="1" stop-color="#FFB22C"/>
     </linearGradient>
-    <filter id="shadow" x="-20%" y="-20%" width="140%" height="140%" color-interpolation-filters="sRGB">
-      <feDropShadow dx="0" dy="24" stdDeviation="34" flood-color="#061018" flood-opacity="0.34"/>
+
+    <!-- Subtle right-tongue depth highlight -->
+    <linearGradient id="sideLick" x1="740" y1="280" x2="560" y2="820" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#FF4742" stop-opacity="0.92"/>
+      <stop offset="0.55" stop-color="#FF7824" stop-opacity="0.45"/>
+      <stop offset="1" stop-color="#FFB22C" stop-opacity="0"/>
+    </linearGradient>
+
+    <!-- Sleek single sculpted inner flame -->
+    <linearGradient id="innerFlame" x1="504" y1="330" x2="512" y2="818" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#FF9E2C"/>
+      <stop offset="0.52" stop-color="#FFC747"/>
+      <stop offset="1" stop-color="#FFE680"/>
+    </linearGradient>
+
+    <!-- Incandescent heart core -->
+    <linearGradient id="coreFlame" x1="512" y1="490" x2="512" y2="782" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#FFFDF7"/>
+      <stop offset="0.62" stop-color="#FFF1BE"/>
+      <stop offset="1" stop-color="#FFD06B"/>
+    </linearGradient>
+
+    <!-- Rising ember spark -->
+    <linearGradient id="sparkGrad" x1="704" y1="184" x2="748" y2="236" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#FFE38A"/>
+      <stop offset="1" stop-color="#FF5B26"/>
+    </linearGradient>
+
+    <!-- Standard SVG 1.1 drop shadow -->
+    <filter id="flameShadow" x="-20%" y="-20%" width="140%" height="145%" color-interpolation-filters="sRGB">
+      <feGaussianBlur in="SourceAlpha" stdDeviation="24" result="blur"/>
+      <feOffset in="blur" dx="0" dy="22" result="offsetBlur"/>
+      <feFlood flood-color="#040508" flood-opacity="0.62" result="shadowColor"/>
+      <feComposite in="shadowColor" in2="offsetBlur" operator="in" result="shadow"/>
+      <feMerge>
+        <feMergeNode in="shadow"/>
+        <feMergeNode in="SourceGraphic"/>
+      </feMerge>
     </filter>
+
+    <clipPath id="squircle">
+      <rect width="1024" height="1024" rx="228"/>
+    </clipPath>
   </defs>
-  <rect width="1024" height="1024" rx="224" fill="url(#bg)"/>
-  <path d="M190 682C276 530 338 412 496 412c92 0 141 42 201 42 64 0 99-40 137-102" fill="none" stroke="#D7F8F1" stroke-opacity="0.18" stroke-width="42" stroke-linecap="round"/>
-  <g filter="url(#shadow)">
-    <path d="M518 808c-137 0-248-104-248-232 0-109 66-173 140-238 61-53 94-107 95-184 127 81 193 171 181 283 44-32 68-80 76-143 58 66 87 139 87 219 0 166-135 295-331 295Z" fill="url(#heat)"/>
-    <path d="M527 742c-72 0-132-55-132-124 0-58 34-91 75-126 38-32 59-65 59-109 67 49 103 101 96 159 29-22 43-48 48-82 35 40 52 85 52 134 0 92-76 148-198 148Z" fill="#FFF1D8" fill-opacity="0.92"/>
+
+  <g clip-path="url(#squircle)">
+    <!-- Base Obsidian tile -->
+    <rect width="1024" height="1024" fill="url(#tileBg)"/>
+
+    <!-- Ambient warm glow -->
+    <rect width="1024" height="1024" fill="url(#ambientGlow)"/>
+
+    <!-- Soft diffused top sheen -->
+    <rect width="1024" height="1024" fill="url(#topSheen)"/>
+
+    <!-- Sculpted Hero Flame -->
+    <g filter="url(#flameShadow)">
+      <!-- Outer dual-tongue silhouette (clean geometric S-curves echoing the tray icon) -->
+      <path d="M512 862
+               C332 862 222 738 222 574
+               C222 452 292 362 368 288
+               C432 226 474 170 488 114
+               C596 186 654 294 636 428
+               C684 392 714 338 724 274
+               C780 350 804 438 804 542
+               C804 730 680 862 512 862 Z"
+            fill="url(#outerFlame)"/>
+
+      <!-- Subtle dimensional sweep along the right tongue -->
+      <path d="M636 428
+               C684 392 714 338 724 274
+               C780 350 804 438 804 542
+               C804 714 696 842 544 860
+               C648 808 708 696 708 576
+               C708 506 678 456 636 428 Z"
+            fill="url(#sideLick)"/>
+
+      <!-- Single sleek sculpted inner teardrop flame (zero jagged double-notches!) -->
+      <path d="M512 820
+               C392 820 316 734 316 624
+               C316 534 374 470 434 412
+               C472 375 498 340 508 300
+               C582 364 622 440 622 534
+               C622 560 618 584 612 604
+               C634 584 648 556 656 526
+               C678 566 688 608 688 652
+               C688 748 614 820 512 820 Z"
+            fill="url(#innerFlame)"/>
+
+      <!-- Luminous golden-white teardrop heart -->
+      <path d="M512 782
+               C440 782 392 728 392 658
+               C392 592 436 544 480 498
+               C496 481 508 462 516 442
+               C564 490 616 562 616 648
+               C616 724 574 782 512 782 Z"
+            fill="url(#coreFlame)"/>
+    </g>
+
+    <!-- Refined floating ember spark -->
+    <circle cx="728" cy="208" r="20" fill="url(#sparkGrad)"/>
+
+    <!-- Subtle inner border rim -->
+    <rect x="4" y="4" width="1016" height="1016" rx="224" fill="none" stroke="url(#tileRim)" stroke-width="8"/>
   </g>
-  <path d="M294 664c79-121 174-183 284-186 71-2 112 25 163 25 38 0 68-15 90-45" fill="none" stroke="url(#cool)" stroke-width="56" stroke-linecap="round"/>
-  <path d="M294 664c79-121 174-183 284-186 71-2 112 25 163 25 38 0 68-15 90-45" fill="none" stroke="#ECFFFB" stroke-opacity="0.55" stroke-width="18" stroke-linecap="round"/>
-  <circle cx="294" cy="664" r="38" fill="#D7FFF6"/>
-  <circle cx="831" cy="458" r="38" fill="#D7FFF6"/>
 </svg>

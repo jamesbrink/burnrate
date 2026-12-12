@@ -11,12 +11,13 @@ from the Codex app server over stdio — the same data the Codex UI shows.
 Accounts are auto-detected from `CODEX_HOME` / `~/.codex`. The account
 email comes from the local `auth.json` identity token.
 
-## Multiple accounts
+## Multiple accounts & device auth
 
-Additional accounts sign in from **Preferences → Add account → Sign in with
-browser**. Burnrate runs `codex login` under an isolated per-account
-`CODEX_HOME`, so secondary accounts never disturb your terminal session in
-`~/.codex`.
+Additional accounts can be added from **Accounts → + Add Account → Codex**:
+
+- **Sign in with browser** — runs `codex login` under an isolated per-account `CODEX_HOME`, keeping your terminal `~/.codex` untouched.
+- **Device Auth (`--device-auth`)** — runs `codex login --device-auth` and presents a one-click copyable device code and verification URL inside Burnrate's native Sign-in dialog.
+- **Manual access token** — paste an existing token stored in the OS keyring.
 
 ## Notes
 

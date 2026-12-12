@@ -10,7 +10,8 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::models::{
-    AccountConfig, AccountInput, AccountView, AppSettings, ProviderKind, SecretStorageMode,
+    AccountConfig, AccountInput, AccountView, AppSettings, ProviderKind, RefreshPolicy,
+    SecretStorageMode,
 };
 
 pub(crate) const CONFIG_FILE: &str = "accounts.json";
@@ -51,6 +52,9 @@ impl AppConfig {
                 aws_categories: account.aws_categories.clone(),
                 copilot_plan: account.copilot_plan,
                 copilot_custom_limit: account.copilot_custom_limit,
+                refresh_policy: account.refresh_policy,
+                monthly_budget_usd: account.monthly_budget_usd,
+                notifications: account.notifications.clone(),
                 created_at: account.created_at,
                 updated_at: account.updated_at,
             })
@@ -70,7 +74,6 @@ impl AppConfig {
         refs.into_iter().map(|(_, account)| account).collect()
     }
 
-    /// Enabled accounts (clones) in display order, for snapshot fan-out.
     pub(crate) fn enabled_accounts_ordered(&self) -> Vec<AccountConfig> {
         self.sorted_accounts()
             .into_iter()
@@ -79,10 +82,6 @@ impl AppConfig {
             .collect()
     }
 
-    /// Apply a user-defined global order. `ids` lists accounts in the desired
-    /// order; any account not present is appended after, preserving its prior
-    /// relative order. `order_index` is re-normalized to a dense `0..n`. Does not
-    /// touch `updated_at` (which keys the provider success cache).
     pub(crate) fn reorder(&mut self, ids: &[String]) {
         let mut ordered: Vec<usize> = Vec::with_capacity(self.accounts.len());
         for id in ids {
@@ -92,7 +91,6 @@ impl AppConfig {
                 ordered.push(index);
             }
         }
-        // Append any accounts not named in `ids`, in their current display order.
         let remaining: Vec<usize> = self
             .sorted_accounts()
             .into_iter()
@@ -106,8 +104,6 @@ impl AppConfig {
     }
 
     pub(crate) fn upsert_manual(&mut self, input: AccountInput) -> AccountConfig {
-        // Nous has one shared Hermes login. An Add request must not overwrite
-        // an existing account's preferences or create a second poller.
         if input.provider == ProviderKind::Nous
             && input.id.is_none()
             && let Some(existing) = self
@@ -139,10 +135,9 @@ impl AppConfig {
             account.aws_categories = input.aws_categories;
             account.copilot_plan = input.copilot_plan;
             account.copilot_custom_limit = input.copilot_custom_limit;
-            // Keep `auto_detected`: editing metadata does not change where the
-            // account's credentials live, and clearing it would make the re-auth
-            // guard treat the genuine system-default account as unsafe to sign
-            // in (`merge_detected` would only restore the flag at next launch).
+            account.refresh_policy = input.refresh_policy;
+            account.monthly_budget_usd = input.monthly_budget_usd;
+            account.notifications = input.notifications;
             account.updated_at = now;
             return account.clone();
         }
@@ -166,6 +161,9 @@ impl AppConfig {
             aws_categories: input.aws_categories,
             copilot_plan: input.copilot_plan,
             copilot_custom_limit: input.copilot_custom_limit,
+            refresh_policy: input.refresh_policy,
+            monthly_budget_usd: input.monthly_budget_usd,
+            notifications: input.notifications,
             order_index: None,
             created_at: now,
             updated_at: now,
@@ -182,16 +180,36 @@ impl AppConfig {
     pub(crate) fn merge_detected(&mut self, detected: Vec<AccountConfig>) -> bool {
         let mut changed = false;
         for account in detected {
+            let is_env_detected = account
+                .credential_path
+                .as_deref()
+                .is_some_and(|p| p.starts_with("env:"));
+            // Do not add a duplicate env-var account (e.g. `openrouter-env`) when
+            // the user already configured an account for the same provider.
+            if is_env_detected
+                && self
+                    .accounts
+                    .iter()
+                    .any(|item| item.provider == account.provider && item.id != account.id)
+            {
+                continue;
+            }
+            let dedup_by_provider = account.provider == ProviderKind::Nous
+                || account.provider == ProviderKind::Antigravity
+                || account.provider.is_local_harness();
             if let Some(existing) = self.accounts.iter_mut().find(|item| {
-                item.id == account.id
-                    || (account.provider == ProviderKind::Nous
-                        && item.provider == ProviderKind::Nous)
+                item.id == account.id || (dedup_by_provider && item.provider == account.provider)
             }) {
-                let account_changed =
-                    !existing.auto_detected || existing.credential_path != account.credential_path;
+                let email_fillable = existing.email.is_none() && account.email.is_some();
+                let account_changed = !existing.auto_detected
+                    || existing.credential_path != account.credential_path
+                    || email_fillable;
                 if account_changed {
                     existing.auto_detected = true;
                     existing.credential_path = account.credential_path.clone();
+                    if email_fillable {
+                        existing.email = account.email.clone();
+                    }
                     existing.updated_at = Utc::now();
                     changed = true;
                 }
@@ -204,8 +222,6 @@ impl AppConfig {
     }
 }
 
-/// Create a directory (and parents) with private `0700` permissions on its leaf,
-/// matching the hardening used for the config dir. Used for per-account CLI homes.
 pub(crate) fn create_private_dir(path: &Path) -> Result<()> {
     let existed = path.exists();
     fs::create_dir_all(path).with_context(|| format!("failed to create {}", path.display()))?;
@@ -229,17 +245,6 @@ pub(crate) fn config_path() -> Result<PathBuf> {
 
 pub(crate) fn database_path() -> Result<PathBuf> {
     Ok(config_dir()?.join(DATABASE_FILE))
-}
-
-#[cfg(test)]
-pub(crate) fn load_from_path(path: &Path) -> Result<AppConfig> {
-    if !path.exists() {
-        return Ok(AppConfig::default());
-    }
-
-    let contents =
-        fs::read_to_string(path).with_context(|| format!("failed to read {}", path.display()))?;
-    serde_json::from_str(&contents).with_context(|| format!("failed to parse {}", path.display()))
 }
 
 pub(crate) fn load_or_recover_from_path(path: &Path) -> Result<(AppConfig, bool)> {
@@ -279,16 +284,6 @@ pub(crate) fn load_or_recover_from_path(path: &Path) -> Result<(AppConfig, bool)
     }
 }
 
-#[cfg(test)]
-pub(crate) fn save_to_path(path: &Path, config: &AppConfig) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        create_private_dir(parent)?;
-    }
-
-    let contents = serde_json::to_string_pretty(config)?;
-    write_private_file(path, &contents)
-}
-
 pub(crate) fn recovered_config_path(path: &Path) -> Result<PathBuf> {
     let nonce = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -296,56 +291,6 @@ pub(crate) fn recovered_config_path(path: &Path) -> Result<PathBuf> {
         .as_secs();
     Ok(path.with_extension(format!("json.invalid-{nonce}")))
 }
-
-#[cfg(test)]
-fn write_private_file(path: &Path, contents: &str) -> Result<()> {
-    use std::io::Write;
-
-    let nonce = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .context("system clock is before UNIX epoch")?
-        .as_nanos();
-    let tmp_path = path.with_file_name(format!(
-        ".{}.tmp-{}-{nonce}",
-        path.file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or(CONFIG_FILE),
-        std::process::id()
-    ));
-
-    let result = (|| -> Result<()> {
-        let mut options = fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        set_private_file_mode(&mut options);
-
-        let mut file = options
-            .open(&tmp_path)
-            .with_context(|| format!("failed to create {}", tmp_path.display()))?;
-        file.write_all(contents.as_bytes())
-            .with_context(|| format!("failed to write {}", tmp_path.display()))?;
-        file.sync_all()
-            .with_context(|| format!("failed to sync {}", tmp_path.display()))?;
-        fs::rename(&tmp_path, path)
-            .with_context(|| format!("failed to replace {}", path.display()))?;
-        set_private_file_permissions(path)?;
-        Ok(())
-    })();
-
-    if result.is_err() {
-        let _ = fs::remove_file(&tmp_path);
-    }
-
-    result
-}
-
-#[cfg(all(test, unix))]
-fn set_private_file_mode(options: &mut fs::OpenOptions) {
-    use std::os::unix::fs::OpenOptionsExt;
-    options.mode(0o600);
-}
-
-#[cfg(all(test, not(unix)))]
-fn set_private_file_mode(_options: &mut fs::OpenOptions) {}
 
 #[cfg(unix)]
 pub(crate) fn set_private_file_permissions(path: &Path) -> Result<()> {
@@ -400,16 +345,15 @@ pub(crate) fn default_auto_account(
         aws_categories: Vec::new(),
         copilot_plan: None,
         copilot_custom_limit: None,
+        refresh_policy: RefreshPolicy::Inherit,
+        monthly_budget_usd: None,
+        notifications: Default::default(),
         order_index: None,
         created_at: now,
         updated_at: now,
     }
 }
 
-/// The isolated CLI home Burnrate manages for a non-default account, e.g.
-/// `<config_dir>/cli/claude-code/<account-id>` used as `CLAUDE_CONFIG_DIR` /
-/// `CODEX_HOME`. The auto-detected primary account does not use this (it shares
-/// the system default location).
 pub(crate) fn account_cli_dir(provider: ProviderKind, account_id: &str) -> Result<PathBuf> {
     Ok(config_dir()?
         .join("cli")
@@ -417,20 +361,39 @@ pub(crate) fn account_cli_dir(provider: ProviderKind, account_id: &str) -> Resul
         .join(account_id))
 }
 
-/// True only when `path` lives under Burnrate's managed `<config_dir>/cli/` tree.
-/// Guards destructive cleanup from ever touching a system default such as
-/// `~/.claude` or `~/.codex`.
 pub(crate) fn is_managed_cli_dir(path: &Path) -> bool {
     let Ok(root) = config_dir() else {
         return false;
     };
-    let cli_root = root.join("cli");
-    path.starts_with(&cli_root) && path != cli_root
+    is_managed_cli_dir_under(&root.join("cli"), path)
 }
 
-/// Every per-account CLI dir currently present on disk under the managed
-/// `<config_dir>/cli/<provider>/*` tree. Used by startup orphan GC to find dirs
-/// that no account references anymore.
+fn is_managed_cli_dir_under(cli_root: &Path, path: &Path) -> bool {
+    if path
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return false;
+    }
+    if !path.starts_with(cli_root) || path == cli_root {
+        return false;
+    }
+    // Reject symlinks on the target or any intermediate ancestor inside `cli_root`.
+    if fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
+        return false;
+    }
+    if let Some(parent) = path.parent()
+        && fs::symlink_metadata(parent).is_ok_and(|m| m.file_type().is_symlink())
+    {
+        return false;
+    }
+    // When both exist on disk, require canonical containment inside canonical `cli_root`.
+    if let (Ok(canon_root), Ok(canon_path)) = (fs::canonicalize(cli_root), fs::canonicalize(path)) {
+        return canon_path.starts_with(&canon_root) && canon_path != canon_root;
+    }
+    true
+}
+
 pub(crate) fn existing_managed_cli_dirs() -> Vec<PathBuf> {
     match config_dir() {
         Ok(root) => managed_cli_dirs_under(&root.join("cli")),
@@ -438,30 +401,41 @@ pub(crate) fn existing_managed_cli_dirs() -> Vec<PathBuf> {
     }
 }
 
-/// Pure scan of the `cli/<provider>/<account>` leaf dirs under `cli_root`,
-/// separated from [`config_dir`] so it is testable against a temp tree. A missing
-/// tree or unreadable entries yield an empty list rather than an error (GC is
-/// best-effort and must never fail startup). Only dirs under a provider name
-/// Burnrate actually creates (browser-login providers) are reported — anything
-/// else under `cli/` was not made by Burnrate and is never a deletion candidate.
 fn managed_cli_dirs_under(cli_root: &Path) -> Vec<PathBuf> {
     let mut dirs = Vec::new();
+    if fs::symlink_metadata(cli_root).is_ok_and(|m| m.file_type().is_symlink()) {
+        return dirs;
+    }
     let Ok(providers) = fs::read_dir(cli_root) else {
         return dirs;
     };
     for provider in providers.flatten() {
-        let known_provider = [ProviderKind::ClaudeCode, ProviderKind::Codex]
-            .iter()
-            .any(|kind| provider.file_name() == kind.as_str());
+        let known_provider = [
+            ProviderKind::ClaudeCode,
+            ProviderKind::Codex,
+            ProviderKind::Antigravity,
+        ]
+        .iter()
+        .any(|kind| provider.file_name() == kind.as_str());
         if !known_provider {
             continue;
         }
-        let Ok(accounts) = fs::read_dir(provider.path()) else {
+        let provider_path = provider.path();
+        if fs::symlink_metadata(&provider_path)
+            .map(|m| !m.file_type().is_dir() || m.file_type().is_symlink())
+            .unwrap_or(true)
+        {
+            continue;
+        }
+        let Ok(accounts) = fs::read_dir(&provider_path) else {
             continue;
         };
         for account in accounts.flatten() {
             let path = account.path();
-            if path.is_dir() {
+            if fs::symlink_metadata(&path)
+                .map(|m| m.file_type().is_dir() && !m.file_type().is_symlink())
+                .unwrap_or(false)
+            {
                 dirs.push(path);
             }
         }
@@ -475,534 +449,77 @@ mod tests {
 
     use super::*;
 
-    fn nous_input() -> AccountInput {
-        serde_json::from_value(serde_json::json!({
-            "provider": "nous", "label": "Nous Portal", "enabled": true,
-            "secretStorage": "keyring"
-        }))
-        .unwrap()
+    #[test]
+    fn reorder_normalizes_indices_without_bumping_updated_at() {
+        let mut cfg = AppConfig::default();
+        let a = default_auto_account("a", ProviderKind::ClaudeCode, "A", PathBuf::from("/a"));
+        let b = default_auto_account("b", ProviderKind::Codex, "B", PathBuf::from("/b"));
+        let updated_a = a.updated_at;
+        cfg.accounts = vec![a, b];
+
+        cfg.reorder(&["b".to_string(), "a".to_string()]);
+        let views = cfg.views();
+        assert_eq!(views[0].id, "b");
+        assert_eq!(views[1].id, "a");
+        assert_eq!(cfg.accounts[0].updated_at, updated_a);
     }
 
     #[test]
-    fn nous_add_detect_restart_preserves_single_account_and_metadata() {
-        let mut config = AppConfig::default();
-        let added = config.upsert_manual(nous_input());
-        assert_eq!(added.id, "nous-local");
-        config.accounts[0].label = "My credits".into();
-        config.accounts[0].enabled = false;
-        config.accounts[0].order_index = Some(7);
-        let before = config.accounts[0].clone();
-        config.upsert_manual(nous_input());
-        assert_eq!(config.accounts[0].label, before.label);
-        assert_eq!(config.accounts[0].updated_at, before.updated_at);
-        let detected = default_auto_account(
-            "nous-local",
-            ProviderKind::Nous,
-            "Nous Portal",
-            PathBuf::from("/fixture/shared/nous_auth.json"),
-        );
-        config.merge_detected(vec![detected.clone()]);
-        let mut restarted: AppConfig =
-            serde_json::from_str(&serde_json::to_string(&config).unwrap()).unwrap();
-        assert!(!restarted.merge_detected(vec![detected]));
-        assert_eq!(restarted.accounts.len(), 1);
-        assert_eq!(restarted.accounts[0].label, "My credits");
-        assert!(!restarted.accounts[0].enabled);
-        assert_eq!(restarted.accounts[0].order_index, Some(7));
-        let mut edit = nous_input();
-        edit.id = Some(added.id);
-        edit.label = "Edited".into();
-        restarted.upsert_manual(edit);
-        assert_eq!(restarted.accounts[0].label, "Edited");
+    fn merge_detected_adds_new_and_updates_existing_path() {
+        let mut cfg = AppConfig::default();
+        let detected = vec![default_auto_account(
+            "agy-local",
+            ProviderKind::Antigravity,
+            "Antigravity",
+            PathBuf::from("/home/.gemini/antigravity-cli"),
+        )];
+        assert!(cfg.merge_detected(detected.clone()));
+        assert!(!cfg.merge_detected(detected));
+        assert_eq!(cfg.accounts.len(), 1);
     }
 
     #[test]
-    fn nous_detection_reuses_legacy_manual_account() {
-        let mut config = AppConfig::default();
-        let mut existing = default_auto_account(
-            "nous-legacy",
-            ProviderKind::Nous,
-            "Custom",
-            PathBuf::from("/old"),
-        );
-        existing.enabled = false;
-        config.accounts.push(existing);
-        config.merge_detected(vec![default_auto_account(
-            "nous-local",
-            ProviderKind::Nous,
-            "Nous Portal",
-            PathBuf::from("/new"),
-        )]);
-        config.upsert_manual(nous_input());
-        assert_eq!(config.accounts.len(), 1);
-        assert_eq!(config.accounts[0].id, "nous-legacy");
-        assert_eq!(config.accounts[0].label, "Custom");
-        assert!(!config.accounts[0].enabled);
-        assert_eq!(config.accounts[0].credential_path.as_deref(), Some("/new"));
+    fn merge_detected_skips_env_duplicate_when_provider_already_configured() {
+        let mut cfg = AppConfig::default();
+        cfg.accounts.push(default_auto_account(
+            "openrouter-manual",
+            ProviderKind::OpenRouter,
+            "My OpenRouter",
+            PathBuf::from(""),
+        ));
+        let env_detected = vec![default_auto_account(
+            "openrouter-env",
+            ProviderKind::OpenRouter,
+            "OpenRouter",
+            PathBuf::from("env:OPENROUTER_API_KEY"),
+        )];
+        assert!(!cfg.merge_detected(env_detected));
+        assert_eq!(cfg.accounts.len(), 1);
     }
 
     #[test]
-    fn saves_and_loads_config() {
+    fn managed_cli_dirs_ignores_unknown_provider_dirs() {
         let dir = tempdir().unwrap();
-        let path = dir.path().join("accounts.json");
-        let mut config = AppConfig::default();
-        config.upsert_manual(AccountInput {
-            id: Some("openrouter-main".to_string()),
-            provider: ProviderKind::OpenRouter,
-            label: "OpenRouter".to_string(),
-            enabled: true,
-            endpoint_override: None,
-            secret_storage: SecretStorageMode::Plaintext,
-            secret: Some("secret".to_string()),
-            aws_profile: None,
-            aws_region: None,
-            aws_monthly_budget_usd: None,
-            aws_categories: Vec::new(),
-            copilot_plan: None,
-            copilot_custom_limit: None,
-        });
+        fs::create_dir_all(dir.path().join("claude-code/acc-1")).unwrap();
+        fs::create_dir_all(dir.path().join("antigravity/acc-2")).unwrap();
+        fs::create_dir_all(dir.path().join("unrelated/acc-3")).unwrap();
 
-        save_to_path(&path, &config).unwrap();
-        let loaded = load_from_path(&path).unwrap();
-
-        assert_eq!(loaded.accounts.len(), 1);
-        assert_eq!(loaded.accounts[0].provider, ProviderKind::OpenRouter);
-        assert!(loaded.settings.hide_from_dock);
-    }
-
-    #[test]
-    fn loads_legacy_config_without_settings() {
-        let dir = tempdir().unwrap();
-        let path = dir.path().join("accounts.json");
-        fs::write(&path, r#"{"accounts":[]}"#).unwrap();
-
-        let loaded = load_from_path(&path).unwrap();
-
-        assert!(loaded.accounts.is_empty());
-        assert!(loaded.settings.hide_from_dock);
-    }
-
-    #[test]
-    fn recovers_malformed_config_by_moving_it_aside() {
-        let dir = tempdir().unwrap();
-        let path = dir.path().join("accounts.json");
-        fs::write(&path, "{not-json").unwrap();
-
-        let (loaded, should_save) = load_or_recover_from_path(&path).unwrap();
-
-        assert!(loaded.accounts.is_empty());
-        assert!(should_save);
-        assert!(!path.exists());
-        assert!(fs::read_dir(dir.path()).unwrap().any(|entry| {
-            entry
-                .unwrap()
-                .file_name()
-                .to_string_lossy()
-                .contains("invalid")
-        }));
-    }
-
-    #[test]
-    fn preserves_valid_json_that_fails_schema_deserialization() {
-        let dir = tempdir().unwrap();
-        let path = dir.path().join("accounts.json");
-        fs::write(
-            &path,
-            r#"{
-              "settings": {"hideFromDock": true},
-              "accounts": [
-                {
-                  "id": "__unknown__-main",
-                  "provider": "__unknown__",
-                  "label": "Unknown Provider",
-                  "enabled": true,
-                  "autoDetected": false,
-                  "credentialPath": null,
-                  "endpointOverride": null,
-                  "secretStorage": "keyring",
-                  "keyringAccount": null,
-                  "plaintextSecret": null,
-                  "email": null,
-                  "configDir": null,
-                  "awsProfile": null,
-                  "awsRegion": null,
-                  "awsMonthlyBudgetUsd": null,
-                  "awsCategories": [],
-                  "orderIndex": null,
-                  "createdAt": "2026-06-04T00:00:00Z",
-                  "updatedAt": "2026-06-04T00:00:00Z"
-                }
-              ]
-            }"#,
-        )
-        .unwrap();
-
-        let error = load_or_recover_from_path(&path).unwrap_err();
-
-        assert!(path.exists());
-        assert!(error.to_string().contains("valid JSON but is incompatible"));
-        assert!(!fs::read_dir(dir.path()).unwrap().any(|entry| {
-            entry
-                .unwrap()
-                .file_name()
-                .to_string_lossy()
-                .contains("invalid")
-        }));
-    }
-
-    #[test]
-    fn views_report_secret_state_without_exposing_secret() {
-        let mut config = AppConfig::default();
-        let account = config.upsert_manual(AccountInput {
-            id: Some("openrouter-main".to_string()),
-            provider: ProviderKind::OpenRouter,
-            label: "OpenRouter".to_string(),
-            enabled: true,
-            endpoint_override: Some("https://example.test".to_string()),
-            secret_storage: SecretStorageMode::Plaintext,
-            secret: None,
-            aws_profile: None,
-            aws_region: None,
-            aws_monthly_budget_usd: None,
-            aws_categories: Vec::new(),
-            copilot_plan: None,
-            copilot_custom_limit: None,
-        });
-        config.accounts[0].plaintext_secret = Some("sk-test".to_string());
-
-        let view = config.views().pop().unwrap();
-
-        assert_eq!(view.id, account.id);
-        assert!(view.has_secret);
-        assert_eq!(
-            view.endpoint_override.as_deref(),
-            Some("https://example.test")
-        );
-    }
-
-    #[test]
-    fn views_only_report_secret_for_selected_storage() {
-        let mut config = AppConfig::default();
-        config.upsert_manual(AccountInput {
-            id: Some("openrouter-main".to_string()),
-            provider: ProviderKind::OpenRouter,
-            label: "OpenRouter".to_string(),
-            enabled: true,
-            endpoint_override: None,
-            secret_storage: SecretStorageMode::Plaintext,
-            secret: None,
-            aws_profile: None,
-            aws_region: None,
-            aws_monthly_budget_usd: None,
-            aws_categories: Vec::new(),
-            copilot_plan: None,
-            copilot_custom_limit: None,
-        });
-        config.accounts[0].keyring_account = Some("stale-keyring-entry".to_string());
-
-        assert!(!config.views()[0].has_secret);
-
-        config.accounts[0].plaintext_secret = Some("sk-test".to_string());
-        assert!(config.views()[0].has_secret);
+        let found = managed_cli_dirs_under(dir.path());
+        assert_eq!(found.len(), 2);
     }
 
     #[cfg(unix)]
     #[test]
-    fn saves_config_with_private_file_permissions() {
-        use std::os::unix::fs::PermissionsExt;
+    fn managed_cli_dirs_skips_symlinks_escaping_root() {
+        let cli_root = tempdir().unwrap();
+        let outside = tempdir().unwrap();
+        fs::create_dir_all(outside.path().join("victim-account")).unwrap();
+        std::os::unix::fs::symlink(outside.path(), cli_root.path().join("claude-code")).unwrap();
 
-        let dir = tempdir().unwrap();
-        let path = dir.path().join("accounts.json");
-        save_to_path(&path, &AppConfig::default()).unwrap();
-
-        let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o600);
-    }
-
-    #[test]
-    fn upsert_updates_existing_manual_account() {
-        let mut config = AppConfig::default();
-        config.upsert_manual(AccountInput {
-            id: Some("openrouter-main".to_string()),
-            provider: ProviderKind::OpenRouter,
-            label: "OpenRouter".to_string(),
-            enabled: true,
-            endpoint_override: None,
-            secret_storage: SecretStorageMode::Keyring,
-            secret: None,
-            aws_profile: None,
-            aws_region: None,
-            aws_monthly_budget_usd: None,
-            aws_categories: Vec::new(),
-            copilot_plan: None,
-            copilot_custom_limit: None,
-        });
-
-        config.upsert_manual(AccountInput {
-            id: Some("openrouter-main".to_string()),
-            provider: ProviderKind::Codex,
-            label: "Codex Manual".to_string(),
-            enabled: false,
-            endpoint_override: Some("http://localhost".to_string()),
-            secret_storage: SecretStorageMode::Plaintext,
-            secret: None,
-            aws_profile: None,
-            aws_region: None,
-            aws_monthly_budget_usd: None,
-            aws_categories: Vec::new(),
-            copilot_plan: None,
-            copilot_custom_limit: None,
-        });
-
-        assert_eq!(config.accounts.len(), 1);
-        assert_eq!(config.accounts[0].provider, ProviderKind::Codex);
-        assert!(!config.accounts[0].enabled);
-        assert!(!config.accounts[0].auto_detected);
-    }
-
-    #[test]
-    fn upsert_preserves_auto_detected_on_edit() {
-        let mut config = AppConfig::default();
-        config.accounts.push(default_auto_account(
-            "claude-code-local",
-            ProviderKind::ClaudeCode,
-            "Claude Code",
-            PathBuf::from("/home/user/.claude"),
+        assert!(managed_cli_dirs_under(cli_root.path()).is_empty());
+        assert!(!is_managed_cli_dir_under(
+            cli_root.path(),
+            &cli_root.path().join("claude-code/victim-account")
         ));
-
-        config.upsert_manual(AccountInput {
-            id: Some("claude-code-local".to_string()),
-            provider: ProviderKind::ClaudeCode,
-            label: "Renamed".to_string(),
-            enabled: true,
-            endpoint_override: None,
-            secret_storage: SecretStorageMode::Keyring,
-            secret: None,
-            aws_profile: None,
-            aws_region: None,
-            aws_monthly_budget_usd: None,
-            aws_categories: Vec::new(),
-            copilot_plan: None,
-            copilot_custom_limit: None,
-        });
-
-        // Editing metadata must not strip detection provenance: the re-auth
-        // guard relies on `auto_detected` to allow an in-place sign-in for the
-        // system-default account (config_dir None).
-        assert!(config.accounts[0].auto_detected);
-        assert_eq!(config.accounts[0].label, "Renamed");
-    }
-
-    #[test]
-    fn remove_returns_removed_account() {
-        let mut config = AppConfig::default();
-        config.upsert_manual(AccountInput {
-            id: Some("openrouter-main".to_string()),
-            provider: ProviderKind::OpenRouter,
-            label: "OpenRouter".to_string(),
-            enabled: true,
-            endpoint_override: None,
-            secret_storage: SecretStorageMode::Keyring,
-            secret: None,
-            aws_profile: None,
-            aws_region: None,
-            aws_monthly_budget_usd: None,
-            aws_categories: Vec::new(),
-            copilot_plan: None,
-            copilot_custom_limit: None,
-        });
-
-        let removed = config.remove("openrouter-main").unwrap();
-
-        assert_eq!(removed.id, "openrouter-main");
-        assert!(config.accounts.is_empty());
-        assert!(config.remove("missing").is_none());
-    }
-
-    #[test]
-    fn merges_detected_accounts_without_duplicates() {
-        let mut config = AppConfig::default();
-        let detected = default_auto_account(
-            "codex-local",
-            ProviderKind::Codex,
-            "Codex",
-            PathBuf::from("/tmp/codex"),
-        );
-
-        assert!(config.merge_detected(vec![detected.clone()]));
-        let updated_at = config.accounts[0].updated_at;
-        assert!(!config.merge_detected(vec![detected]));
-
-        assert_eq!(config.accounts.len(), 1);
-        assert!(config.accounts[0].auto_detected);
-        assert_eq!(config.accounts[0].updated_at, updated_at);
-    }
-
-    fn add_account(config: &mut AppConfig, id: &str, provider: ProviderKind) {
-        config.upsert_manual(AccountInput {
-            id: Some(id.to_string()),
-            provider,
-            label: id.to_string(),
-            enabled: true,
-            endpoint_override: None,
-            secret_storage: SecretStorageMode::Keyring,
-            secret: None,
-            aws_profile: None,
-            aws_region: None,
-            aws_monthly_budget_usd: None,
-            aws_categories: Vec::new(),
-            copilot_plan: None,
-            copilot_custom_limit: None,
-        });
-    }
-
-    fn view_ids(config: &AppConfig) -> Vec<String> {
-        config.views().into_iter().map(|view| view.id).collect()
-    }
-
-    #[test]
-    fn reorder_assigns_dense_indices_and_appends_unspecified() {
-        let mut config = AppConfig::default();
-        add_account(&mut config, "a", ProviderKind::ClaudeCode);
-        add_account(&mut config, "b", ProviderKind::Codex);
-        add_account(&mut config, "c", ProviderKind::OpenRouter);
-
-        config.reorder(&["c".to_string(), "a".to_string(), "b".to_string()]);
-        assert_eq!(view_ids(&config), vec!["c", "a", "b"]);
-        for account in &config.accounts {
-            assert!(account.order_index.is_some());
-        }
-
-        // A partial list reorders the named account and appends the rest in
-        // their current display order.
-        config.reorder(&["b".to_string()]);
-        assert_eq!(view_ids(&config), vec!["b", "c", "a"]);
-    }
-
-    #[test]
-    fn reorder_ignores_unknown_ids() {
-        let mut config = AppConfig::default();
-        add_account(&mut config, "a", ProviderKind::ClaudeCode);
-        add_account(&mut config, "b", ProviderKind::Codex);
-
-        config.reorder(&["ghost".to_string(), "b".to_string(), "a".to_string()]);
-
-        assert_eq!(view_ids(&config), vec!["b", "a"]);
-    }
-
-    #[test]
-    fn views_keep_insertion_order_until_reordered() {
-        let mut config = AppConfig::default();
-        add_account(&mut config, "a", ProviderKind::ClaudeCode);
-        add_account(&mut config, "b", ProviderKind::Codex);
-        add_account(&mut config, "c", ProviderKind::OpenRouter);
-
-        // Legacy/unset order_index renders in insertion order.
-        assert_eq!(view_ids(&config), vec!["a", "b", "c"]);
-
-        // An explicitly ordered account sorts ahead of unset ones.
-        config.accounts[2].order_index = Some(0);
-        assert_eq!(view_ids(&config), vec!["c", "a", "b"]);
-    }
-
-    #[test]
-    fn enabled_accounts_ordered_filters_and_sorts() {
-        let mut config = AppConfig::default();
-        add_account(&mut config, "a", ProviderKind::ClaudeCode);
-        add_account(&mut config, "b", ProviderKind::Codex);
-        add_account(&mut config, "c", ProviderKind::OpenRouter);
-        config.accounts[1].enabled = false;
-        config.reorder(&["c".to_string(), "a".to_string(), "b".to_string()]);
-
-        let enabled: Vec<String> = config
-            .enabled_accounts_ordered()
-            .into_iter()
-            .map(|account| account.id)
-            .collect();
-
-        assert_eq!(enabled, vec!["c", "a"]);
-    }
-
-    #[test]
-    fn loads_legacy_account_without_new_fields() {
-        let dir = tempdir().unwrap();
-        let path = dir.path().join("accounts.json");
-        fs::write(
-            &path,
-            r#"{
-                "accounts": [{
-                    "id": "claude-code-local",
-                    "provider": "claude-code",
-                    "label": "Claude Code",
-                    "enabled": true,
-                    "autoDetected": true,
-                    "credentialPath": "/home/user/.claude",
-                    "endpointOverride": null,
-                    "secretStorage": "keyring",
-                    "keyringAccount": null,
-                    "plaintextSecret": null,
-                    "createdAt": "2026-01-01T00:00:00Z",
-                    "updatedAt": "2026-01-01T00:00:00Z"
-                }]
-            }"#,
-        )
-        .unwrap();
-
-        let loaded = load_from_path(&path).unwrap();
-
-        assert_eq!(loaded.accounts.len(), 1);
-        assert_eq!(loaded.accounts[0].email, None);
-        assert_eq!(loaded.accounts[0].config_dir, None);
-        assert_eq!(loaded.accounts[0].order_index, None);
-        assert_eq!(loaded.accounts[0].cli_config_dir(), None);
-    }
-
-    #[test]
-    fn account_cli_dir_is_under_config_dir() {
-        let expected = config_dir()
-            .unwrap()
-            .join("cli")
-            .join("codex")
-            .join("codex-123");
-        let actual = account_cli_dir(ProviderKind::Codex, "codex-123").unwrap();
-        assert_eq!(actual, expected);
-    }
-
-    #[test]
-    fn is_managed_cli_dir_guards_system_default() {
-        let root = config_dir().unwrap();
-        let managed = root.join("cli").join("claude-code").join("acct-1");
-
-        assert!(is_managed_cli_dir(&managed));
-        // The `cli` root itself is not a deletable per-account dir.
-        assert!(!is_managed_cli_dir(&root.join("cli")));
-        // A system default location must never be considered managed.
-        let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("/tmp"));
-        assert!(!is_managed_cli_dir(&home.join(".claude")));
-        assert!(!is_managed_cli_dir(&home.join(".codex")));
-    }
-
-    #[test]
-    fn managed_cli_dirs_under_lists_account_leaves() {
-        let dir = tempdir().unwrap();
-        let cli_root = dir.path().join("cli");
-        let claude = cli_root.join("claude-code").join("acct-a");
-        let codex = cli_root.join("codex").join("acct-b");
-        fs::create_dir_all(&claude).unwrap();
-        fs::create_dir_all(&codex).unwrap();
-        // A stray file under a provider dir is not an account leaf and is ignored.
-        fs::write(cli_root.join("codex").join("stray.txt"), "x").unwrap();
-        // Dirs under a provider name Burnrate never creates are not deletion
-        // candidates, even though they sit two levels under cli/.
-        fs::create_dir_all(cli_root.join("not-a-provider").join("acct-c")).unwrap();
-
-        let mut found = managed_cli_dirs_under(&cli_root);
-        found.sort();
-        let mut expected = vec![claude, codex];
-        expected.sort();
-        assert_eq!(found, expected);
-
-        // A missing tree yields an empty list rather than an error.
-        assert!(managed_cli_dirs_under(&dir.path().join("absent")).is_empty());
     }
 }

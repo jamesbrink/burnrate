@@ -4,40 +4,22 @@ applyTo: "src/**/*.rs"
 
 # Rust backend review
 
-Rust 2024 edition, Tauri 2. Review changes under `src/` with these priorities.
+Rust 2024 edition (MSRV 1.95), pure-Rust egui + Tokio + rusqlite. Review changes under `src/` with these priorities.
 
 ## Robustness
 
-- Provider `fetch()` paths must never panic on external input. Map errors to an
-  error snapshot (`error_snapshot`) instead. Avoid `.unwrap()`/`.expect()` on
-  parsed JSON, HTTP responses, timestamps, or env vars; reserve them for lock
-  acquisition and documented invariants.
-- Parse provider JSON defensively through the shared helpers in
-  `providers/mod.rs` (`number`, `text`, `bool_value`, `datetime`, the bucket and
-  subscription parsers). Prefer extending these over ad-hoc per-provider parsing.
-- Normalize provider quirks explicitly (e.g. Codex reset timestamps may arrive in
-  seconds or milliseconds; reset values can be string or number).
+- Provider `fetch()` paths must never panic on external input. Map errors to an error snapshot (`error_snapshot`) instead. Avoid `.unwrap()`/`.expect()` on parsed JSON, HTTP responses, timestamps, or env vars; reserve them for lock acquisition and documented invariants.
+- Parse provider JSON defensively through the shared helpers in `providers/mod.rs`. Normalize provider quirks explicitly (e.g., Codex reset timestamps in seconds or milliseconds).
+- On macOS, guard `UNUserNotificationCenter` calls behind `is_macos_app_bundle()` so unbundled CLI invocations and tests never trigger an Objective-C exception.
 
-## Security and persistence
+## Security, AWS safety & persistence
 
-- Never log, serialize into `accounts.json`, or embed in an error/snapshot any
-  secret. Keyring is the default; plaintext is opt-in per account only.
-- Keep config writes atomic (temp file + rename) and preserve `0600` file /
-  `0700` dir permissions on Unix. Malformed config must be recovered, not
-  silently overwritten.
+- Never log, serialize into SQLite unencrypted unless opted in, or embed in an error/snapshot any secret. Keyring is the default; plaintext is opt-in per account only.
+- Preserve SQLite `0600` file / `0700` dir permissions on Unix and forward schema migrations in `src/storage.rs`. Keep `rusqlite = "=0.39.0"` aligned with `scriber 0.17`.
 - Endpoint validation must remain HTTPS-only except for localhost.
+- Preserve AWS Cost Safety invariants: `RefreshPolicy::ManualOnly` default, persisted snapshot cache across restarts, free-only global refresh, and per-page monthly request cap enforcement.
 
-## Concurrency and caching
+## Concurrency & tests
 
-- `dashboard()` fans out per-account fetches concurrently; keep result ordering
-  stable and isolate one account's failure from the others.
-- Preserve the 5-minute success cache (and Claude's usage cache + error backoff).
-  Flag changes that would cause tight polling of provider APIs.
-
-## Tests
-
-- Add or update tests for new parsing, config, or key-store behavior. Use
-  `wiremock` for HTTP and `tempfile` for filesystem fixtures, following existing
-  `#[cfg(test)]` modules.
-- `main.rs`, `app_state.rs`, and `tray.rs` are excluded from the Rust line-coverage
-  gate, but other files must keep coverage at or above 80%.
+- `dashboard()` fans out per-account fetches concurrently; keep result ordering stable and isolate one account's failure from the others.
+- Add or update focused tests using `wiremock` for HTTP, `tempfile` for filesystem fixtures, and `src/ui/layout_tests.rs` for UI layout regressions.

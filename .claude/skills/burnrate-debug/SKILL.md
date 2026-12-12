@@ -6,14 +6,16 @@ description: Headless debugging of Burnrate's provider auth, detection, and fetc
 # Burnrate Headless Debugging
 
 The `burnrate` binary has a hidden diagnostics mode that runs the real
-provider/config code paths without launching the Tauri GUI:
+provider/config code paths without launching the egui GUI:
 
 ```sh
-cargo build                        # or: nix develop -c cargo build
-./target/debug/burnrate debug env       # env overrides + resolved provider CLIs
-./target/debug/burnrate debug detect    # provider auto-detection (read-only)
-./target/debug/burnrate debug load      # full startup load: detect + merge + GC (persists!)
-./target/debug/burnrate debug snapshot  # load, then fetch usage for every enabled account
+cargo build                            # or: nix develop -c cargo build
+./target/debug/burnrate debug env      # env overrides + resolved provider CLIs
+./target/debug/burnrate debug detect   # provider auto-detection (read-only)
+./target/debug/burnrate debug load     # full startup load: detect + merge + GC (persists!)
+./target/debug/burnrate debug snapshot # load, then fetch scheduled snapshots (AWS ManualOnly stays safe)
+./target/debug/burnrate debug insights # collect scriber 0.17 local usage across all 21 local harnesses
+./target/debug/burnrate debug aws-budget # report this month's Cost Explorer API call count and cap
 ```
 
 All output is JSON on stdout; diagnostics go to stderr. Exit 0 on success.
@@ -48,7 +50,7 @@ CLAUDE_CODE_OAUTH_TOKEN=fake BURNRATE_CONFIG_DIR=$(mktemp -d) \
 
 ## Other debugging levers
 
-- `BURNRATE_CLAUDE_BIN` / `BURNRATE_CODEX_BIN` — override CLI binary resolution
+- `BURNRATE_CLAUDE_BIN` / `BURNRATE_CODEX_BIN` / `BURNRATE_AGY_BIN` — override CLI binary resolution
   (the app searches PATH then Homebrew/Nix/Cargo/JS-toolchain dirs; an old
   `/opt/homebrew/bin/claude` may not support `auth status --json`).
 - App DB lives at `~/Library/Application Support/burnrate/burnrate.sqlite`;

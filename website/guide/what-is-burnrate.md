@@ -1,37 +1,21 @@
 # What is Burnrate?
 
-Burnrate is a desktop usage monitor for AI provider quotas, credits, spend,
-and subscription limits. It lives in the system tray (the menu bar on macOS)
-and keeps live meters for every account you add:
+Burnrate is a native desktop and menu-bar usage monitor for AI coding harnesses, direct APIs, and cloud spend across **18 providers**:
 
-- **Claude Code** — subscription buckets (5-hour, weekly, model-specific)
-  with stale-auth checks via `claude auth status`.
-- **Codex** — Pro/Max plan and rate-limit buckets read from the Codex app
-  server.
-- **OpenRouter** — remaining prepaid credits.
-- **Runpod** — prepaid balance, current burn, runway, and active resources.
-- **AWS** — Cost Explorer month-to-date spend with optional budgets and
-  per-service buckets.
+- **Quota Harnesses** — **Claude Code** (5-hour, weekly, model-specific OAuth buckets + long-lived `claude setup-token`), **Codex** (app-server rate limits + `--device-auth`), **Google Antigravity (`agy`)**, **GitHub Copilot**, and **Nous Portal (Hermes)**.
+- **Cloud & Direct APIs** — **AWS Cost Explorer** (cost-safe Manual-only default, persistent cache, hard monthly request cap), **OpenRouter**, **Runpod**, **DeepSeek**, **Anthropic Admin API**, and **OpenAI Admin API**.
+- **Local Agent Harnesses (`scriber 0.17`)** — **Gemini CLI**, **Pi**, **OMP**, **OpenCode**, **Cline**, **Roo Code**, and **OpenClaw** (plus local session insights for **Claude Code**, **Codex**, **Antigravity**, **Copilot**, and 9 additional Tier-A harnesses including **Cursor**, **Goose**, **Zed**, **Kilo Code**, **Factory Droid**, **Kiro**, **Mistral Vibe**, **Crush**, and **OpenHands** — 21 harnesses total).
 
-Built with Tauri 2 — a Rust backend and a React/TypeScript UI — and shipped
-as native bundles for macOS, Linux, and Windows, plus a `cargo install`-able
-crate.
+Built 100% in **pure Rust with egui (`eframe 0.38` + `wgpu`)** — zero WebView, zero Node.js runtime — and shipped as native macOS `.dmg` bundles, Linux binaries/Nix packages, and a `cargo install`-able crate.
 
 ## How it works
 
-- A left-click on the tray icon opens a translucent popover with usage cards
-  for every enabled account; right-click offers Preferences, Refresh, and
-  Quit.
-- Burnrate refreshes in the background every five minutes and caches
-  successful snapshots for five minutes to avoid tight polling.
-- Claude Code and Codex accounts are auto-detected from local CLI config.
-  Additional accounts sign in from the app via browser OAuth; OpenRouter and
-  Runpod are added with an API key, and AWS uses your existing credential
-  chain.
-- Statuses roll up: the tray icon summarizes all accounts, flagging the one
-  closest to exhaustion (warning at ≤20% remaining, exhausted at ≤5%).
-- It hides from the Dock by default and appears only while Preferences is
-  open.
+- Left-click the menu-bar / tray icon to toggle a crisp, non-activating **Quick HUD** popover with live meters, reset countdowns, and expandable account drawers; right-click for Dashboard, Refresh, Check for Updates, and Quit.
+- Optional **Menu Bar Indicator** (`Icon Only`, `Status Badge`, or `Worst Quota %`) keeps your worst quota or alert count visible directly in the macOS menu bar.
+- Free providers refresh on your configurable schedule (default 5 minutes); billable **AWS Cost Explorer** accounts default to **Manual-only**, persist cached snapshots in SQLite across restarts, and never poll on global Refresh.
+- Installed local harnesses and environment API keys are auto-discovered across macOS and Linux. Additional accounts sign in via browser OAuth, Codex device auth, long-lived tokens, or OS-keyring-stored API keys.
+- **Desktop Notifications** alert you per account and per quota type (e.g. 80% of 5-hour or Weekly) or on session expiry — using native macOS `UNUserNotificationCenter` (click any alert to jump straight to that account) and Linux `notify-send`.
+- Runs cleanly in menu-bar-only mode (**Hide Dock icon** on macOS) and supports **Open at Login**.
 
 ## Next steps
 

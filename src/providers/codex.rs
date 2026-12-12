@@ -72,7 +72,20 @@ pub(crate) fn detect() -> Option<AccountConfig> {
     let base = std::env::var("CODEX_HOME")
         .map(PathBuf::from)
         .ok()
-        .or_else(|| dirs::home_dir().map(|home| home.join(".codex")))?;
+        .or_else(|| {
+            let home_codex = dirs::home_dir().map(|home| home.join(".codex"));
+            if home_codex.as_ref().is_some_and(|p| p.exists()) {
+                return home_codex;
+            }
+            let xdg = std::env::var("XDG_CONFIG_HOME")
+                .map(PathBuf::from)
+                .ok()
+                .map(|d| d.join("codex"));
+            if xdg.as_ref().is_some_and(|p| p.exists()) {
+                return xdg;
+            }
+            home_codex
+        })?;
 
     if !base.exists() {
         return None;
@@ -94,8 +107,18 @@ pub(crate) fn detect() -> Option<AccountConfig> {
 
 pub(crate) async fn fetch(http: &Client, account: &AccountConfig) -> Result<UsageSnapshot> {
     let email = read_codex_email(account.cli_config_dir());
+    // Only route directly to the HTTP endpoint when an explicit endpoint override
+    // is configured OR the user explicitly stored a manual Codex token (keyring/plaintext).
+    // Auto-detected `~/.codex/auth.json` and managed CLI dirs MUST stay on the app-server
+    // path so Codex refreshes OAuth tokens automatically.
+    let has_manual_secret = account.keyring_account.is_some()
+        || account
+            .plaintext_secret
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty());
     let mut snapshot = if account.endpoint_override.is_some()
         || std::env::var("BURNRATE_CODEX_RATE_LIMITS_URL").is_ok()
+        || has_manual_secret
     {
         fetch_http_override(http, account).await?
     } else {
@@ -733,6 +756,9 @@ mod tests {
             aws_categories: Vec::new(),
             copilot_plan: None,
             copilot_custom_limit: None,
+            refresh_policy: crate::models::RefreshPolicy::Inherit,
+            monthly_budget_usd: None,
+            notifications: Default::default(),
             order_index: None,
             created_at: Utc::now(),
             updated_at: Utc::now(),

@@ -1,17 +1,41 @@
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, anyhow};
 use chrono::Utc;
 use reqwest::Client;
 
-use crate::models::{AccountConfig, QuotaSnapshot, UsageSnapshot};
+use crate::{
+    config::default_auto_account,
+    models::{AccountConfig, ProviderKind, QuotaSnapshot, UsageSnapshot},
+};
 
 use super::{
-    bucket_from_parts, endpoint, number, primary_quota, require_token, status_from_remaining,
+    bucket_from_parts, endpoint, number, primary_quota, status_from_remaining, token_from_config,
 };
 
 const DEFAULT_ENDPOINT: &str = "https://openrouter.ai/api/v1/credits";
 
+pub(crate) fn detect() -> Option<AccountConfig> {
+    let key = std::env::var("OPENROUTER_API_KEY").ok()?;
+    if key.trim().is_empty() {
+        return None;
+    }
+    Some(default_auto_account(
+        "openrouter-env",
+        ProviderKind::OpenRouter,
+        "OpenRouter",
+        std::path::PathBuf::from("env:OPENROUTER_API_KEY"),
+    ))
+}
+
 pub(crate) async fn fetch(http: &Client, account: &AccountConfig) -> Result<UsageSnapshot> {
-    let token = require_token(account)?;
+    let token = token_from_config(account)?
+        .or_else(|| {
+            std::env::var("OPENROUTER_API_KEY")
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+        })
+        .ok_or_else(|| {
+            anyhow!("Missing OpenRouter API key. Add one in Accounts or set OPENROUTER_API_KEY.")
+        })?;
     let url = endpoint(account, "BURNRATE_OPENROUTER_CREDITS_URL", DEFAULT_ENDPOINT)?;
     let value: serde_json::Value = http
         .get(url)
@@ -114,6 +138,9 @@ mod tests {
             aws_categories: Vec::new(),
             copilot_plan: None,
             copilot_custom_limit: None,
+            refresh_policy: crate::models::RefreshPolicy::Inherit,
+            monthly_budget_usd: None,
+            notifications: Default::default(),
             order_index: None,
             created_at: Utc::now(),
             updated_at: Utc::now(),
