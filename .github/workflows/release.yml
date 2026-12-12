@@ -4,9 +4,18 @@ on:
   push:
     tags:
       - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to build and attach artifacts to (e.g. v0.2.0)"
+        required: true
+        type: string
 
 permissions:
   contents: write
+
+env:
+  RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
 
 jobs:
   prepare-release:
@@ -15,12 +24,11 @@ jobs:
       - name: Ensure GitHub Release exists
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: ${{ github.ref_name }}
         run: |
-          if ! gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            gh release create "$TAG" \
+          if ! gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release create "$RELEASE_TAG" \
               --repo "$GITHUB_REPOSITORY" \
-              --title "$TAG" \
+              --title "$RELEASE_TAG" \
               --generate-notes
           fi
 
@@ -29,9 +37,11 @@ jobs:
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: aarch64-apple-darwin,x86_64-apple-darwin
+          ref: ${{ env.RELEASE_TAG }}
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install universal macOS Rust targets
+        run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
       - name: Import Developer ID certificate
         env:
           APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
@@ -87,13 +97,15 @@ jobs:
         run: |
           dmg="$(find target/release/bundle -name '*.dmg' | head -1)"
           (cd "$(dirname "$dmg")" && shasum -a 256 "$(basename "$dmg")") > "${dmg}.sha256"
-          gh release upload "${GITHUB_REF_NAME}" "$dmg" "${dmg}.sha256" --clobber
+          gh release upload "$RELEASE_TAG" "$dmg" "${dmg}.sha256" --clobber
 
   build-linux:
     needs: prepare-release
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.RELEASE_TAG }}
       - uses: dtolnay/rust-toolchain@stable
       - name: Install Linux GUI dependencies
         run: |
@@ -109,7 +121,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          tarball="burnrate-${GITHUB_REF_NAME}-x86_64-linux.tar.gz"
+          tarball="burnrate-${RELEASE_TAG}-x86_64-linux.tar.gz"
           tar -czf "$tarball" -C target/release burnrate
           shasum -a 256 "$tarball" > "${tarball}.sha256"
-          gh release upload "${GITHUB_REF_NAME}" "$tarball" "${tarball}.sha256" --clobber
+          gh release upload "$RELEASE_TAG" "$tarball" "${tarball}.sha256" --clobber
