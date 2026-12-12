@@ -2,4 +2,7 @@
 set -eu
 
 ./scripts/build-app
+if [ "$(uname -s)" = "Darwin" ] && [ -x ./target/release/Burnrate.app/Contents/MacOS/burnrate ]; then
+  exec ./target/release/Burnrate.app/Contents/MacOS/burnrate "$@"
+fi
 exec ./target/release/burnrate "$@"

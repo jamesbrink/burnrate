@@ -3,24 +3,67 @@ set -eu
 
 cargo build --release "$@"
 
-# On macOS, sign the release binary with a stable code-signing identity and
-# bundle identifier so macOS Keychain "Always Allow" grants persist across
-# rebuilds instead of re-prompting every time.
-if [ "$(uname -s)" = "Darwin" ] && [ -z "${BURNRATE_NO_SIGN:-}" ] && command -v codesign >/dev/null 2>&1; then
+# On macOS, assemble a real Burnrate.app bundle (so native UNUserNotificationCenter
+# notifications, Dock, Login Items, and Notification Settings display Burnrate's
+# app icon) and sign both the standalone binary and .app bundle with a stable
+# identity so macOS Keychain "Always Allow" grants persist across rebuilds.
+if [ "$(uname -s)" = "Darwin" ]; then
   BIN="target/release/burnrate"
+  APP_DIR="target/release/Burnrate.app"
+  VERSION="$(sed -nE 's/^version = "([^"]+)"/\1/p' Cargo.toml | head -1)"
+
   if [ -f "$BIN" ]; then
-    IDENTITY="${APPLE_SIGNING_IDENTITY:-}"
-    if [ -z "$IDENTITY" ] && command -v security >/dev/null 2>&1; then
-      IDENTITY="$(security find-identity -v -p codesigning 2>/dev/null \
-        | sed -nE 's/^[[:space:]]*[0-9]+\)[[:space:]]+([0-9A-F]+)[[:space:]]+"Developer ID Application:.*$/\1/p' \
-        | head -1)"
-    fi
-    if [ -z "$IDENTITY" ] && [ -f "${HOME}/.burnrate-dev-codesign-authorized" ] && command -v security >/dev/null 2>&1; then
-      IDENTITY="$(security find-certificate -a -Z -c burnrate-dev "${HOME}/Library/Keychains/login.keychain-db" 2>/dev/null \
-        | awk '/SHA-1/{print $NF; exit}')"
-    fi
-    if [ -n "$IDENTITY" ]; then
-      codesign --force --identifier com.jamesbrink.burnrate --sign "$IDENTITY" "$BIN" >/dev/null 2>&1 || true
+    mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources"
+    cp "$BIN" "$APP_DIR/Contents/MacOS/burnrate"
+    cp icons/icon.icns "$APP_DIR/Contents/Resources/icon.icns"
+    cat > "$APP_DIR/Contents/Info.plist" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleDevelopmentRegion</key>
+  <string>en</string>
+  <key>CFBundleExecutable</key>
+  <string>burnrate</string>
+  <key>CFBundleIconFile</key>
+  <string>icon.icns</string>
+  <key>CFBundleIdentifier</key>
+  <string>com.jamesbrink.burnrate</string>
+  <key>CFBundleInfoDictionaryVersion</key>
+  <string>6.0</string>
+  <key>CFBundleName</key>
+  <string>Burnrate</string>
+  <key>CFBundlePackageType</key>
+  <string>APPL</string>
+  <key>CFBundleShortVersionString</key>
+  <string>${VERSION}</string>
+  <key>CFBundleVersion</key>
+  <string>${VERSION}</string>
+  <key>LSMinimumSystemVersion</key>
+  <string>13.0</string>
+  <key>NSHighResolutionCapable</key>
+  <true/>
+</dict>
+</plist>
+EOF
+
+    if [ -z "${BURNRATE_NO_SIGN:-}" ] && command -v codesign >/dev/null 2>&1; then
+      IDENTITY="${APPLE_SIGNING_IDENTITY:-}"
+      if [ -z "$IDENTITY" ] && command -v security >/dev/null 2>&1; then
+        IDENTITY="$(security find-identity -v -p codesigning 2>/dev/null \
+          | sed -nE 's/^[[:space:]]*[0-9]+\)[[:space:]]+([0-9A-F]+)[[:space:]]+"Developer ID Application:.*$/\1/p' \
+          | head -1)"
+      fi
+      if [ -z "$IDENTITY" ] && [ -f "${HOME}/.burnrate-dev-codesign-authorized" ] && command -v security >/dev/null 2>&1; then
+        IDENTITY="$(security find-certificate -a -Z -c burnrate-dev "${HOME}/Library/Keychains/login.keychain-db" 2>/dev/null \
+          | awk '/SHA-1/{print $NF; exit}')"
+      fi
+      if [ -n "$IDENTITY" ]; then
+        codesign --force --identifier com.jamesbrink.burnrate --sign "$IDENTITY" "$BIN" >/dev/null 2>&1 || true
+        codesign --force --deep --sign "$IDENTITY" "$APP_DIR" >/dev/null 2>&1 || true
+      else
+        codesign --force --deep --sign - "$APP_DIR" >/dev/null 2>&1 || true
+      fi
     fi
   fi
 fi

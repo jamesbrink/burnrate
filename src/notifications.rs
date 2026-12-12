@@ -290,7 +290,196 @@ pub(crate) fn send_test_notification_blocking() -> Result<(), String> {
 }
 
 #[cfg(target_os = "macos")]
+#[link(name = "UserNotifications", kind = "framework")]
+unsafe extern "C" {}
+
+#[cfg(target_os = "macos")]
+fn is_macos_app_bundle() -> bool {
+    let exe_in_bundle = std::env::current_exe()
+        .ok()
+        .is_some_and(|p| p.to_string_lossy().contains(".app/Contents/MacOS/"));
+    if !exe_in_bundle {
+        return false;
+    }
+    use objc2::runtime::AnyObject;
+    use objc2::{class, msg_send};
+    unsafe {
+        let bundle: *mut AnyObject = msg_send![class!(NSBundle), mainBundle];
+        if bundle.is_null() {
+            return false;
+        }
+        let bid: *mut AnyObject = msg_send![bundle, bundleIdentifier];
+        !bid.is_null()
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod macos_un {
+    use std::sync::{OnceLock, mpsc};
+    use std::time::Duration;
+
+    use block2::RcBlock;
+    use objc2::rc::{Retained, autoreleasepool};
+    use objc2::runtime::{AnyObject, Bool, NSObject};
+    use objc2::{ClassType, class, define_class, msg_send};
+    use objc2_foundation::NSString;
+
+    use super::NotificationMessage;
+
+    define_class!(
+        #[unsafe(super(NSObject))]
+        #[name = "BurnrateNotificationDelegate"]
+        struct BurnrateNotificationDelegate;
+
+        impl BurnrateNotificationDelegate {
+            #[unsafe(method(userNotificationCenter:willPresentNotification:withCompletionHandler:))]
+            fn will_present(
+                &self,
+                _center: *mut AnyObject,
+                _notification: *mut AnyObject,
+                completion_handler: &block2::Block<dyn Fn(usize)>,
+            ) {
+                // UNNotificationPresentationOptionBanner (1<<4) | List (1<<3) | Sound (1<<1)
+                const PRESENT_BANNER_LIST_SOUND: usize = (1 << 4) | (1 << 3) | (1 << 1);
+                completion_handler.call((PRESENT_BANNER_LIST_SOUND,));
+            }
+        }
+    );
+
+    fn install_delegate(center: *mut AnyObject) {
+        static DELEGATE_PTR: OnceLock<usize> = OnceLock::new();
+        let ptr = *DELEGATE_PTR.get_or_init(|| unsafe {
+            // `new` returns a +1 retained object; leak intentionally because
+            // UNUserNotificationCenter holds a weak reference to its delegate.
+            let obj: *mut BurnrateNotificationDelegate =
+                msg_send![BurnrateNotificationDelegate::class(), new];
+            obj as usize
+        });
+        unsafe {
+            let delegate = ptr as *mut AnyObject;
+            let _: () = msg_send![center, setDelegate: delegate];
+        }
+    }
+
+    unsafe fn nserror_description(err: *mut AnyObject) -> String {
+        if err.is_null() {
+            return "Unknown macOS notification error.".to_string();
+        }
+        let desc: *mut NSString = unsafe { msg_send![err, localizedDescription] };
+        if desc.is_null() {
+            "macOS notification delivery failed.".to_string()
+        } else {
+            unsafe { (&*desc).to_string() }
+        }
+    }
+
+    pub(super) fn send(msg: &NotificationMessage) -> Result<(), String> {
+        autoreleasepool(|_| {
+            let center: *mut AnyObject =
+                unsafe { msg_send![class!(UNUserNotificationCenter), currentNotificationCenter] };
+            if center.is_null() {
+                return Err("UNUserNotificationCenter unavailable.".to_string());
+            }
+            install_delegate(center);
+
+            // 1. Ensure authorization (Alert | Sound). Returns immediately once granted.
+            let (auth_tx, auth_rx) = mpsc::channel::<Result<bool, String>>();
+            let auth_block = RcBlock::new(move |granted: Bool, err: *mut AnyObject| {
+                let res = if !err.is_null() {
+                    Err(unsafe { nserror_description(err) })
+                } else {
+                    Ok(granted.as_bool())
+                };
+                let _ = auth_tx.send(res);
+            });
+            // UNAuthorizationOptionAlert (1<<2) | UNAuthorizationOptionSound (1<<1)
+            const AUTH_OPTIONS: usize = (1 << 2) | (1 << 1);
+            unsafe {
+                let _: () = msg_send![
+                    center,
+                    requestAuthorizationWithOptions: AUTH_OPTIONS,
+                    completionHandler: &*auth_block
+                ];
+            }
+            match auth_rx.recv_timeout(Duration::from_secs(30)) {
+                Ok(Ok(true)) => {}
+                Ok(Ok(false)) => {
+                    return Err(
+                        "Notifications are disabled for Burnrate. Enable them in System Settings → Notifications → Burnrate."
+                            .to_string(),
+                    );
+                }
+                Ok(Err(e)) => return Err(format!("Notification permission failed: {e}")),
+                Err(_) => {
+                    return Err("Timed out waiting for macOS notification permission.".to_string());
+                }
+            }
+
+            // 2. Build UNMutableNotificationContent with Burnrate's bundle icon (automatic via .app).
+            let content_ptr: *mut AnyObject =
+                unsafe { msg_send![class!(UNMutableNotificationContent), new] };
+            let Some(content) = (unsafe { Retained::from_raw(content_ptr) }) else {
+                return Err("Failed to allocate macOS notification content.".to_string());
+            };
+            let ns_title = NSString::from_str(&msg.title);
+            let ns_subtitle = NSString::from_str(&msg.subtitle);
+            let ns_body = NSString::from_str(&msg.body);
+            unsafe {
+                let _: () = msg_send![&*content, setTitle: &*ns_title];
+                if !msg.subtitle.is_empty() {
+                    let _: () = msg_send![&*content, setSubtitle: &*ns_subtitle];
+                }
+                let _: () = msg_send![&*content, setBody: &*ns_body];
+                let sound: *mut AnyObject = msg_send![class!(UNNotificationSound), defaultSound];
+                if !sound.is_null() {
+                    let _: () = msg_send![&*content, setSound: sound];
+                }
+            }
+
+            // 3. Build immediate UNNotificationRequest and deliver.
+            let ns_id = NSString::from_str(&uuid::Uuid::new_v4().to_string());
+            let nil_trigger: *mut AnyObject = std::ptr::null_mut();
+            let request: *mut AnyObject = unsafe {
+                msg_send![
+                    class!(UNNotificationRequest),
+                    requestWithIdentifier: &*ns_id,
+                    content: &*content,
+                    trigger: nil_trigger
+                ]
+            };
+            if request.is_null() {
+                return Err("Failed to construct macOS notification request.".to_string());
+            }
+
+            let (post_tx, post_rx) = mpsc::channel::<Result<(), String>>();
+            let post_block = RcBlock::new(move |err: *mut AnyObject| {
+                let res = if !err.is_null() {
+                    Err(unsafe { nserror_description(err) })
+                } else {
+                    Ok(())
+                };
+                let _ = post_tx.send(res);
+            });
+            unsafe {
+                let _: () = msg_send![
+                    center,
+                    addNotificationRequest: request,
+                    withCompletionHandler: &*post_block
+                ];
+            }
+            match post_rx.recv_timeout(Duration::from_secs(5)) {
+                Ok(res) => res,
+                Err(_) => Ok(()),
+            }
+        })
+    }
+}
+
+#[cfg(target_os = "macos")]
 fn send_native_notification(msg: &NotificationMessage) -> Result<(), String> {
+    if is_macos_app_bundle() {
+        return macos_un::send(msg);
+    }
     let sound_clause = if msg.is_critical {
         " sound name \"Basso\""
     } else {
@@ -324,6 +513,22 @@ fn send_native_notification(msg: &NotificationMessage) -> Result<(), String> {
 }
 
 #[cfg(target_os = "linux")]
+fn ensure_linux_notification_icon() -> Option<std::path::PathBuf> {
+    const ICON_PNG: &[u8] = include_bytes!("../icons/128x128@2x.png");
+    let base = dirs::cache_dir().or_else(dirs::config_dir)?;
+    let dir = base.join("burnrate");
+    std::fs::create_dir_all(&dir).ok()?;
+    let path = dir.join("notification-icon.png");
+    let needs_write = std::fs::metadata(&path)
+        .map(|m| m.len() != ICON_PNG.len() as u64)
+        .unwrap_or(true);
+    if needs_write {
+        std::fs::write(&path, ICON_PNG).ok()?;
+    }
+    Some(path)
+}
+
+#[cfg(target_os = "linux")]
 fn send_native_notification(msg: &NotificationMessage) -> Result<(), String> {
     let urgency = if msg.is_critical {
         "critical"
@@ -335,15 +540,13 @@ fn send_native_notification(msg: &NotificationMessage) -> Result<(), String> {
     } else {
         format!("{} — {}", msg.title, msg.subtitle)
     };
-    let output = Command::new("notify-send")
-        .args([
-            "--app-name=Burnrate",
-            "--urgency",
-            urgency,
-            "--",
-            &title,
-            &msg.body,
-        ])
+    let mut cmd = Command::new("notify-send");
+    cmd.args(["--app-name=Burnrate", "--urgency", urgency]);
+    if let Some(icon_path) = ensure_linux_notification_icon() {
+        cmd.arg("--icon").arg(icon_path);
+    }
+    let output = cmd
+        .args(["--", &title, &msg.body])
         .stdin(Stdio::null())
         .output()
         .map_err(|e| format!("notify-send unavailable ({e}). Install libnotify-bin."))?;
