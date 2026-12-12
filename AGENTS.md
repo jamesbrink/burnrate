@@ -118,11 +118,12 @@ independent VitePress documentation site).
 ## Commands
 
 ```sh
-./scripts/dev          # build & launch desktop app + system tray
+./scripts/dev          # build & launch debug dev app + system tray
+./scripts/run-release  # build (signed) & launch optimized release app
 ./scripts/check        # cargo fmt --check + cargo clippy --all-targets -- -D warnings
 ./scripts/test         # cargo test
 ./scripts/fmt          # cargo fmt --all
-./scripts/build-app    # cargo build --release
+./scripts/build-app    # cargo build --release (signed on macOS)
 ./scripts/package-dmg  # macOS .app + .dmg bundle
 cargo package --allow-dirty
 nix flake check

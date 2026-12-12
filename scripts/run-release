@@ -1,0 +1,5 @@
+#!/usr/bin/env sh
+set -eu
+
+./scripts/build-app
+exec ./target/release/burnrate "$@"

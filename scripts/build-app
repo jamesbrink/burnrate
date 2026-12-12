@@ -2,3 +2,25 @@
 set -eu
 
 cargo build --release "$@"
+
+# On macOS, sign the release binary with a stable code-signing identity and
+# bundle identifier so macOS Keychain "Always Allow" grants persist across
+# rebuilds instead of re-prompting every time.
+if [ "$(uname -s)" = "Darwin" ] && [ -z "${BURNRATE_NO_SIGN:-}" ] && command -v codesign >/dev/null 2>&1; then
+  BIN="target/release/burnrate"
+  if [ -f "$BIN" ]; then
+    IDENTITY="${APPLE_SIGNING_IDENTITY:-}"
+    if [ -z "$IDENTITY" ] && command -v security >/dev/null 2>&1; then
+      IDENTITY="$(security find-identity -v -p codesigning 2>/dev/null \
+        | sed -nE 's/^[[:space:]]*[0-9]+\)[[:space:]]+([0-9A-F]+)[[:space:]]+"Developer ID Application:.*$/\1/p' \
+        | head -1)"
+    fi
+    if [ -z "$IDENTITY" ] && [ -f "${HOME}/.burnrate-dev-codesign-authorized" ] && command -v security >/dev/null 2>&1; then
+      IDENTITY="$(security find-certificate -a -Z -c burnrate-dev "${HOME}/Library/Keychains/login.keychain-db" 2>/dev/null \
+        | awk '/SHA-1/{print $NF; exit}')"
+    fi
+    if [ -n "$IDENTITY" ]; then
+      codesign --force --identifier com.jamesbrink.burnrate --sign "$IDENTITY" "$BIN" >/dev/null 2>&1 || true
+    fi
+  fi
+fi

@@ -177,6 +177,20 @@ impl AppConfig {
     pub(crate) fn merge_detected(&mut self, detected: Vec<AccountConfig>) -> bool {
         let mut changed = false;
         for account in detected {
+            let is_env_detected = account
+                .credential_path
+                .as_deref()
+                .is_some_and(|p| p.starts_with("env:"));
+            // Do not add a duplicate env-var account (e.g. `openrouter-env`) when
+            // the user already configured an account for the same provider.
+            if is_env_detected
+                && self
+                    .accounts
+                    .iter()
+                    .any(|item| item.provider == account.provider && item.id != account.id)
+            {
+                continue;
+            }
             if let Some(existing) = self.accounts.iter_mut().find(|item| {
                 item.id == account.id
                     || (account.provider == ProviderKind::Nous
@@ -416,6 +430,25 @@ mod tests {
         )];
         assert!(cfg.merge_detected(detected.clone()));
         assert!(!cfg.merge_detected(detected));
+        assert_eq!(cfg.accounts.len(), 1);
+    }
+
+    #[test]
+    fn merge_detected_skips_env_duplicate_when_provider_already_configured() {
+        let mut cfg = AppConfig::default();
+        cfg.accounts.push(default_auto_account(
+            "openrouter-manual",
+            ProviderKind::OpenRouter,
+            "My OpenRouter",
+            PathBuf::from(""),
+        ));
+        let env_detected = vec![default_auto_account(
+            "openrouter-env",
+            ProviderKind::OpenRouter,
+            "OpenRouter",
+            PathBuf::from("env:OPENROUTER_API_KEY"),
+        )];
+        assert!(!cfg.merge_detected(env_detected));
         assert_eq!(cfg.accounts.len(), 1);
     }
 

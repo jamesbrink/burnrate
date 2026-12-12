@@ -74,7 +74,6 @@
                   && builtins.elem rel [
                     ".direnv"
                     ".git"
-                    "coverage"
                     "target"
                     "website"
                   ]
@@ -164,11 +163,14 @@
               meta.description = cargoPackage.description;
             };
             default = config.apps.burnrate;
-            dev = mkScriptApp "dev" "dev" "Start the Burnrate egui desktop app and tray icon";
+            dev = mkScriptApp "dev" "dev" "Build and run the debug dev version of Burnrate";
+            run-release =
+              mkScriptApp "run-release" "run-release"
+                "Build and run the optimized release version of Burnrate";
             build-app = mkScriptApp "build-app" "build-app" "Build the release Rust/egui binary";
             check = mkScriptApp "check" "check" "Run Rust fmt and clippy";
             test = mkScriptApp "test" "test" "Run Rust unit tests";
-            fmt = mkScriptApp "fmt" "fmt" "Format Rust source files";
+            fmt = mkScriptApp "fmt" "fmt" "Format Rust, Nix, and TOML files";
             clean = mkScriptApp "clean" "clean" "Remove build artifacts";
             package-dmg = mkScriptApp "package-dmg" "package-dmg" "Package the macOS .dmg bundle";
             package-crate =
@@ -254,15 +256,21 @@
 
             commands = [
               {
-                category = "dev";
+                category = "run";
                 name = "dev";
-                help = "Start the Burnrate egui desktop app and tray icon";
+                help = "Build and run the debug dev version of Burnrate";
                 command = "exec ./scripts/dev \"$@\"";
+              }
+              {
+                category = "run";
+                name = "run-release";
+                help = "Build and run the optimized release version of Burnrate";
+                command = "exec ./scripts/run-release \"$@\"";
               }
               {
                 category = "build";
                 name = "build-app";
-                help = "Build the release Rust/egui binary";
+                help = "Build the signed release Rust/egui binary";
                 command = "exec ./scripts/build-app \"$@\"";
               }
               {
@@ -286,7 +294,7 @@
               {
                 category = "check";
                 name = "fmt";
-                help = "Format Rust, Nix, TOML, JSON, and Markdown";
+                help = "Format Rust, Nix, and TOML files";
                 command = "exec treefmt \"$@\"";
               }
               {

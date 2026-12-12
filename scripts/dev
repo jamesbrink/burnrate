@@ -1,8 +1,10 @@
 #!/usr/bin/env sh
 set -eu
 
-if [ "$(uname -s)" = "Darwin" ]; then
-  ./scripts/dev-codesign-setup.sh --quiet
+if [ "$(uname -s)" = "Darwin" ] && [ -z "${BURNRATE_NO_SIGN:-}" ]; then
+  if ! security find-identity -v -p codesigning 2>/dev/null | grep -q "Developer ID Application:"; then
+    ./scripts/dev-codesign-setup.sh --quiet
+  fi
 fi
 
 exec cargo run "$@"

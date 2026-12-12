@@ -48,10 +48,11 @@ cargo install burnrate
 Or run from source:
 
 ```sh
-./scripts/dev          # build & launch desktop app + system tray
+./scripts/dev          # build & launch debug dev app + system tray
+./scripts/run-release  # build (signed) & launch optimized release app
 ./scripts/check        # cargo fmt --check + clippy -D warnings
 ./scripts/test         # cargo test
-./scripts/build-app    # cargo build --release
+./scripts/build-app    # cargo build --release (signed on macOS)
 ./scripts/package-dmg  # macOS .app + .dmg bundle
 ```
 
