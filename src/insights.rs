@@ -1,9 +1,9 @@
-//! scriber 0.17-backed local usage insights across all 21 local agent harnesses.
+//! scriber 0.18-backed local usage insights across all 21 local agent harnesses.
 //!
 //! Covers all 11 Burnrate local-backed harnesses — Claude Code, Codex,
 //! Antigravity, GitHub Copilot (CLI + VS Code), Gemini CLI, Pi, OMP, OpenCode,
 //! Cline, Roo Code, and OpenClaw — plus the 9 additional Tier-A harnesses
-//! supported by `scriber 0.17` (Cursor, Goose, Zed, Kilo Code, Factory Droid,
+//! supported by `scriber 0.18` (Cursor, Goose, Zed, Kilo Code, Factory Droid,
 //! Kiro, Mistral Vibe, Crush, and OpenHands) via `~/.scriber/index.db`
 //! (`SCRIBER_DIR` override; legacy `~/.claudex` migrates automatically).
 //!
@@ -29,7 +29,7 @@ const TIMELINE_DAYS: usize = 14;
 const TOP_LIMIT: usize = 5;
 const TOOL_QUERY_LIMIT: usize = 256;
 
-/// Every Burnrate provider backed by local session transcripts in `scriber 0.17`.
+/// Every Burnrate provider backed by local session transcripts in `scriber 0.18`.
 pub(crate) const ALL_LOCAL_INSIGHT_PROVIDERS: &[ProviderKind] = &[
     ProviderKind::ClaudeCode,
     ProviderKind::Codex,
@@ -44,7 +44,7 @@ pub(crate) const ALL_LOCAL_INSIGHT_PROVIDERS: &[ProviderKind] = &[
     ProviderKind::OpenClaw,
 ];
 
-/// Additional Tier-A local harnesses indexed by `scriber 0.17` that do not yet
+/// Additional Tier-A local harnesses indexed by `scriber 0.18` that do not yet
 /// have a standalone Burnrate account card, surfaced automatically in Local
 /// Insights whenever transcripts exist on disk.
 const EXTRA_SCRIBER_HARNESSES: &[(Provider, &str, &str)] = &[
@@ -85,7 +85,7 @@ pub(crate) fn scriber_kinds(provider: ProviderKind) -> Option<Vec<Provider>> {
 }
 
 /// Build the local-usage report across `providers` (deduplicated, order preserved)
-/// plus all additional active harnesses indexed by `scriber 0.17`.
+/// plus all additional active harnesses indexed by `scriber 0.18`.
 /// Runs scriber on a blocking thread and never errors — failures degrade to
 /// `available: false` so a broken index can never take down the UI.
 pub(crate) async fn collect_local_usage(providers: Vec<ProviderKind>) -> LocalUsageReport {

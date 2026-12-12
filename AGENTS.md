@@ -8,7 +8,7 @@
 Burnrate is a native **pure-Rust egui** (`eframe 0.38` + `egui 0.38` + `wgpu`)
 desktop and system-tray usage monitor for macOS and Linux. It tracks live
 quotas, credits, and spend across modern AI coding harnesses, direct APIs, and
-cloud billing, paired with `scriber 0.17`-powered local usage insights across
+cloud billing, paired with `scriber 0.18`-powered local usage insights across
 all 21 local agent session sources.
 
 ## Architecture
@@ -44,7 +44,7 @@ independent VitePress documentation site).
   account CRUD, auto-detection, parallel snapshot fan-out, per-account forced
   fetch, interactive login/device-auth orchestration, desktop notification
   evaluation, and detached `scriber` insights collection.
-- `insights.rs` — `scriber 0.17` local usage analytics across all 21 local
+- `insights.rs` — `scriber 0.18` local usage analytics across all 21 local
   session sources (`Claude`, `Codex`, `Antigravity`, `Copilot` + `CopilotVscode`,
   `Gemini`, `Pi`, `Omp`, `OpenCode`, `Cline`, `Roo`, `OpenClaw`, plus `Cursor`,
   `Goose`, `Zed`, `Kilo`, `Droid`, `Kiro`, `Vibe`, `Crush`, `OpenHands`),
@@ -128,7 +128,7 @@ independent VitePress documentation site).
 
 - **AWS Cost Safety**: AWS Cost Explorer defaults to Daily (`24h`, `RefreshPolicy::Interval { seconds: 86_400 }`) with a persistent SQLite snapshot cache across restarts, optional `ManualOnly` or custom schedules, and a hard monthly request cap (default 60 requests = `$0.60`/mo). Global "Refresh" never polls billable AWS accounts; only an explicit single-account Fetch or the configured schedule does.
 - **HUD resize stability**: `hud.rs` computes `ScrollArea::max_height` solely from the fixed screen ceiling (`max_hud_height`) and measures natural height from `scroll_out.content_size.y` — never from `ui.available_height()` — so expand/collapse converges in one step with zero resize oscillation (guarded by `layout_tests::hud_expand_and_collapse_converge_instantly_without_oscillation`).
-- **`scriber` / `rusqlite` lockstep**: `scriber 0.17` pins `rusqlite 0.39`; keep
+- **`scriber` / `rusqlite` lockstep**: `scriber 0.18` pins `rusqlite 0.39`; keep
   `rusqlite = "=0.39.0"` aligned to prevent `libsqlite3-sys` link conflicts.
 - **Credential env stripping**: Spawned provider CLIs strip `CREDENTIAL_ENV_OVERRIDES`
   so inherited agent tokens never hijack CLI auth status or sign-in flows.

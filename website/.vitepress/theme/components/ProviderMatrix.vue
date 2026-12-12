@@ -133,7 +133,7 @@ function setCat(cat: Category) {
     </div>
 
     <div class="br-extra-bar">
-      <span class="br-extra-label">+9 more local session sources in Local Insights via scriber 0.17:</span>
+      <span class="br-extra-label">+9 more local session sources in Local Insights via scriber 0.18:</span>
       <div class="br-extra-list">
         <span v-for="name in extraScriber" :key="name" class="br-extra-chip">{{ name }}</span>
       </div>

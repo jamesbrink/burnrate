@@ -467,6 +467,43 @@ pub(crate) fn configure_macos_cmd_q_hides_to_tray() -> bool {
     true
 }
 
+/// Restores standard opaque macOS window chrome (visible titlebar, window title,
+/// and drag handle) on the main "Burnrate" Dashboard window.
+///
+/// The root viewport is created with `with_transparent(true)` solely so
+/// `egui-wgpu` enables transparent backbuffers for the borderless Quick HUD
+/// child window; without restoring `opaque` + `windowBackgroundColor` on the
+/// main window, macOS renders its titlebar completely transparent.
+#[cfg(target_os = "macos")]
+pub(crate) fn configure_macos_main_window_opaque() -> bool {
+    use objc2::MainThreadMarker;
+    use objc2_app_kit::{NSApplication, NSColor, NSWindowTitleVisibility};
+    use objc2_foundation::NSString;
+
+    let Some(mtm) = MainThreadMarker::new() else {
+        return false;
+    };
+    let app = NSApplication::sharedApplication(mtm);
+    let target_title = NSString::from_str("Burnrate");
+    for window in app.windows().iter() {
+        if window.title().isEqualToString(&target_title) {
+            window.setOpaque(true);
+            let bg = NSColor::windowBackgroundColor();
+            window.setBackgroundColor(Some(&bg));
+            window.setTitlebarAppearsTransparent(false);
+            window.setTitleVisibility(NSWindowTitleVisibility::Visible);
+            window.invalidateShadow();
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn configure_macos_main_window_opaque() -> bool {
+    true
+}
+
 /// Installs a permission-free AppKit global mouse-down monitor that fires ONLY
 /// for clicks in OTHER apps, dismissing the non-activating Burnrate HUD without
 /// ever stealing focus from the user's active window.

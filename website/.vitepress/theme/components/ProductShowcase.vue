@@ -299,7 +299,7 @@ const alertTriggered = computed(() => SAMPLE_FIVE_HOUR_USED >= fiveHourThreshold
           <div class="br-insights-head">
             <div>
               <div class="br-panel-title">14-Day Combined Local Burn</div>
-              <div class="br-panel-sub">Powered by scriber 0.17 across 21 local session sources</div>
+              <div class="br-panel-sub">Powered by scriber 0.18 across 21 local session sources</div>
             </div>
             <div class="br-day-stepper">
               <button

@@ -4,7 +4,7 @@ Burnrate is a native desktop and menu-bar usage monitor for AI coding harnesses,
 
 - **Quota Harnesses** — **Claude Code** (5-hour, weekly, model-specific OAuth buckets + long-lived `claude setup-token`), **Codex** (app-server rate limits + `--device-auth`), **Google Antigravity (`agy`)**, **GitHub Copilot**, and **Nous Portal (Hermes)**.
 - **Cloud & Direct APIs** — **AWS Cost Explorer** (Daily default, persistent cache, hard monthly request cap), **OpenRouter**, **Runpod**, **DeepSeek**, **Anthropic Admin API**, and **OpenAI Admin API**.
-- **Local Agent Harnesses (`scriber 0.17`)** — **Gemini CLI**, **Pi**, **OMP**, **OpenCode**, **Cline**, **Roo Code**, and **OpenClaw** (plus local session insights for **Claude Code**, **Codex**, **Antigravity**, **Copilot**, and 9 additional Tier-A harnesses including **Cursor**, **Goose**, **Zed**, **Kilo Code**, **Factory Droid**, **Kiro**, **Mistral Vibe**, **Crush**, and **OpenHands** — 21 harnesses total).
+- **Local Agent Harnesses (`scriber 0.18`)** — **Gemini CLI**, **Pi**, **OMP**, **OpenCode**, **Cline**, **Roo Code**, and **OpenClaw** (plus local session insights for **Claude Code**, **Codex**, **Antigravity**, **Copilot**, and 9 additional Tier-A harnesses including **Cursor**, **Goose**, **Zed**, **Kilo Code**, **Factory Droid**, **Kiro**, **Mistral Vibe**, **Crush**, and **OpenHands** — 21 harnesses total).
 
 Built 100% in **pure Rust with egui (`eframe 0.38` + `wgpu`)** — zero WebView, zero Node.js runtime — and shipped as native macOS `.dmg` bundles, Linux binaries/Nix packages, and a `cargo install`-able crate.
 

@@ -39,7 +39,7 @@
 - **Anthropic API** — organization MTD USD cost via Admin API `/v1/organizations/cost_report` + optional monthly budget (`ANTHROPIC_ADMIN_KEY` or OS keyring).
 - **OpenAI API** — organization MTD USD cost via Admin API `/v1/organization/costs` + optional monthly budget (`OPENAI_ADMIN_KEY` or OS keyring).
 
-### Local Agent Harnesses (Powered by `scriber 0.17`)
+### Local Agent Harnesses (Powered by `scriber 0.18`)
 - Auto-discovered from standard macOS & Linux paths and tracked in both **Dashboard** (with optional monthly USD budgets) and **Local Insights**:
   - **Gemini CLI**, **Pi**, **OMP (Oh My Pi)**, **OpenCode**, **Cline**, **Roo Code**, and **OpenClaw** — plus local session insights for **Claude Code**, **Codex**, **Antigravity**, **Copilot (CLI & VS Code)**, and **9 additional Tier-A harnesses** (**Cursor**, **Goose**, **Zed**, **Kilo Code**, **Factory Droid**, **Kiro**, **Mistral Vibe**, **Crush**, and **OpenHands**) via `~/.scriber/index.db` (21 local harnesses total, with canonical git worktree rollups, prompt-cache hit rates, median `p50` turn duration, and cross-harness tool capabilities).
 

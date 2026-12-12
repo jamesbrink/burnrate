@@ -1756,11 +1756,15 @@ fn render_account_notifications_editor(
                                 });
                             },
                             |ui| {
-                                ui.add_enabled(
+                                widgets::threshold_slider(
+                                    ui,
+                                    palette,
+                                    ("account_bucket_slider", &rule.bucket_key),
+                                    &mut rule.threshold_used_pct,
+                                    50.0..=100.0,
+                                    5.0,
+                                    palette.accent,
                                     rule_enabled,
-                                    egui::Slider::new(&mut rule.threshold_used_pct, 50.0..=100.0)
-                                        .step_by(5.0)
-                                        .suffix("% used"),
                                 );
                             },
                         );
@@ -1783,13 +1787,17 @@ fn render_account_notifications_editor(
                             ui.label(RichText::new(tag).size(11.5).color(palette.fg_soft));
                         },
                         |ui| {
-                            if ui
-                                .add(
-                                    egui::Slider::new(&mut val, 50.0..=100.0)
-                                        .step_by(5.0)
-                                        .suffix("% used"),
-                                )
-                                .changed()
+                            if widgets::threshold_slider(
+                                ui,
+                                palette,
+                                "account_fallback_threshold_slider",
+                                &mut val,
+                                50.0..=100.0,
+                                5.0,
+                                palette.accent,
+                                true,
+                            )
+                            .changed()
                             {
                                 state.notifications.default_threshold_used_pct =
                                     if (val - global_pct).abs() <= 0.01 {

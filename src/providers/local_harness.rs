@@ -1,5 +1,5 @@
 //! Local coding agent harnesses discovered from standard macOS & Linux paths
-//! and metered locally via `scriber 0.17`: Gemini CLI, Pi, OMP (Oh My Pi),
+//! and metered locally via `scriber 0.18`: Gemini CLI, Pi, OMP (Oh My Pi),
 //! OpenCode, Cline, Roo Code, and OpenClaw.
 
 use std::path::{Path, PathBuf};

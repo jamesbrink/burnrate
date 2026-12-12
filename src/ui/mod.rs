@@ -148,6 +148,7 @@ pub(crate) struct BurnrateApp {
     applied_theme_pref: Option<crate::models::ThemePreference>,
     logo_texture: Option<egui::TextureHandle>,
     macos_menu_patched: bool,
+    macos_main_window_opaque: bool,
 }
 
 impl BurnrateApp {
@@ -265,6 +266,7 @@ impl BurnrateApp {
             applied_theme_pref: None,
             logo_texture: load_logo_texture(&cc.egui_ctx),
             macos_menu_patched: false,
+            macos_main_window_opaque: false,
         };
 
         // Kick off initial scheduled refresh (respects AWS Daily cache & cap!) + detached insights + optional update check.
@@ -1320,6 +1322,9 @@ impl eframe::App for BurnrateApp {
 
         if !self.macos_menu_patched {
             self.macos_menu_patched = tray::configure_macos_cmd_q_hides_to_tray();
+        }
+        if !self.macos_main_window_opaque {
+            self.macos_main_window_opaque = tray::configure_macos_main_window_opaque();
         }
         if self.logo_texture.is_none() {
             self.logo_texture = load_logo_texture(&ctx);
