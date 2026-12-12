@@ -106,6 +106,8 @@ pub(crate) struct BurnrateApp {
     hud_anchor: Option<Pos2>,
     hud_max_height: f32,
     hud_last_height: f32,
+    hud_measured_height: Option<f32>,
+    hud_layout_key: (usize, Option<String>, bool, usize),
     hud_last_closed_at: Option<Instant>,
     hud_expanded_id: Option<String>,
     pending_quit: bool,
@@ -214,6 +216,8 @@ impl BurnrateApp {
             hud_anchor: None,
             hud_max_height: 740.0,
             hud_last_height: 0.0,
+            hud_measured_height: None,
+            hud_layout_key: (0, None, false, 0),
             hud_last_closed_at: None,
             hud_expanded_id: None,
             pending_quit: false,
@@ -600,6 +604,7 @@ impl BurnrateApp {
                 .with_title(title)
                 .with_inner_size([560.0, 680.0])
                 .with_min_inner_size([480.0, 460.0])
+                .with_transparent(false)
                 .with_active(true)
                 .with_resizable(true);
             theme::sync_viewport_theme(ctx, editor_id, self.settings.theme);
@@ -680,6 +685,7 @@ impl BurnrateApp {
                 .with_title(title)
                 .with_inner_size([460.0, 380.0])
                 .with_min_inner_size([400.0, 280.0])
+                .with_transparent(false)
                 .with_active(true)
                 .with_resizable(true);
             theme::sync_viewport_theme(ctx, login_id, self.settings.theme);
@@ -795,6 +801,7 @@ impl BurnrateApp {
         self.hud_anchor = pos;
         self.hud_max_height = max_h;
         self.hud_last_height = 0.0;
+        self.hud_measured_height = None;
         self.hud_had_focus = false;
         self.hud_window_configured = false;
         self.hud_needs_close_pass = false;
@@ -1050,13 +1057,28 @@ impl BurnrateApp {
         } else {
             None
         };
-        let desired_height = hud::ideal_hud_height(
+        let disabled_count = self.accounts.iter().filter(|a| !a.enabled).count();
+        let layout_key = (
+            self.snapshots.len(),
+            self.hud_expanded_id.clone(),
+            visible_local_usage.is_some_and(|r| r.available),
+            disabled_count,
+        );
+        if layout_key != self.hud_layout_key {
+            self.hud_layout_key = layout_key;
+            self.hud_measured_height = None;
+        }
+        let estimated_height = hud::ideal_hud_height(
             &self.accounts,
             &self.snapshots,
             visible_local_usage,
             self.hud_expanded_id.as_deref(),
             self.hud_max_height,
         );
+        let desired_height = self
+            .hud_measured_height
+            .map(|h| h.clamp(140.0, self.hud_max_height.max(240.0)))
+            .unwrap_or(estimated_height);
         let hud_id = ViewportId::from_hash_of("burnrate_tray_hud");
         let mut builder = ViewportBuilder::default()
             .with_title("Burnrate HUD")
@@ -1071,6 +1093,7 @@ impl BurnrateApp {
             builder = builder.with_position(pos);
         }
 
+        let mut resized = false;
         if (self.hud_last_height - desired_height).abs() > 1.0 && self.hud_last_height > 0.0 {
             ctx.send_viewport_cmd_to(
                 hud_id,
@@ -1081,12 +1104,15 @@ impl BurnrateApp {
             if let Some(pos) = self.hud_anchor {
                 ctx.send_viewport_cmd_to(hud_id, ViewportCommand::OuterPosition(pos));
             }
+            resized = true;
         }
         self.hud_last_height = desired_height;
 
         let mut pending_hud_action: Option<HudAction> = None;
         let mut dismissed_via_esc = false;
         let mut hud_focused: Option<bool> = None;
+        let mut painted_height: Option<f32> = None;
+        let prev_expanded = self.hud_expanded_id.clone();
 
         ctx.show_viewport_immediate(hud_id, builder, |ui, _| {
             hud_focused = ui.input(|i| i.viewport().focused);
@@ -1102,7 +1128,7 @@ impl BurnrateApp {
             if ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::R)) {
                 pending_hud_action = Some(HudAction::RefreshAllFree);
             }
-            if let Some(act) = hud::render_hud(
+            let (act, frame_h) = hud::render_hud_with_height(
                 ui,
                 palette,
                 self.logo_texture.as_ref(),
@@ -1113,13 +1139,31 @@ impl BurnrateApp {
                 self.busy_dashboard,
                 &self.fetching_accounts,
                 &mut self.hud_expanded_id,
-            ) {
+            );
+            if let Some(act) = act {
                 pending_hud_action = Some(act);
+            }
+            if frame_h > 40.0 {
+                painted_height = Some(frame_h.ceil());
             }
         });
 
+        // Snap viewport height tightly to the painted rounded card so there is zero
+        // transparent slack or floating shadow gap below the HUD.
+        if self.hud_expanded_id == prev_expanded
+            && let Some(h) = painted_height
+        {
+            let clamped = h.clamp(140.0, self.hud_max_height.max(240.0));
+            if (clamped - desired_height).abs() > 1.5 {
+                self.hud_measured_height = Some(clamped);
+                ctx.request_repaint();
+            }
+        }
+
         if !self.hud_window_configured {
             self.hud_window_configured = tray::configure_macos_hud_window();
+        } else if resized {
+            tray::invalidate_macos_hud_shadow();
         }
 
         if hud_focused == Some(true) {
@@ -1189,6 +1233,10 @@ impl BurnrateApp {
 }
 
 impl eframe::App for BurnrateApp {
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        egui::Rgba::TRANSPARENT.to_array()
+    }
+
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.drain_events(ctx);
 

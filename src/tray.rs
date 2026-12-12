@@ -457,22 +457,49 @@ pub(crate) fn configure_macos_hud_window() -> bool {
     let windows = app.windows();
     for window in windows.iter() {
         if window.title().isEqualToString(&target_title) {
+            window.setOpaque(false);
+            window.setHasShadow(true);
             window.setCollectionBehavior(
                 NSWindowCollectionBehavior::CanJoinAllSpaces
                     | NSWindowCollectionBehavior::FullScreenAuxiliary
                     | NSWindowCollectionBehavior::Transient,
             );
             window.orderFrontRegardless();
+            window.invalidateShadow();
             return true;
         }
     }
     false
 }
 
+/// Refreshes macOS's native drop shadow mask for the transparent rounded HUD window
+/// after a height change (e.g. expanding/collapsing an account row).
+#[cfg(target_os = "macos")]
+pub(crate) fn invalidate_macos_hud_shadow() {
+    use objc2::MainThreadMarker;
+    use objc2_app_kit::NSApplication;
+    use objc2_foundation::NSString;
+
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    let app = NSApplication::sharedApplication(mtm);
+    let target_title = NSString::from_str("Burnrate HUD");
+    for window in app.windows().iter() {
+        if window.title().isEqualToString(&target_title) {
+            window.invalidateShadow();
+            break;
+        }
+    }
+}
+
 #[cfg(not(target_os = "macos"))]
 pub(crate) fn configure_macos_hud_window() -> bool {
     true
 }
+
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn invalidate_macos_hud_shadow() {}
 
 /// Pure helper: compute top-left `(x, y)` in top-down logical coordinates for
 /// a HUD popover centered under `anchor_center_x`, tucked `4pt` below the

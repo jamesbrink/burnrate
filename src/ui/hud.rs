@@ -98,6 +98,7 @@ pub(crate) fn ideal_hud_height(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[cfg(test)]
 pub(crate) fn render_hud(
     ui: &mut Ui,
     palette: Palette,
@@ -110,9 +111,37 @@ pub(crate) fn render_hud(
     fetching_accounts: &HashSet<String>,
     expanded_id: &mut Option<String>,
 ) -> Option<HudAction> {
+    render_hud_with_height(
+        ui,
+        palette,
+        logo,
+        accounts,
+        snapshots,
+        local_usage,
+        update_available,
+        busy,
+        fetching_accounts,
+        expanded_id,
+    )
+    .0
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn render_hud_with_height(
+    ui: &mut Ui,
+    palette: Palette,
+    logo: Option<&egui::TextureHandle>,
+    accounts: &[AccountView],
+    snapshots: &[UsageSnapshot],
+    local_usage: Option<&LocalUsageReport>,
+    update_available: Option<&UpdateInfo>,
+    busy: bool,
+    fetching_accounts: &HashSet<String>,
+    expanded_id: &mut Option<String>,
+) -> (Option<HudAction>, f32) {
     let mut action: Option<HudAction> = None;
 
-    Frame::NONE
+    let frame_resp = Frame::NONE
         .fill(palette.bg_root)
         .stroke(Stroke::new(1.0, palette.border_strong))
         .corner_radius(CornerRadius::same(13))
@@ -398,7 +427,7 @@ pub(crate) fn render_hud(
             }
         });
 
-    action
+    (action, frame_resp.response.rect.height())
 }
 
 #[allow(clippy::too_many_arguments)]

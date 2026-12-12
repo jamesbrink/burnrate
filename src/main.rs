@@ -80,6 +80,7 @@ fn main() {
         .with_title("Burnrate")
         .with_inner_size([1040.0, 720.0])
         .with_min_inner_size([820.0, 520.0])
+        .with_transparent(true)
         .with_visible(!start_hidden)
         .with_active(!start_hidden);
     if let Some(icon) = tray::load_window_icon() {
