@@ -1,31 +1,39 @@
-//! claudex 0.16-backed local usage insights across all 11 local agent harnesses.
+//! scriber 0.17-backed local usage insights across all 21 local agent harnesses.
 //!
-//! Covers Claude Code, Codex, GitHub Copilot (CLI + VS Code), Gemini CLI, Pi,
-//! OMP, OpenCode, Cline, Roo Code, and OpenClaw via `~/.claudex/index.db`
-//! (`CLAUDEX_DIR` override). Everything here is strictly local — no HTTP, no
-//! credentials. Local history cannot be attributed to one of several accounts
-//! of the same provider, so metrics are always provider-level.
+//! Covers all 11 Burnrate local-backed harnesses — Claude Code, Codex,
+//! Antigravity, GitHub Copilot (CLI + VS Code), Gemini CLI, Pi, OMP, OpenCode,
+//! Cline, Roo Code, and OpenClaw — plus the 9 additional Tier-A harnesses
+//! supported by `scriber 0.17` (Cursor, Goose, Zed, Kilo Code, Factory Droid,
+//! Kiro, Mistral Vibe, Crush, and OpenHands) via `~/.scriber/index.db`
+//! (`SCRIBER_DIR` override; legacy `~/.claudex` migrates automatically).
+//!
+//! Everything here is strictly local — no HTTP, no credentials. Local history
+//! cannot be attributed to one of several accounts of the same provider, so
+//! metrics are always provider-level.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use anyhow::Result;
 use chrono::{DateTime, Datelike, Local, NaiveDate, Utc};
-use claudex::api::{Claudex, ClaudexConfig, Filter, Provider};
-use claudex::index::{ModelUsageRow, TimelineRow};
+use scriber::api::{Filter, Provider, Scriber, ScriberConfig};
+use scriber::index::{ModelUsageRow, ProjectSummaryRow, TimelineRow, ToolRow};
+use scriber::stats::canonical_tool_name;
 
 use crate::models::{
-    LocalDailyUsage, LocalModelUsage, LocalProjectCost, LocalUsageReport, ProviderKind,
-    ProviderLocalUsage,
+    LocalDailyUsage, LocalModelUsage, LocalProjectCost, LocalToolUsage, LocalUsageReport,
+    ProviderKind, ProviderLocalUsage,
 };
 
 const TIMELINE_DAYS: usize = 14;
 const TOP_LIMIT: usize = 5;
+const TOOL_QUERY_LIMIT: usize = 64;
 
-/// Every Burnrate provider backed by local session transcripts in claudex 0.16.
+/// Every Burnrate provider backed by local session transcripts in `scriber 0.17`.
 pub(crate) const ALL_LOCAL_INSIGHT_PROVIDERS: &[ProviderKind] = &[
     ProviderKind::ClaudeCode,
     ProviderKind::Codex,
+    ProviderKind::Antigravity,
     ProviderKind::Copilot,
     ProviderKind::GeminiCli,
     ProviderKind::Pi,
@@ -36,12 +44,28 @@ pub(crate) const ALL_LOCAL_INSIGHT_PROVIDERS: &[ProviderKind] = &[
     ProviderKind::OpenClaw,
 ];
 
-/// The claudex providers backing a Burnrate provider, or `None` for cloud/API-only
-/// providers with no local claudex transcript source.
-pub(crate) fn claudex_kinds(provider: ProviderKind) -> Option<Vec<Provider>> {
+/// Additional Tier-A local harnesses indexed by `scriber 0.17` that do not yet
+/// have a standalone Burnrate account card, surfaced automatically in Local
+/// Insights whenever transcripts exist on disk.
+const EXTRA_SCRIBER_HARNESSES: &[(Provider, &str, &str)] = &[
+    (Provider::Cursor, "cursor", "Cursor"),
+    (Provider::Goose, "goose", "Goose"),
+    (Provider::Zed, "zed", "Zed"),
+    (Provider::Kilo, "kilo", "Kilo Code"),
+    (Provider::Droid, "droid", "Factory Droid"),
+    (Provider::Kiro, "kiro", "Kiro"),
+    (Provider::Vibe, "vibe", "Mistral Vibe"),
+    (Provider::Crush, "crush", "Crush"),
+    (Provider::OpenHands, "openhands", "OpenHands"),
+];
+
+/// The scriber providers backing a Burnrate provider, or `None` for cloud/API-only
+/// providers with no local scriber transcript source.
+pub(crate) fn scriber_kinds(provider: ProviderKind) -> Option<Vec<Provider>> {
     match provider {
         ProviderKind::ClaudeCode => Some(vec![Provider::Claude]),
         ProviderKind::Codex => Some(vec![Provider::Codex]),
+        ProviderKind::Antigravity => Some(vec![Provider::Antigravity]),
         ProviderKind::Copilot => Some(vec![Provider::Copilot, Provider::CopilotVscode]),
         ProviderKind::GeminiCli => Some(vec![Provider::Gemini]),
         ProviderKind::Pi => Some(vec![Provider::Pi]),
@@ -50,8 +74,7 @@ pub(crate) fn claudex_kinds(provider: ProviderKind) -> Option<Vec<Provider>> {
         ProviderKind::Cline => Some(vec![Provider::Cline]),
         ProviderKind::RooCode => Some(vec![Provider::Roo]),
         ProviderKind::OpenClaw => Some(vec![Provider::OpenClaw]),
-        ProviderKind::Antigravity
-        | ProviderKind::OpenRouter
+        ProviderKind::OpenRouter
         | ProviderKind::Runpod
         | ProviderKind::Aws
         | ProviderKind::Nous
@@ -61,8 +84,9 @@ pub(crate) fn claudex_kinds(provider: ProviderKind) -> Option<Vec<Provider>> {
     }
 }
 
-/// Build the local-usage report across `providers` (deduplicated, order preserved).
-/// Runs claudex on a blocking thread and never errors — failures degrade to
+/// Build the local-usage report across `providers` (deduplicated, order preserved)
+/// plus all additional active harnesses indexed by `scriber 0.17`.
+/// Runs scriber on a blocking thread and never errors — failures degrade to
 /// `available: false` so a broken index can never take down the UI.
 pub(crate) async fn collect_local_usage(providers: Vec<ProviderKind>) -> LocalUsageReport {
     match tokio::task::spawn_blocking(move || collect_blocking(None, Vec::new(), &providers)).await
@@ -77,15 +101,23 @@ pub(crate) async fn collect_local_usage(providers: Vec<ProviderKind>) -> LocalUs
 pub(crate) async fn collect_single_provider_usage(
     provider: ProviderKind,
 ) -> Result<Option<ProviderLocalUsage>> {
-    let Some(kinds) = claudex_kinds(provider) else {
+    let Some(kinds) = scriber_kinds(provider) else {
         return Ok(None);
     };
     tokio::task::spawn_blocking(move || {
-        let mut client = Claudex::with_config(ClaudexConfig {
+        let mut client = Scriber::with_config(ScriberConfig {
             state_dir: None,
             providers: kinds.clone(),
+            ..ScriberConfig::default()
         })?;
-        provider_usage(&mut client, provider, &kinds, Local::now())
+        harness_usage(
+            &mut client,
+            Some(provider),
+            provider.as_str(),
+            provider.display_name(),
+            &kinds,
+            Local::now(),
+        )
     })
     .await
     .map_err(|error| anyhow::anyhow!("local provider scan task failed: {error}"))?
@@ -103,6 +135,13 @@ fn unavailable(message: String) -> LocalUsageReport {
         total_today_sessions: 0,
         total_month_input_tokens: 0,
         total_month_output_tokens: 0,
+        total_month_cache_read_tokens: 0,
+        total_month_cache_creation_tokens: 0,
+        median_turn_duration_ms: None,
+        total_files_modified: 0,
+        total_prs: 0,
+        top_tools: Vec::new(),
+        top_projects: Vec::new(),
         combined_daily: Vec::new(),
         generated_at: Utc::now(),
     }
@@ -124,24 +163,47 @@ fn try_collect(
     scope: Vec<Provider>,
     providers: &[ProviderKind],
 ) -> Result<LocalUsageReport> {
-    let mut client = Claudex::with_config(ClaudexConfig {
+    let include_extra = scope.is_empty();
+    let mut client = Scriber::with_config(ScriberConfig {
         state_dir,
-        providers: scope,
+        providers: scope.clone(),
+        ..ScriberConfig::default()
     })?;
     let now = Local::now();
 
     let mut rows = Vec::new();
     let mut seen: Vec<ProviderKind> = Vec::new();
+    let mut active_kinds: Vec<Provider> = Vec::new();
+
     for &provider in providers {
         if seen.contains(&provider) {
             continue;
         }
         seen.push(provider);
-        let Some(kinds) = claudex_kinds(provider) else {
+        let Some(kinds) = scriber_kinds(provider) else {
             continue;
         };
-        if let Some(usage) = provider_usage(&mut client, provider, &kinds, now)? {
+        if let Some(usage) = harness_usage(
+            &mut client,
+            Some(provider),
+            provider.as_str(),
+            provider.display_name(),
+            &kinds,
+            now,
+        )? {
+            active_kinds.extend(kinds);
             rows.push(usage);
+        }
+    }
+
+    if include_extra {
+        for &(kind, source_id, display_name) in EXTRA_SCRIBER_HARNESSES {
+            if let Some(usage) =
+                harness_usage(&mut client, None, source_id, display_name, &[kind], now)?
+            {
+                active_kinds.push(kind);
+                rows.push(usage);
+            }
         }
     }
 
@@ -151,9 +213,42 @@ fn try_collect(
     let total_today_sessions: i64 = rows.iter().map(|r| r.today_sessions).sum();
     let total_month_input_tokens: i64 = rows.iter().map(|r| r.month_input_tokens).sum();
     let total_month_output_tokens: i64 = rows.iter().map(|r| r.month_output_tokens).sum();
+    let total_month_cache_read_tokens: i64 = rows.iter().map(|r| r.month_cache_read_tokens).sum();
+    let total_month_cache_creation_tokens: i64 =
+        rows.iter().map(|r| r.month_cache_creation_tokens).sum();
     let total_projected_month_cost_usd =
         projected_month_cost(total_month_cost_usd, now.date_naive());
     let combined_daily = merge_daily_series(&rows);
+
+    let (median_turn_duration_ms, total_files_modified, total_prs, top_tools, top_projects) =
+        if active_kinds.is_empty() {
+            (None, 0, 0, Vec::new(), Vec::new())
+        } else {
+            let overall_month_filter = Filter {
+                providers: active_kinds,
+                since: Some(start_of_month(now)),
+                ..Filter::default()
+            };
+            let summary = client.summary(overall_month_filter.clone()).ok();
+            let top_tools = client
+                .tools(None, overall_month_filter.clone(), TOOL_QUERY_LIMIT)
+                .map(canonical_tool_breakdown)
+                .unwrap_or_default();
+            let top_projects = client
+                .projects(None, overall_month_filter, TOP_LIMIT)
+                .map(project_breakdown)
+                .unwrap_or_default();
+            match summary {
+                Some(s) => (
+                    s.median_turn_duration_ms,
+                    s.files_modified_count,
+                    s.pr_count,
+                    top_tools,
+                    top_projects,
+                ),
+                None => (None, 0, 0, top_tools, top_projects),
+            }
+        };
 
     let message = rows
         .is_empty()
@@ -169,6 +264,13 @@ fn try_collect(
         total_today_sessions,
         total_month_input_tokens,
         total_month_output_tokens,
+        total_month_cache_read_tokens,
+        total_month_cache_creation_tokens,
+        median_turn_duration_ms,
+        total_files_modified,
+        total_prs,
+        top_tools,
+        top_projects,
         combined_daily,
         generated_at: Utc::now(),
     })
@@ -193,9 +295,11 @@ fn merge_daily_series(rows: &[ProviderLocalUsage]) -> Vec<LocalDailyUsage> {
         .collect()
 }
 
-fn provider_usage(
-    client: &mut Claudex,
-    provider: ProviderKind,
+fn harness_usage(
+    client: &mut Scriber,
+    provider: Option<ProviderKind>,
+    source_id: &str,
+    display_name: &str,
     kinds: &[Provider],
     now: DateTime<Local>,
 ) -> Result<Option<ProviderLocalUsage>> {
@@ -216,18 +320,17 @@ fn provider_usage(
     let timeline = client.timeline(since(format!("{TIMELINE_DAYS}d")), false, TIMELINE_DAYS)?;
     let (top_model, model_distribution) =
         model_breakdown(client.models(None, month_filter.clone())?);
-    let top_projects = client
-        .costs_by_project(None, month_filter, TOP_LIMIT)?
-        .into_iter()
-        .map(|row| LocalProjectCost {
-            project: row.project,
-            sessions: row.session_count,
-            cost_usd: row.cost_usd,
-        })
-        .collect();
+    let top_projects = project_breakdown(client.projects(None, month_filter.clone(), TOP_LIMIT)?);
+    let summary = client.summary(month_filter.clone()).ok();
+    let top_tools = client
+        .tools(None, month_filter, TOOL_QUERY_LIMIT)
+        .map(canonical_tool_breakdown)
+        .unwrap_or_default();
 
     Ok(Some(ProviderLocalUsage {
         provider,
+        source_id: source_id.to_string(),
+        display_name: display_name.to_string(),
         today_cost_usd: today.cost_usd,
         today_sessions: today.session_count,
         week_cost_usd: week.cost_usd,
@@ -235,11 +338,57 @@ fn provider_usage(
         projected_month_cost_usd: projected_month_cost(month.cost_usd, now.date_naive()),
         month_input_tokens: month.input_tokens,
         month_output_tokens: month.output_tokens,
+        month_cache_read_tokens: month.cache_read_tokens,
+        month_cache_creation_tokens: month.cache_creation_tokens,
+        median_turn_duration_ms: summary.as_ref().and_then(|s| s.median_turn_duration_ms),
+        files_modified_count: summary.as_ref().map_or(0, |s| s.files_modified_count),
+        pr_count: summary.as_ref().map_or(0, |s| s.pr_count),
+        top_tools,
         top_model,
         model_distribution,
         top_projects,
         daily: daily_series(timeline),
     }))
+}
+
+fn project_breakdown(rows: Vec<ProjectSummaryRow>) -> Vec<LocalProjectCost> {
+    rows.into_iter()
+        .map(|row| {
+            let label = if row.label.trim().is_empty() {
+                row.project
+            } else {
+                row.label
+            };
+            LocalProjectCost {
+                project: label,
+                sessions: row.session_count,
+                cost_usd: row.cost_usd,
+                worktree_count: row.worktree_count,
+                providers: row.providers,
+            }
+        })
+        .collect()
+}
+
+fn canonical_tool_breakdown(rows: Vec<ToolRow>) -> Vec<LocalToolUsage> {
+    let mut totals: BTreeMap<&'static str, i64> = BTreeMap::new();
+    for row in rows {
+        if row.count <= 0 {
+            continue;
+        }
+        let canonical = canonical_tool_name(&row.tool_name);
+        *totals.entry(canonical).or_insert(0) += row.count;
+    }
+    let mut list: Vec<LocalToolUsage> = totals
+        .into_iter()
+        .map(|(tool, count)| LocalToolUsage {
+            tool: tool.to_string(),
+            count,
+        })
+        .collect();
+    list.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.tool.cmp(&b.tool)));
+    list.truncate(TOP_LIMIT);
+    list
 }
 
 fn daily_series(rows: Vec<TimelineRow>) -> Vec<LocalDailyUsage> {
@@ -322,9 +471,10 @@ pub(crate) async fn copilot_premium_requests_mtd() -> Result<u64> {
 }
 
 fn premium_requests_blocking(state_dir: Option<PathBuf>) -> Result<u64> {
-    let mut client = Claudex::with_config(ClaudexConfig {
+    let mut client = Scriber::with_config(ScriberConfig {
         state_dir,
         providers: vec![Provider::Copilot],
+        ..ScriberConfig::default()
     })?;
     let filter = Filter {
         providers: vec![Provider::Copilot],
@@ -335,7 +485,7 @@ fn premium_requests_blocking(state_dir: Option<PathBuf>) -> Result<u64> {
     Ok(sum_premium_requests(&sessions))
 }
 
-pub(crate) fn sum_premium_requests(sessions: &[claudex::index::IndexedSession]) -> u64 {
+pub(crate) fn sum_premium_requests(sessions: &[scriber::index::IndexedSession]) -> u64 {
     sessions
         .iter()
         .filter_map(|session| session.extras.as_deref())
@@ -354,7 +504,7 @@ pub(crate) mod test_support {
 
     static ENV_LOCK: Mutex<()> = Mutex::new(());
 
-    pub(crate) fn with_claudex_env<R>(
+    pub(crate) fn with_scriber_env<R>(
         state_dir: Option<&Path>,
         copilot_dir: Option<&Path>,
         body: impl FnOnce() -> R,
@@ -364,12 +514,18 @@ pub(crate) mod test_support {
             Some(dir) => unsafe { std::env::set_var(key, dir) },
             None => unsafe { std::env::remove_var(key) },
         };
-        apply("CLAUDEX_DIR", state_dir);
-        apply("CLAUDEX_COPILOT_DIR", copilot_dir);
+        apply("SCRIBER_DIR", state_dir);
+        apply("SCRIBER_COPILOT_DIR", copilot_dir);
+        unsafe {
+            std::env::remove_var("CLAUDEX_DIR");
+            std::env::remove_var("CLAUDEX_COPILOT_DIR");
+        }
         struct ResetOnDrop;
         impl Drop for ResetOnDrop {
             fn drop(&mut self) {
                 unsafe {
+                    std::env::remove_var("SCRIBER_DIR");
+                    std::env::remove_var("SCRIBER_COPILOT_DIR");
                     std::env::remove_var("CLAUDEX_DIR");
                     std::env::remove_var("CLAUDEX_COPILOT_DIR");
                 }
@@ -397,7 +553,7 @@ pub(crate) mod test_support {
                 "{{\"type\":\"session.shutdown\",\"timestamp\":\"{later}\",\"data\":{{",
                 "\"totalPremiumRequests\":{premium},",
                 "\"modelMetrics\":{{\"gpt-5\":{{\"usage\":{{\"inputTokens\":120,\"outputTokens\":40,",
-                "\"cacheReadTokens\":0,\"cacheWriteTokens\":0}},\"requests\":{{\"count\":2}}}}}}}}}}\n",
+                "\"cacheReadTokens\":600,\"cacheWriteTokens\":80}},\"requests\":{{\"count\":2}}}}}}}}}}\n",
             ),
             ts = ts,
             later = later,
@@ -412,56 +568,93 @@ pub(crate) mod test_support {
 mod tests {
     use tempfile::tempdir;
 
-    use super::test_support::{with_claudex_env, write_copilot_fixture};
+    use super::test_support::{with_scriber_env, write_copilot_fixture};
     use super::*;
 
     #[test]
-    fn maps_all_local_harnesses_to_claudex_kinds() {
+    fn maps_all_local_harnesses_and_antigravity_to_scriber_kinds() {
         assert_eq!(
-            claudex_kinds(ProviderKind::ClaudeCode),
+            scriber_kinds(ProviderKind::ClaudeCode),
             Some(vec![Provider::Claude])
         );
         assert_eq!(
-            claudex_kinds(ProviderKind::Codex),
+            scriber_kinds(ProviderKind::Codex),
             Some(vec![Provider::Codex])
         );
         assert_eq!(
-            claudex_kinds(ProviderKind::Copilot),
+            scriber_kinds(ProviderKind::Antigravity),
+            Some(vec![Provider::Antigravity])
+        );
+        assert_eq!(
+            scriber_kinds(ProviderKind::Copilot),
             Some(vec![Provider::Copilot, Provider::CopilotVscode])
         );
         assert_eq!(
-            claudex_kinds(ProviderKind::GeminiCli),
+            scriber_kinds(ProviderKind::GeminiCli),
             Some(vec![Provider::Gemini])
         );
-        assert_eq!(claudex_kinds(ProviderKind::Pi), Some(vec![Provider::Pi]));
-        assert_eq!(claudex_kinds(ProviderKind::Omp), Some(vec![Provider::Omp]));
+        assert_eq!(scriber_kinds(ProviderKind::Pi), Some(vec![Provider::Pi]));
+        assert_eq!(scriber_kinds(ProviderKind::Omp), Some(vec![Provider::Omp]));
         assert_eq!(
-            claudex_kinds(ProviderKind::OpenCode),
+            scriber_kinds(ProviderKind::OpenCode),
             Some(vec![Provider::OpenCode])
         );
         assert_eq!(
-            claudex_kinds(ProviderKind::Cline),
+            scriber_kinds(ProviderKind::Cline),
             Some(vec![Provider::Cline])
         );
         assert_eq!(
-            claudex_kinds(ProviderKind::RooCode),
+            scriber_kinds(ProviderKind::RooCode),
             Some(vec![Provider::Roo])
         );
         assert_eq!(
-            claudex_kinds(ProviderKind::OpenClaw),
+            scriber_kinds(ProviderKind::OpenClaw),
             Some(vec![Provider::OpenClaw])
         );
-        assert_eq!(claudex_kinds(ProviderKind::Aws), None);
-        assert_eq!(claudex_kinds(ProviderKind::Antigravity), None);
+        assert_eq!(scriber_kinds(ProviderKind::Aws), None);
+        assert_eq!(scriber_kinds(ProviderKind::OpenRouter), None);
     }
 
     #[test]
-    fn collects_copilot_usage_from_hermetic_fixture() {
+    fn canonical_tool_breakdown_unifies_cross_harness_tools() {
+        let rows = vec![
+            ToolRow {
+                tool_name: "Bash".into(),
+                count: 10,
+            },
+            ToolRow {
+                tool_name: "default_api:run_command".into(),
+                count: 5,
+            },
+            ToolRow {
+                tool_name: "read_file".into(),
+                count: 8,
+            },
+            ToolRow {
+                tool_name: "Read".into(),
+                count: 4,
+            },
+            ToolRow {
+                tool_name: "apply_patch".into(),
+                count: 7,
+            },
+        ];
+        let out = canonical_tool_breakdown(rows);
+        assert_eq!(out[0].tool, "shell");
+        assert_eq!(out[0].count, 15);
+        assert_eq!(out[1].tool, "read");
+        assert_eq!(out[1].count, 12);
+        assert_eq!(out[2].tool, "edit");
+        assert_eq!(out[2].count, 7);
+    }
+
+    #[test]
+    fn collects_copilot_usage_and_cache_tokens_from_hermetic_fixture() {
         let state = tempdir().unwrap();
         let copilot_home = tempdir().unwrap();
         write_copilot_fixture(copilot_home.path(), "11111111-aaaa", Utc::now(), 7);
 
-        let report = with_claudex_env(None, Some(copilot_home.path()), || {
+        let report = with_scriber_env(None, Some(copilot_home.path()), || {
             collect_blocking(
                 Some(state.path().to_path_buf()),
                 vec![Provider::Copilot],
@@ -471,6 +664,11 @@ mod tests {
 
         assert!(report.available, "report: {:?}", report.message);
         assert_eq!(report.providers.len(), 1);
+        assert_eq!(report.providers[0].provider, Some(ProviderKind::Copilot));
         assert_eq!(report.total_today_sessions, 1);
+        assert_eq!(report.total_month_cache_read_tokens, 600);
+        assert_eq!(report.total_month_cache_creation_tokens, 80);
+        assert!(report.cache_hit_rate_pct().is_some_and(|r| r > 70.0));
+        assert_eq!(report.top_projects.len(), 1);
     }
 }

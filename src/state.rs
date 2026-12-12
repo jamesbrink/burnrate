@@ -1,7 +1,7 @@
 //! Core application state & async controller (completely decoupled from GUI).
 //!
 //! Manages the SQLite `ConfigStore`, in-memory `AppConfig`, `ProviderClient`,
-//! `LoginManager`, and `claudex` insights cache. Can be driven both from the
+//! `LoginManager`, and `scriber` insights cache. Can be driven both from the
 //! egui UI (via channels) and headlessly from `burnrate debug`.
 
 use std::{
@@ -432,7 +432,7 @@ impl AppState {
         }
     }
 
-    /// Collect claudex 0.16 local usage across ALL local harnesses (not just
+    /// Collect scriber 0.17 local usage across ALL 21 local harnesses (not just
     /// manually-added accounts, so Insights shows every installed coding agent!).
     pub(crate) async fn local_usage(&self) -> LocalUsageReport {
         if !self.settings().local_insights {
@@ -447,6 +447,13 @@ impl AppState {
                 total_today_sessions: 0,
                 total_month_input_tokens: 0,
                 total_month_output_tokens: 0,
+                total_month_cache_read_tokens: 0,
+                total_month_cache_creation_tokens: 0,
+                median_turn_duration_ms: None,
+                total_files_modified: 0,
+                total_prs: 0,
+                top_tools: Vec::new(),
+                top_projects: Vec::new(),
                 combined_daily: Vec::new(),
                 generated_at: Utc::now(),
             };

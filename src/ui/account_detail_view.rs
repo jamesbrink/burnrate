@@ -2,7 +2,7 @@
 //!
 //! Reached by clicking any account card on the Dashboard or any account row in
 //! Accounts (outside drag handles and action buttons). Displays full live
-//! quotas, error diagnostics (with copyable raw error), `claudex` local usage
+//! quotas, error diagnostics (with copyable raw error), `scriber` local usage
 //! insights (KPIs, 14-day daily chart, top models & projects), and configuration.
 
 use egui::{
@@ -347,14 +347,14 @@ pub(crate) fn render_account_detail(
             let provider_usage = if settings.local_insights {
                 local_usage
                     .filter(|r| r.available)
-                    .and_then(|r| r.providers.iter().find(|p| p.provider == account.provider))
+                    .and_then(|r| r.providers.iter().find(|p| p.provider == Some(account.provider)))
             } else {
                 None
             };
 
             if let Some(usage) = provider_usage {
                 render_provider_insights_section(ui, palette, usage, multi_account_provider);
-            } else if supports_claudex_insights(account.provider) {
+            } else if supports_scriber_insights(account.provider) {
                 widgets::card_frame(palette).show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.vertical(|ui| {
@@ -387,11 +387,14 @@ pub(crate) fn render_account_detail(
     action
 }
 
-fn supports_claudex_insights(provider: ProviderKind) -> bool {
+fn supports_scriber_insights(provider: ProviderKind) -> bool {
     provider.is_local_harness()
         || matches!(
             provider,
-            ProviderKind::ClaudeCode | ProviderKind::Codex | ProviderKind::Copilot
+            ProviderKind::ClaudeCode
+                | ProviderKind::Codex
+                | ProviderKind::Antigravity
+                | ProviderKind::Copilot
         )
 }
 
@@ -401,7 +404,10 @@ fn render_provider_insights_section(
     usage: &ProviderLocalUsage,
     multi_account_provider: bool,
 ) {
-    let accent = provider_accent_for_theme(usage.provider, palette.is_dark);
+    let accent = usage
+        .provider
+        .map(|p| provider_accent_for_theme(p, palette.is_dark))
+        .unwrap_or(palette.accent);
 
     Sides::new().shrink_left().show(
         ui,
@@ -417,7 +423,7 @@ fn render_provider_insights_section(
             let note = if multi_account_provider {
                 format!(
                     "API-equivalent · all {} accounts on this machine",
-                    usage.provider.display_name()
+                    usage.display_name
                 )
             } else {
                 "API-equivalent · local session logs on this machine".to_string()
@@ -544,6 +550,31 @@ fn render_provider_insights_section(
             );
             ui.add_space(8.0);
             widgets::daily_bar_chart(ui, palette, &usage.daily, 138.0, accent);
+
+            let cache_summary = usage.cache_hit_rate_pct().map(|hit| {
+                format!(
+                    "{:.0}% hit ({} read)",
+                    hit,
+                    format::format_tokens(usage.month_cache_read_tokens)
+                )
+            });
+            if cache_summary.is_some()
+                || usage.median_turn_duration_ms.is_some()
+                || usage.files_modified_count > 0
+                || usage.pr_count > 0
+                || !usage.top_tools.is_empty()
+            {
+                ui.add_space(10.0);
+                super::insights_view::render_efficiency_strip(
+                    ui,
+                    palette,
+                    cache_summary.as_deref(),
+                    usage.median_turn_duration_ms,
+                    usage.files_modified_count,
+                    usage.pr_count,
+                    &usage.top_tools,
+                );
+            }
         });
     }
 
@@ -615,10 +646,11 @@ fn render_provider_insights_section(
                             .map(|p| p.cost_usd)
                             .fold(0.01_f64, f64::max);
                         for p in &usage.top_projects {
+                            let label = super::insights_view::format_project_label(p);
                             render_ranked_bar_row(
                                 ui,
                                 palette,
-                                &p.project,
+                                &label,
                                 &format!(
                                     "{} · {} sess",
                                     format::format_usd(p.cost_usd),

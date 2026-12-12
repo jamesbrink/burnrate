@@ -1,5 +1,5 @@
 {
-  description = "Native egui desktop usage monitor for Claude Code, Codex, Antigravity, GitHub Copilot, Nous Portal, OpenRouter, Runpod, DeepSeek, Anthropic/OpenAI APIs, AWS Cost Explorer, and claudex local harnesses.";
+  description = "Native egui desktop usage monitor for Claude Code, Codex, Antigravity, GitHub Copilot, Nous Portal, OpenRouter, Runpod, DeepSeek, Anthropic/OpenAI APIs, AWS Cost Explorer, and scriber local harnesses.";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixpkgs-unstable";

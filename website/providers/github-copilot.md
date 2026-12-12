@@ -27,7 +27,7 @@ Without a plan, Burnrate shows usage without a limit.
 
 **Local estimate (default, no credentials).** Burnrate counts premium
 requests from Copilot CLI session logs on this machine, indexed by the
-[claudex](https://utensils.io/claudex/) library. This is a **lower
+[scriber](https://utensils.io/scriber/) library. This is a **lower
 bound**: IDE and web usage isn't visible locally, and only CLI sessions
 that shut down cleanly record their counters. Every surface labels this an
 estimate.
@@ -45,7 +45,7 @@ the local estimate with an explanatory note instead of erroring.
 ## Caveats
 
 - The local estimate counts **Copilot CLI sessions on this Mac only**.
-- `CLAUDEX_COPILOT_DIR` overrides the detected `~/.copilot` location for
+- `SCRIBER_COPILOT_DIR` (or legacy `CLAUDEX_COPILOT_DIR`) overrides the detected `~/.copilot` location for
   both detection and indexing.
 - Copilot usage also appears in [Local insights](/guide/local-insights)
   alongside Claude Code and Codex.

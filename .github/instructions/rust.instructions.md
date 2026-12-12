@@ -15,7 +15,7 @@ Rust 2024 edition (MSRV 1.95), pure-Rust egui + Tokio + rusqlite. Review changes
 ## Security, AWS safety & persistence
 
 - Never log, serialize into SQLite unencrypted unless opted in, or embed in an error/snapshot any secret. Keyring is the default; plaintext is opt-in per account only.
-- Preserve SQLite `0600` file / `0700` dir permissions on Unix and forward schema migrations in `src/storage.rs`. Keep `rusqlite = "=0.39.0"` aligned with `claudex 0.16`.
+- Preserve SQLite `0600` file / `0700` dir permissions on Unix and forward schema migrations in `src/storage.rs`. Keep `rusqlite = "=0.39.0"` aligned with `scriber 0.17`.
 - Endpoint validation must remain HTTPS-only except for localhost.
 - Preserve AWS Cost Safety invariants: `RefreshPolicy::ManualOnly` default, persisted snapshot cache across restarts, free-only global refresh, and per-page monthly request cap enforcement.
 

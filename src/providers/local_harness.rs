@@ -1,5 +1,5 @@
 //! Local coding agent harnesses discovered from standard macOS & Linux paths
-//! and metered locally via `claudex 0.16`: Gemini CLI, Pi, OMP (Oh My Pi),
+//! and metered locally via `scriber 0.17`: Gemini CLI, Pi, OMP (Oh My Pi),
 //! OpenCode, Cline, Roo Code, and OpenClaw.
 
 use std::path::{Path, PathBuf};
@@ -208,8 +208,8 @@ pub(crate) async fn fetch(account: &AccountConfig) -> Result<UsageSnapshot> {
     let message = usage
         .top_model
         .as_deref()
-        .map(|model| format!("Local claudex sessions · top model {model}"))
-        .or_else(|| Some("Tracked locally from on-disk sessions via claudex.".to_string()));
+        .map(|model| format!("Local scriber sessions · top model {model}"))
+        .or_else(|| Some("Tracked locally from on-disk sessions via scriber.".to_string()));
 
     let status = overall_status(&buckets);
     let quota = primary_quota(&buckets);

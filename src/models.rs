@@ -453,7 +453,7 @@ pub struct AppSettings {
     /// Global refresh interval (seconds) for free/quota providers. Default: 5 min.
     #[serde(default = "default_refresh_secs")]
     pub default_refresh_secs: u64,
-    /// Refresh interval (seconds) for claudex local usage insights. Default: 10 min.
+    /// Refresh interval (seconds) for scriber local usage insights. Default: 10 min.
     #[serde(default = "default_insights_refresh_secs")]
     pub insights_refresh_secs: u64,
     /// Safe default refresh policy for billable AWS Cost Explorer accounts. Default: ManualOnly.
@@ -970,7 +970,7 @@ pub struct TraySummary {
     pub updated_at: DateTime<Utc>,
 }
 
-/// claudex-backed local usage metrics, aggregated per provider across all 11+ local harnesses.
+/// scriber-backed local usage metrics, aggregated per harness across all 21 local harnesses.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LocalUsageReport {
@@ -984,14 +984,43 @@ pub struct LocalUsageReport {
     pub total_today_sessions: i64,
     pub total_month_input_tokens: i64,
     pub total_month_output_tokens: i64,
+    #[serde(default)]
+    pub total_month_cache_read_tokens: i64,
+    #[serde(default)]
+    pub total_month_cache_creation_tokens: i64,
+    #[serde(default)]
+    pub median_turn_duration_ms: Option<f64>,
+    #[serde(default)]
+    pub total_files_modified: i64,
+    #[serde(default)]
+    pub total_prs: i64,
+    #[serde(default)]
+    pub top_tools: Vec<LocalToolUsage>,
+    #[serde(default)]
+    pub top_projects: Vec<LocalProjectCost>,
     pub combined_daily: Vec<LocalDailyUsage>,
     pub generated_at: DateTime<Utc>,
+}
+
+impl LocalUsageReport {
+    pub fn cache_hit_rate_pct(&self) -> Option<f64> {
+        cache_hit_rate_pct(
+            self.total_month_input_tokens,
+            self.total_month_cache_creation_tokens,
+            self.total_month_cache_read_tokens,
+        )
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProviderLocalUsage {
-    pub provider: ProviderKind,
+    /// Matching Burnrate `ProviderKind` when this harness is also a configured
+    /// Burnrate provider (e.g. Claude Code, Codex, Antigravity, Copilot, Pi, OMP).
+    /// `None` for additional scriber-only harnesses (Cursor, Goose, Zed, etc.).
+    pub provider: Option<ProviderKind>,
+    pub source_id: String,
+    pub display_name: String,
     pub today_cost_usd: f64,
     pub today_sessions: i64,
     pub week_cost_usd: f64,
@@ -999,10 +1028,48 @@ pub struct ProviderLocalUsage {
     pub projected_month_cost_usd: Option<f64>,
     pub month_input_tokens: i64,
     pub month_output_tokens: i64,
+    #[serde(default)]
+    pub month_cache_read_tokens: i64,
+    #[serde(default)]
+    pub month_cache_creation_tokens: i64,
+    #[serde(default)]
+    pub median_turn_duration_ms: Option<f64>,
+    #[serde(default)]
+    pub files_modified_count: i64,
+    #[serde(default)]
+    pub pr_count: i64,
+    #[serde(default)]
+    pub top_tools: Vec<LocalToolUsage>,
     pub top_model: Option<String>,
     pub model_distribution: Vec<LocalModelUsage>,
     pub top_projects: Vec<LocalProjectCost>,
     pub daily: Vec<LocalDailyUsage>,
+}
+
+impl ProviderLocalUsage {
+    pub fn cache_hit_rate_pct(&self) -> Option<f64> {
+        cache_hit_rate_pct(
+            self.month_input_tokens,
+            self.month_cache_creation_tokens,
+            self.month_cache_read_tokens,
+        )
+    }
+}
+
+/// Prompt-cache hit rate percentage: `cache_read / (input + cache_write + cache_read) * 100`.
+/// Returns `None` when no cache token activity was recorded.
+pub fn cache_hit_rate_pct(input: i64, cache_creation: i64, cache_read: i64) -> Option<f64> {
+    let read = cache_read.max(0);
+    let write = cache_creation.max(0);
+    if read == 0 && write == 0 {
+        return None;
+    }
+    let denom = (input.max(0) + write + read) as f64;
+    if denom <= 0.0 {
+        None
+    } else {
+        Some(((read as f64) / denom * 100.0).clamp(0.0, 100.0))
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1027,6 +1094,17 @@ pub struct LocalProjectCost {
     pub project: String,
     pub sessions: i64,
     pub cost_usd: f64,
+    #[serde(default)]
+    pub worktree_count: usize,
+    #[serde(default)]
+    pub providers: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalToolUsage {
+    pub tool: String,
+    pub count: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

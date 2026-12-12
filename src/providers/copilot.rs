@@ -2,7 +2,7 @@
 //!
 //! Copilot bills by premium requests per calendar month (reset on the 1st,
 //! 00:00 UTC), not tokens. Without credentials, usage is counted from local
-//! Copilot CLI session logs via the claudex index — a lower-bound estimate
+//! Copilot CLI session logs via the scriber index — a lower-bound estimate
 //! (CLI sessions on this machine only, and only ones that shut down cleanly).
 //! With an optional GitHub token (classic PAT; the billing endpoints do not
 //! support fine-grained tokens), usage comes authoritatively from GitHub's
@@ -28,12 +28,19 @@ const DEFAULT_API_BASE: &str = "https://api.github.com";
 const GITHUB_API_VERSION: &str = "2026-03-10";
 
 /// Auto-detect a local Copilot CLI installation: a `~/.copilot/session-state`
-/// directory with at least one session. `CLAUDEX_COPILOT_DIR` overrides the
-/// base dir so detection and the claudex indexer always look at the same tree.
+/// directory with at least one session. `SCRIBER_COPILOT_DIR` (or legacy
+/// `CLAUDEX_COPILOT_DIR`) overrides the base dir so detection and the scriber
+/// indexer always look at the same tree.
 pub(crate) fn detect() -> Option<AccountConfig> {
-    let base = std::env::var("CLAUDEX_COPILOT_DIR")
-        .map(PathBuf::from)
+    let base = std::env::var("SCRIBER_COPILOT_DIR")
         .ok()
+        .filter(|v| !v.trim().is_empty())
+        .or_else(|| {
+            std::env::var("CLAUDEX_COPILOT_DIR")
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+        })
+        .map(PathBuf::from)
         .or_else(|| dirs::home_dir().map(|home| home.join(".copilot")))?;
     detect_in(&base)
 }
@@ -516,10 +523,10 @@ mod tests {
             17,
         );
 
-        // Hermetic claudex env (index + Copilot data root) for the local
+        // Hermetic scriber env (index + Copilot data root) for the local
         // fallback path; a plain #[test] holding the env lock around
         // block_on avoids holding it across an await.
-        let snapshot = crate::insights::test_support::with_claudex_env(
+        let snapshot = crate::insights::test_support::with_scriber_env(
             Some(state.path()),
             Some(copilot_home.path()),
             || {

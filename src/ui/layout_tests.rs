@@ -20,8 +20,9 @@ use egui::{
 
 use crate::models::{
     AccountView, AppSettings, AwsApiUsageStats, LocalDailyUsage, LocalModelUsage, LocalProjectCost,
-    LocalUsageReport, ProviderKind, ProviderLocalUsage, RefreshPolicy, SecretStorageMode,
-    SnapshotStatus, SubscriptionPlan, SubscriptionSnapshot, UsageBucketSnapshot, UsageSnapshot,
+    LocalToolUsage, LocalUsageReport, ProviderKind, ProviderLocalUsage, RefreshPolicy,
+    SecretStorageMode, SnapshotStatus, SubscriptionPlan, SubscriptionSnapshot, UsageBucketSnapshot,
+    UsageSnapshot,
 };
 
 use super::{
@@ -495,7 +496,9 @@ fn sample_local_usage() -> LocalUsageReport {
         message: None,
         providers: vec![
             ProviderLocalUsage {
-                provider: ProviderKind::ClaudeCode,
+                provider: Some(ProviderKind::ClaudeCode),
+                source_id: "claude-code".to_string(),
+                display_name: "Claude Code".to_string(),
                 today_cost_usd: 25.10,
                 today_sessions: 2,
                 week_cost_usd: 180.0,
@@ -503,6 +506,25 @@ fn sample_local_usage() -> LocalUsageReport {
                 projected_month_cost_usd: Some(1_900.0),
                 month_input_tokens: 75_000_000,
                 month_output_tokens: 20_000_000,
+                month_cache_read_tokens: 1_450_000_000,
+                month_cache_creation_tokens: 120_000_000,
+                median_turn_duration_ms: Some(26_000.0),
+                files_modified_count: 142,
+                pr_count: 19,
+                top_tools: vec![
+                    LocalToolUsage {
+                        tool: "shell".to_string(),
+                        count: 1_240,
+                    },
+                    LocalToolUsage {
+                        tool: "read".to_string(),
+                        count: 980,
+                    },
+                    LocalToolUsage {
+                        tool: "edit".to_string(),
+                        count: 610,
+                    },
+                ],
                 top_model: Some("claude-opus-4-6".to_string()),
                 model_distribution: vec![LocalModelUsage {
                     model: "claude-opus-4-6".to_string(),
@@ -510,14 +532,18 @@ fn sample_local_usage() -> LocalUsageReport {
                     cost_usd: 680.0,
                 }],
                 top_projects: vec![LocalProjectCost {
-                    project: "/Users/jamesbrink/Projects/jamesbrink/burnrate".to_string(),
+                    project: "jamesbrink/burnrate".to_string(),
                     sessions: 19,
                     cost_usd: 540.20,
+                    worktree_count: 2,
+                    providers: vec!["claude".to_string()],
                 }],
                 daily: daily.clone(),
             },
             ProviderLocalUsage {
-                provider: ProviderKind::Codex,
+                provider: Some(ProviderKind::Codex),
+                source_id: "codex".to_string(),
+                display_name: "Codex".to_string(),
                 today_cost_usd: 17.05,
                 today_sessions: 2,
                 week_cost_usd: 132.40,
@@ -525,6 +551,21 @@ fn sample_local_usage() -> LocalUsageReport {
                 projected_month_cost_usd: Some(950.0),
                 month_input_tokens: 40_000_000,
                 month_output_tokens: 10_000_000,
+                month_cache_read_tokens: 680_000_000,
+                month_cache_creation_tokens: 0,
+                median_turn_duration_ms: Some(19_000.0),
+                files_modified_count: 84,
+                pr_count: 9,
+                top_tools: vec![
+                    LocalToolUsage {
+                        tool: "shell".to_string(),
+                        count: 740,
+                    },
+                    LocalToolUsage {
+                        tool: "edit".to_string(),
+                        count: 420,
+                    },
+                ],
                 top_model: Some("gpt-5.4-codex".to_string()),
                 model_distribution: vec![LocalModelUsage {
                     model: "gpt-5.4-codex".to_string(),
@@ -532,20 +573,137 @@ fn sample_local_usage() -> LocalUsageReport {
                     cost_usd: 420.80,
                 }],
                 top_projects: vec![LocalProjectCost {
-                    project: "/Users/jamesbrink/Projects/jamesbrink/burnrate".to_string(),
+                    project: "jamesbrink/burnrate".to_string(),
                     sessions: 14,
                     cost_usd: 290.0,
+                    worktree_count: 1,
+                    providers: vec!["codex".to_string()],
+                }],
+                daily: daily.clone(),
+            },
+            ProviderLocalUsage {
+                provider: Some(ProviderKind::Antigravity),
+                source_id: "antigravity".to_string(),
+                display_name: "Antigravity".to_string(),
+                today_cost_usd: 9.40,
+                today_sessions: 3,
+                week_cost_usd: 64.20,
+                month_cost_usd: 167.10,
+                projected_month_cost_usd: Some(390.0),
+                month_input_tokens: 17_600_000,
+                month_output_tokens: 2_700_000,
+                month_cache_read_tokens: 481_500_000,
+                month_cache_creation_tokens: 0,
+                median_turn_duration_ms: Some(31_000.0),
+                files_modified_count: 68,
+                pr_count: 6,
+                top_tools: vec![
+                    LocalToolUsage {
+                        tool: "read".to_string(),
+                        count: 490,
+                    },
+                    LocalToolUsage {
+                        tool: "edit".to_string(),
+                        count: 310,
+                    },
+                ],
+                top_model: Some("gemini-4-neon-high".to_string()),
+                model_distribution: vec![LocalModelUsage {
+                    model: "gemini-4-neon-high".to_string(),
+                    sessions: 24,
+                    cost_usd: 167.10,
+                }],
+                top_projects: vec![LocalProjectCost {
+                    project: "jamesbrink/burnrate".to_string(),
+                    sessions: 11,
+                    cost_usd: 112.40,
+                    worktree_count: 0,
+                    providers: vec!["antigravity".to_string()],
+                }],
+                daily: daily.clone(),
+            },
+            ProviderLocalUsage {
+                provider: None,
+                source_id: "cursor".to_string(),
+                display_name: "Cursor".to_string(),
+                today_cost_usd: 3.15,
+                today_sessions: 1,
+                week_cost_usd: 18.40,
+                month_cost_usd: 44.20,
+                projected_month_cost_usd: Some(110.0),
+                month_input_tokens: 4_100_000,
+                month_output_tokens: 900_000,
+                month_cache_read_tokens: 64_000_000,
+                month_cache_creation_tokens: 2_000_000,
+                median_turn_duration_ms: Some(14_000.0),
+                files_modified_count: 22,
+                pr_count: 2,
+                top_tools: vec![LocalToolUsage {
+                    tool: "edit".to_string(),
+                    count: 140,
+                }],
+                top_model: Some("claude-sonnet-4-6".to_string()),
+                model_distribution: vec![LocalModelUsage {
+                    model: "claude-sonnet-4-6".to_string(),
+                    sessions: 9,
+                    cost_usd: 44.20,
+                }],
+                top_projects: vec![LocalProjectCost {
+                    project: "utensils/scriber".to_string(),
+                    sessions: 9,
+                    cost_usd: 44.20,
+                    worktree_count: 0,
+                    providers: vec!["cursor".to_string()],
                 }],
                 daily: daily.clone(),
             },
         ],
-        total_today_cost_usd: 42.15,
-        total_week_cost_usd: 312.40,
-        total_month_cost_usd: 1_240.80,
-        total_projected_month_cost_usd: Some(2_850.0),
-        total_today_sessions: 4,
-        total_month_input_tokens: 115_000_000,
-        total_month_output_tokens: 30_000_000,
+        total_today_cost_usd: 54.70,
+        total_week_cost_usd: 395.00,
+        total_month_cost_usd: 1_452.10,
+        total_projected_month_cost_usd: Some(3_350.0),
+        total_today_sessions: 8,
+        total_month_input_tokens: 136_700_000,
+        total_month_output_tokens: 33_600_000,
+        total_month_cache_read_tokens: 2_675_500_000,
+        total_month_cache_creation_tokens: 122_000_000,
+        median_turn_duration_ms: Some(25_000.0),
+        total_files_modified: 316,
+        total_prs: 36,
+        top_tools: vec![
+            LocalToolUsage {
+                tool: "shell".to_string(),
+                count: 1_980,
+            },
+            LocalToolUsage {
+                tool: "read".to_string(),
+                count: 1_470,
+            },
+            LocalToolUsage {
+                tool: "edit".to_string(),
+                count: 1_480,
+            },
+        ],
+        top_projects: vec![
+            LocalProjectCost {
+                project: "jamesbrink/burnrate".to_string(),
+                sessions: 44,
+                cost_usd: 942.60,
+                worktree_count: 3,
+                providers: vec![
+                    "antigravity".to_string(),
+                    "claude".to_string(),
+                    "codex".to_string(),
+                ],
+            },
+            LocalProjectCost {
+                project: "utensils/scriber".to_string(),
+                sessions: 9,
+                cost_usd: 44.20,
+                worktree_count: 0,
+                providers: vec!["cursor".to_string()],
+            },
+        ],
         combined_daily: daily,
         generated_at: Utc::now(),
     }
@@ -1112,7 +1270,7 @@ fn account_detail_view_has_no_overlaps_or_overflow() {
     let settings = AppSettings::default();
 
     for (width, dark) in [(1040.0, true), (1040.0, false), (680.0, true)] {
-        // Errored Claude account with full raw error + claudex local insights
+        // Errored Claude account with full raw error + scriber local insights
         let claude_acc = &accounts[1];
         let claude_snap = &snapshots[1];
         let tag = format!("detail-claude-{width}-dark={dark}");
@@ -1136,16 +1294,18 @@ fn account_detail_view_has_no_overlaps_or_overflow() {
             txt.contains("Error Diagnostics")
                 && txt.contains("invalid_grant")
                 && txt.contains("Local Usage Insights")
+                && txt.contains("Prompt Cache")
+                && txt.contains("Median Turn (p50)")
                 && txt.contains("Top Models")
                 && txt.contains("Top Projects"),
-            "[{tag}] expected full error diagnostics & claudex insights on detail page, got:\n{txt}"
+            "[{tag}] expected full error diagnostics & scriber insights on detail page, got:\n{txt}"
         );
 
-        // Healthy multi-bucket Antigravity account
+        // Healthy multi-bucket Antigravity account (now backed by scriber 0.17 local insights!)
         let agy_acc = &accounts[4];
         let agy_snap = &snapshots[4];
         let agy_tag = format!("detail-antigravity-{width}-dark={dark}");
-        let agy_out = render_settled(width, 1200.0, dark, |ui, palette| {
+        let agy_out = render_settled(width, 1600.0, dark, |ui, palette| {
             let _ = account_detail_view::render_account_detail(
                 ui,
                 palette,
@@ -1160,17 +1320,31 @@ fn account_detail_view_has_no_overlaps_or_overflow() {
         });
         assert_no_overlapping_text(&agy_out, &agy_tag);
         assert_no_horizontal_overflow(&agy_out, width, &agy_tag);
+        let agy_txt = all_visible_text_joined(&agy_out);
+        assert!(
+            agy_txt.contains("Local Usage Insights") && agy_txt.contains("gemini-4-neon-high"),
+            "[{agy_tag}] expected scriber Antigravity local insights on detail page, got:\n{agy_txt}"
+        );
     }
 }
 
 #[test]
 fn insights_and_settings_views_have_no_overlaps_or_overflow() {
     let local_usage = sample_local_usage();
-    let insights_out = render_settled(1040.0, 1200.0, true, |ui, palette| {
+    let insights_out = render_settled(1040.0, 1600.0, true, |ui, palette| {
         let _ = insights_view::render_insights(ui, palette, true, Some(&local_usage), false);
     });
     assert_no_overlapping_text(&insights_out, "insights-view");
     assert_no_horizontal_overflow(&insights_out, 1040.0, "insights-view");
+    let insights_txt = all_visible_text_joined(&insights_out);
+    assert!(
+        insights_txt.contains("Prompt Cache")
+            && insights_txt.contains("Median Turn (p50)")
+            && insights_txt.contains("Top Projects Across Harnesses")
+            && insights_txt.contains("Antigravity")
+            && insights_txt.contains("Cursor"),
+        "expected scriber 0.17 highlights & 21-harness cards in insights view, got:\n{insights_txt}"
+    );
 
     let (accounts, _) = sample_accounts_and_snapshots();
     let settings = AppSettings::default();
@@ -1494,4 +1668,110 @@ fn stale_and_loading_states_never_falsely_report_healthy() {
         dash_pending_txt.contains("Not Fetched") && !dash_pending_txt.contains("All Healthy"),
         "Dashboard must show 'Not Fetched' instead of 'All Healthy' for unfetched account, got:\n{dash_pending_txt}"
     );
+}
+
+#[test]
+fn hud_expand_and_collapse_converge_instantly_without_oscillation() {
+    // Reproduces the exact failure mode where expanding a row with a disabled-accounts
+    // footer caused a frame-to-frame grow/shrink feedback loop when ScrollArea's
+    // max_height depended on ui.available_height().
+    let (mut accounts, snapshots) = sample_accounts_and_snapshots();
+    // Add 2 disabled accounts so the disabled footer is rendered.
+    for i in 0..2 {
+        let mut disabled = accounts[0].clone();
+        disabled.id = format!("disabled-{i}");
+        disabled.label = format!("Disabled {i}");
+        disabled.enabled = false;
+        accounts.push(disabled);
+    }
+    let local_usage = sample_local_usage();
+    let fetching = HashSet::new();
+
+    for max_hud_height in [740.0_f32, 520.0_f32] {
+        let ctx = egui::Context::default();
+        let palette = Palette::dark();
+        theme::apply_theme(&ctx, palette);
+
+        let run_frame = |viewport_h: f32, expanded: &mut Option<String>| -> f32 {
+            let mut measured = 0.0_f32;
+            let input = RawInput {
+                screen_rect: Some(Rect::from_min_size(
+                    Pos2::ZERO,
+                    Vec2::new(hud::HUD_WIDTH, viewport_h),
+                )),
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                egui::CentralPanel::default()
+                    .frame(Frame::NONE)
+                    .show(ui, |ui| {
+                        let (_, h) = hud::render_hud_with_height(
+                            ui,
+                            palette,
+                            None,
+                            &accounts,
+                            &snapshots,
+                            Some(&local_usage),
+                            None,
+                            false,
+                            &fetching,
+                            expanded,
+                            max_hud_height,
+                        );
+                        measured = h;
+                    });
+            });
+            output.textures_delta.clear();
+            measured
+        };
+
+        // 1. Settle collapsed HUD
+        let mut expanded: Option<String> = None;
+        let mut vp_h = 400.0;
+        for _ in 0..4 {
+            vp_h = run_frame(vp_h, &mut expanded);
+        }
+        let collapsed_h = vp_h;
+
+        // 2. Expand Claude Code while viewport is still at `collapsed_h` (simulating OS resize lag)
+        expanded = Some(snapshots[0].account_id.clone());
+        let mut expand_heights = Vec::new();
+        for _ in 0..10 {
+            let next_h = run_frame(vp_h, &mut expanded);
+            expand_heights.push(next_h);
+            vp_h = next_h;
+        }
+        let settled_expanded = *expand_heights.last().unwrap();
+        assert!(
+            settled_expanded >= collapsed_h,
+            "expanded HUD ({settled_expanded}) should be >= collapsed ({collapsed_h}) for max={max_hud_height}"
+        );
+        assert!(
+            settled_expanded <= max_hud_height + 0.5,
+            "expanded HUD ({settled_expanded}) exceeded max_hud_height ({max_hud_height})"
+        );
+        // Must converge by frame 2 and NEVER oscillate or drift across frames 2..10.
+        for (idx, &h) in expand_heights.iter().enumerate().skip(1) {
+            assert!(
+                (h - settled_expanded).abs() <= 0.5,
+                "HUD height oscillated/drifted on expand frame {idx} (max={max_hud_height}): history={expand_heights:?}"
+            );
+        }
+
+        // 3. Collapse back while viewport is still at `settled_expanded`
+        expanded = None;
+        let mut collapse_heights = Vec::new();
+        for _ in 0..10 {
+            let next_h = run_frame(vp_h, &mut expanded);
+            collapse_heights.push(next_h);
+            vp_h = next_h;
+        }
+        let settled_collapsed = *collapse_heights.last().unwrap();
+        for (idx, &h) in collapse_heights.iter().enumerate().skip(1) {
+            assert!(
+                (h - settled_collapsed).abs() <= 0.5,
+                "HUD height oscillated/drifted on collapse frame {idx} (max={max_hud_height}): history={collapse_heights:?}"
+            );
+        }
+    }
 }

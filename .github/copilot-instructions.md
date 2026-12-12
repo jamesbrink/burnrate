@@ -1,6 +1,6 @@
 # Copilot review instructions
 
-Burnrate is a native **pure-Rust egui** (`eframe 0.38` + `egui 0.38` + `wgpu`) desktop and menu-bar monitor for 18 AI coding harnesses, direct APIs, cloud billing, and `claudex 0.16` local session insights. All application code lives in `src/` (there is no Tauri, Node.js, or `src-ui/` frontend). See `AGENTS.md` for the full architecture map.
+Burnrate is a native **pure-Rust egui** (`eframe 0.38` + `egui 0.38` + `wgpu`) desktop and menu-bar monitor for 18 AI coding harnesses, direct APIs, cloud billing, and `scriber 0.17` local session insights across 21 harnesses. All application code lives in `src/` (there is no Tauri, Node.js, or `src-ui/` frontend). See `AGENTS.md` for the full architecture map.
 
 When reviewing a pull request, prioritize the following.
 
@@ -8,7 +8,7 @@ When reviewing a pull request, prioritize the following.
 
 - Flag any secret (API key, OAuth token, credential) written to a tracked file, log, error message, or snapshot. Secrets belong in the OS keyring (default) or, only when explicitly selected, an account's plaintext field.
 - `AccountView` must never expose a raw secret — it reports `has_secret` instead.
-- SQLite persistence (`src/storage.rs`, WAL + `0600` file / `0700` dir permissions on Unix) must migrate cleanly from prior schema versions and keep `rusqlite = "=0.39.0"` aligned with `claudex 0.16`.
+- SQLite persistence (`src/storage.rs`, WAL + `0600` file / `0700` dir permissions on Unix) must migrate cleanly from prior schema versions and keep `rusqlite = "=0.39.0"` aligned with `scriber 0.17`.
 
 ## AWS cost safety & network
 

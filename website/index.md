@@ -45,7 +45,7 @@ features:
   - icon: 📊
     title: Cross-harness Local Insights
     details:
-      Indexes all 11 local coding agent session sources for today, 7-day, month-to-date, and projected API-equivalent burn with interactive 14-day charts, top models, and top projects.
+      Powered by scriber 0.17 across 21 local coding-agent harnesses — interactive 14-day burn charts, prompt-cache hit rates, median p50 turn duration, canonical git worktree rollups, and cross-harness tool capabilities.
 ---
 
 <span class="br-kicker">Zero-config auto-discovery · 18 providers</span>
@@ -116,7 +116,7 @@ _The full Dashboard: drag-reorderable provider cards, live KPI strip, category f
   <div class="br-gallery-card">
     <img src="/screenshots/insights.png" alt="Burnrate Local Insights showing 14-day combined daily burn chart, top models, and top projects" />
     <div class="caption">
-      <strong>Local Insights</strong> — 14-day interactive daily spend chart, token totals, top models, and top projects across all 11 local coding agent sources.
+      <strong>Local Insights</strong> — 14-day interactive daily spend chart, prompt-cache hit rate, median p50 turn latency, canonical git worktree project rollups, and top models across 21 local coding-agent harnesses via scriber 0.17.
     </div>
   </div>
   <div class="br-gallery-card">

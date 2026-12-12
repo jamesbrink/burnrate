@@ -34,7 +34,9 @@ pub(crate) fn run(args: &[String]) -> i32 {
             eprintln!(
                 "  snapshot    load, then fetch scheduled snapshots (AWS ManualOnly stays safe!)"
             );
-            eprintln!("  insights    collect claudex 0.16 local usage across all local harnesses");
+            eprintln!(
+                "  insights    collect scriber 0.17 local usage across all 21 local harnesses"
+            );
             eprintln!("  aws-budget  report this month's Cost Explorer API call count and cap");
             2
         }
@@ -56,6 +58,8 @@ fn env_report() -> i32 {
         "CLAUDE_CONFIG_DIR",
         "CODEX_HOME",
         "BURNRATE_CONFIG_DIR",
+        "SCRIBER_DIR",
+        "SCRIBER_COPILOT_DIR",
         "CLAUDEX_DIR",
         "HERMES_HOME",
     ]

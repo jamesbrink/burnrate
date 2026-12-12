@@ -69,7 +69,7 @@ pub(crate) fn ideal_hud_height(
             }
             if local_usage
                 .filter(|r| r.available)
-                .is_some_and(|r| r.providers.iter().any(|p| p.provider == exp.provider))
+                .is_some_and(|r| r.providers.iter().any(|p| p.provider == Some(exp.provider)))
             {
                 extra += 24.0;
                 if snapshots
@@ -122,6 +122,7 @@ pub(crate) fn render_hud(
         busy,
         fetching_accounts,
         expanded_id,
+        740.0,
     )
     .0
 }
@@ -138,16 +139,21 @@ pub(crate) fn render_hud_with_height(
     busy: bool,
     fetching_accounts: &HashSet<String>,
     expanded_id: &mut Option<String>,
+    max_hud_height: f32,
 ) -> (Option<HudAction>, f32) {
     let mut action: Option<HudAction> = None;
+    let mut natural_height = 240.0_f32;
+    let outer_margin_v = 9.0_f32;
+    let outer_stroke_v = 2.0_f32;
 
-    let frame_resp = Frame::NONE
+    let _frame_resp = Frame::NONE
         .fill(palette.bg_root)
         .stroke(Stroke::new(1.0, palette.border_strong))
         .corner_radius(CornerRadius::same(13))
-        .inner_margin(Margin::symmetric(10, 9))
+        .inner_margin(Margin::symmetric(10, outer_margin_v as i8))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
+            let content_top = ui.cursor().top();
 
             // 1. Compact Header Row (visual left-to-right: Burnrate [status] ... [Refresh] [Open] [×])
             let (left_action, right_action) = Sides::new().shrink_left().show(
@@ -309,10 +315,18 @@ pub(crate) fn render_hud_with_height(
             }
             let disabled_count = accounts.iter().filter(|a| !a.enabled).count();
 
-            // 3. Account Rows inside a single unified macOS list card (ScrollArea only engages if > screen height)
-            let scroll_max =
-                (ui.available_height() - if disabled_count > 0 { 26.0 } else { 0.0 }).max(100.0);
-            ScrollArea::vertical()
+            // 3. Account Rows inside a single unified macOS list card.
+            // Crucially, compute `scroll_max` solely from the fixed screen ceiling
+            // `max_hud_height` (NEVER from `ui.available_height()`), and measure the
+            // natural height from `scroll_out.content_size.y`. That guarantees a
+            // single-step fixed-point height with zero viewport resize oscillation.
+            let max_hud_height = max_hud_height.max(240.0);
+            let list_top = ui.cursor().top();
+            let chrome_above = (list_top - content_top).max(0.0) + outer_margin_v;
+            let footer_reserve =
+                if disabled_count > 0 { 42.0 } else { 0.0 } + outer_margin_v + outer_stroke_v;
+            let scroll_max = (max_hud_height - chrome_above - footer_reserve).max(120.0);
+            let scroll_out = ScrollArea::vertical()
                 .max_height(scroll_max)
                 .auto_shrink([false, true])
                 .show(ui, |ui| {
@@ -386,7 +400,7 @@ pub(crate) fn render_hud_with_height(
 
                                 let account = accounts.iter().find(|a| a.id == snap.account_id);
                                 let local = local_usage.filter(|r| r.available).and_then(|r| {
-                                    r.providers.iter().find(|p| p.provider == snap.provider)
+                                    r.providers.iter().find(|p| p.provider == Some(snap.provider))
                                 });
                                 let multi_account =
                                     provider_counts.get(&snap.provider).copied().unwrap_or(0) > 1;
@@ -409,6 +423,7 @@ pub(crate) fn render_hud_with_height(
                 });
 
             // 4. Compact Disabled Accounts Footer (only if any accounts are disabled)
+            let footer_start = ui.cursor().top();
             if disabled_count > 0 {
                 ui.add_space(6.0);
                 Sides::new().shrink_left().show(
@@ -430,9 +445,18 @@ pub(crate) fn render_hud_with_height(
                     },
                 );
             }
+            let footer_h = if disabled_count > 0 {
+                (ui.cursor().top() - footer_start).max(0.0)
+            } else {
+                0.0
+            };
+            let list_h = scroll_out.content_size.y.min(scroll_max);
+            natural_height = (chrome_above + list_h + footer_h + outer_margin_v + outer_stroke_v)
+                .ceil()
+                .clamp(140.0, max_hud_height);
         });
 
-    (action, frame_resp.response.rect.height())
+    (action, natural_height)
 }
 
 #[allow(clippy::too_many_arguments)]

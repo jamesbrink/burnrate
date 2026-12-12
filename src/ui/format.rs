@@ -45,6 +45,31 @@ pub(crate) fn format_tokens(tokens: i64) -> String {
     }
 }
 
+pub(crate) fn format_duration_ms(ms: f64) -> String {
+    if !ms.is_finite() || ms <= 0.0 {
+        return "—".to_string();
+    }
+    let total_secs = (ms / 1000.0).round() as u64;
+    if total_secs == 0 {
+        return "<1s".to_string();
+    }
+    if total_secs < 60 {
+        format!("{total_secs}s")
+    } else if total_secs < 3_600 {
+        let m = total_secs / 60;
+        let s = total_secs % 60;
+        if s == 0 {
+            format!("{m}m")
+        } else {
+            format!("{m}m {s}s")
+        }
+    } else {
+        let h = total_secs / 3_600;
+        let m = (total_secs % 3_600) / 60;
+        format!("{h}h {m}m")
+    }
+}
+
 /// Returns `true` when a `USD` bucket represents a remaining credit balance
 /// rather than cumulative spend (e.g. Nous subscription credits: `used = 0`,
 /// `remaining = Some(80)`, `limit = Some(100)`).

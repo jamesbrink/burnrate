@@ -59,6 +59,42 @@ pub(crate) fn provider_badge(ui: &mut Ui, provider: ProviderKind, compact: bool)
     super::provider_icons::paint_provider_badge(ui, provider, rect, radius);
 }
 
+/// Matching rounded-square monogram badge for additional scriber-indexed harnesses
+/// (e.g. Cursor, Goose, Zed, Kilo Code, Factory Droid, Kiro, Mistral Vibe, Crush, OpenHands).
+pub(crate) fn monogram_badge(ui: &mut Ui, short_code: &str, accent: Color32, compact: bool) {
+    let dim = if compact { 26.0 } else { 32.0 };
+    let (rect, _) = ui.allocate_exact_size(Vec2::splat(dim), Sense::hover());
+    let radius = CornerRadius::same(if compact { 7 } else { 9 });
+    let is_dark = ui.visuals().dark_mode;
+    let bg = Color32::from_rgba_unmultiplied(
+        accent.r(),
+        accent.g(),
+        accent.b(),
+        if is_dark { 28 } else { 20 },
+    );
+    let border = Color32::from_rgba_unmultiplied(
+        accent.r(),
+        accent.g(),
+        accent.b(),
+        if is_dark { 72 } else { 64 },
+    );
+    let painter = ui.painter();
+    painter.rect_filled(rect, radius, bg);
+    painter.rect_stroke(
+        rect,
+        radius,
+        Stroke::new(1.0, border),
+        egui::StrokeKind::Inside,
+    );
+    painter.text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        short_code,
+        FontId::proportional((dim * 0.34).max(9.0)),
+        accent,
+    );
+}
+
 /// Intuitive 2×3 dot drag handle (`⋮⋮`) with Grab / Grabbing cursor feedback.
 pub(crate) fn drag_grip_handle(
     ui: &mut Ui,

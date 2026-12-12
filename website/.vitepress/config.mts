@@ -1,11 +1,12 @@
 import { defineConfig } from "vitepress";
 
 const SITE_URL = "https://jamesbrink.online/burnrate/";
+const CURRENT_YEAR = new Date().getFullYear();
 
 export default defineConfig({
   title: "Burnrate",
   description:
-    "Pure-Rust egui menu-bar usage monitor for 18 AI coding harnesses, direct APIs, AWS Cost Explorer, and claudex local session insights.",
+    "Pure-Rust egui menu-bar usage monitor for 18 AI coding harnesses, direct APIs, AWS Cost Explorer, and scriber local session insights across 21 harnesses.",
   base: "/burnrate/",
   lang: "en-US",
   cleanUrls: true,
@@ -88,7 +89,7 @@ export default defineConfig({
 
     footer: {
       message: "Released under the MIT License.",
-      copyright: "Copyright © 2025-present James Brink",
+      copyright: `Copyright © 2025–<span data-current-year>${CURRENT_YEAR}</span> James Brink`,
     },
   },
 });

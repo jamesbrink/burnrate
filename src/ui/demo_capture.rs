@@ -17,8 +17,9 @@ use egui::{
 
 use crate::models::{
     AccountView, AppSettings, AwsApiUsageStats, LocalDailyUsage, LocalModelUsage, LocalProjectCost,
-    LocalUsageReport, ProviderKind, ProviderLocalUsage, RefreshPolicy, SecretStorageMode,
-    SnapshotStatus, SubscriptionPlan, SubscriptionSnapshot, UsageBucketSnapshot, UsageSnapshot,
+    LocalToolUsage, LocalUsageReport, ProviderKind, ProviderLocalUsage, RefreshPolicy,
+    SecretStorageMode, SnapshotStatus, SubscriptionPlan, SubscriptionSnapshot, UsageBucketSnapshot,
+    UsageSnapshot,
 };
 
 use super::{
@@ -202,6 +203,7 @@ impl eframe::App for DemoCaptureApp {
                     false,
                     &fetching,
                     &mut self.expanded_id,
+                    740.0,
                 );
                 let snapped = frame_h.ceil().clamp(240.0, 740.0);
                 if (snapped - self.hud_height).abs() > 1.5 && self.settle_frames < 4 {
@@ -696,7 +698,9 @@ fn demo_data() -> (
         message: None,
         providers: vec![
             ProviderLocalUsage {
-                provider: ProviderKind::ClaudeCode,
+                provider: Some(ProviderKind::ClaudeCode),
+                source_id: "claude-code".to_string(),
+                display_name: "Claude Code".to_string(),
                 today_cost_usd: 16.40,
                 today_sessions: 4,
                 week_cost_usd: 158.20,
@@ -704,6 +708,25 @@ fn demo_data() -> (
                 projected_month_cost_usd: Some(980.0),
                 month_input_tokens: 48_200_000,
                 month_output_tokens: 11_400_000,
+                month_cache_read_tokens: 1_280_000_000,
+                month_cache_creation_tokens: 96_000_000,
+                median_turn_duration_ms: Some(24_000.0),
+                files_modified_count: 186,
+                pr_count: 24,
+                top_tools: vec![
+                    LocalToolUsage {
+                        tool: "shell".to_string(),
+                        count: 1_420,
+                    },
+                    LocalToolUsage {
+                        tool: "read".to_string(),
+                        count: 1_190,
+                    },
+                    LocalToolUsage {
+                        tool: "edit".to_string(),
+                        count: 740,
+                    },
+                ],
                 top_model: Some("claude-opus-4-6".to_string()),
                 model_distribution: vec![
                     LocalModelUsage {
@@ -719,20 +742,26 @@ fn demo_data() -> (
                 ],
                 top_projects: vec![
                     LocalProjectCost {
-                        project: "~/Projects/burnrate".to_string(),
+                        project: "jamesbrink/burnrate".to_string(),
                         sessions: 24,
                         cost_usd: 248.10,
+                        worktree_count: 2,
+                        providers: vec!["claude".to_string()],
                     },
                     LocalProjectCost {
-                        project: "~/Projects/api-gateway".to_string(),
+                        project: "utensils/scriber".to_string(),
                         sessions: 14,
                         cost_usd: 164.50,
+                        worktree_count: 1,
+                        providers: vec!["claude".to_string()],
                     },
                 ],
                 daily: combined_daily.clone(),
             },
             ProviderLocalUsage {
-                provider: ProviderKind::Codex,
+                provider: Some(ProviderKind::Codex),
+                source_id: "codex".to_string(),
+                display_name: "Codex".to_string(),
                 today_cost_usd: 11.00,
                 today_sessions: 3,
                 week_cost_usd: 94.60,
@@ -740,6 +769,21 @@ fn demo_data() -> (
                 projected_month_cost_usd: Some(540.0),
                 month_input_tokens: 31_000_000,
                 month_output_tokens: 7_800_000,
+                month_cache_read_tokens: 610_000_000,
+                month_cache_creation_tokens: 0,
+                median_turn_duration_ms: Some(19_000.0),
+                files_modified_count: 112,
+                pr_count: 14,
+                top_tools: vec![
+                    LocalToolUsage {
+                        tool: "shell".to_string(),
+                        count: 880,
+                    },
+                    LocalToolUsage {
+                        tool: "edit".to_string(),
+                        count: 510,
+                    },
+                ],
                 top_model: Some("gpt-5.4-codex".to_string()),
                 model_distribution: vec![LocalModelUsage {
                     model: "gpt-5.4-codex".to_string(),
@@ -747,20 +791,110 @@ fn demo_data() -> (
                     cost_usd: 228.90,
                 }],
                 top_projects: vec![LocalProjectCost {
-                    project: "~/Projects/burnrate".to_string(),
+                    project: "jamesbrink/burnrate".to_string(),
                     sessions: 19,
                     cost_usd: 156.40,
+                    worktree_count: 1,
+                    providers: vec!["codex".to_string()],
+                }],
+                daily: combined_daily.clone(),
+            },
+            ProviderLocalUsage {
+                provider: Some(ProviderKind::Antigravity),
+                source_id: "antigravity".to_string(),
+                display_name: "Antigravity".to_string(),
+                today_cost_usd: 6.80,
+                today_sessions: 2,
+                week_cost_usd: 46.20,
+                month_cost_usd: 124.50,
+                projected_month_cost_usd: Some(295.0),
+                month_input_tokens: 14_200_000,
+                month_output_tokens: 2_600_000,
+                month_cache_read_tokens: 380_000_000,
+                month_cache_creation_tokens: 0,
+                median_turn_duration_ms: Some(28_000.0),
+                files_modified_count: 64,
+                pr_count: 8,
+                top_tools: vec![
+                    LocalToolUsage {
+                        tool: "read".to_string(),
+                        count: 520,
+                    },
+                    LocalToolUsage {
+                        tool: "edit".to_string(),
+                        count: 340,
+                    },
+                ],
+                top_model: Some("gemini-4-neon-high".to_string()),
+                model_distribution: vec![LocalModelUsage {
+                    model: "gemini-4-neon-high".to_string(),
+                    sessions: 18,
+                    cost_usd: 124.50,
+                }],
+                top_projects: vec![LocalProjectCost {
+                    project: "jamesbrink/burnrate".to_string(),
+                    sessions: 12,
+                    cost_usd: 94.20,
+                    worktree_count: 0,
+                    providers: vec!["antigravity".to_string()],
                 }],
                 daily: combined_daily.clone(),
             },
         ],
-        total_today_cost_usd: 27.40,
-        total_week_cost_usd: 269.80,
-        total_month_cost_usd: 676.30,
-        total_projected_month_cost_usd: Some(1_610.0),
-        total_today_sessions: 7,
-        total_month_input_tokens: 84_600_000,
-        total_month_output_tokens: 20_900_000,
+        total_today_cost_usd: 34.20,
+        total_week_cost_usd: 299.00,
+        total_month_cost_usd: 766.00,
+        total_projected_month_cost_usd: Some(1_815.0),
+        total_today_sessions: 9,
+        total_month_input_tokens: 93_400_000,
+        total_month_output_tokens: 21_800_000,
+        total_month_cache_read_tokens: 2_270_000_000,
+        total_month_cache_creation_tokens: 96_000_000,
+        median_turn_duration_ms: Some(24_000.0),
+        total_files_modified: 362,
+        total_prs: 46,
+        top_tools: vec![
+            LocalToolUsage {
+                tool: "shell".to_string(),
+                count: 2_300,
+            },
+            LocalToolUsage {
+                tool: "read".to_string(),
+                count: 1_710,
+            },
+            LocalToolUsage {
+                tool: "edit".to_string(),
+                count: 1_590,
+            },
+            LocalToolUsage {
+                tool: "search".to_string(),
+                count: 920,
+            },
+            LocalToolUsage {
+                tool: "mcp".to_string(),
+                count: 410,
+            },
+        ],
+        top_projects: vec![
+            LocalProjectCost {
+                project: "jamesbrink/burnrate".to_string(),
+                sessions: 55,
+                cost_usd: 498.70,
+                worktree_count: 3,
+                providers: vec![
+                    "antigravity".to_string(),
+                    "claude".to_string(),
+                    "codex".to_string(),
+                ],
+            },
+            LocalProjectCost {
+                project: "utensils/scriber".to_string(),
+                sessions: 14,
+                cost_usd: 164.50,
+                worktree_count: 1,
+                providers: vec!["claude".to_string()],
+            },
+        ],
         combined_daily,
         generated_at: now,
     };

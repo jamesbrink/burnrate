@@ -8,8 +8,8 @@
 Burnrate is a native **pure-Rust egui** (`eframe 0.38` + `egui 0.38` + `wgpu`)
 desktop and system-tray usage monitor for macOS and Linux. It tracks live
 quotas, credits, and spend across modern AI coding harnesses, direct APIs, and
-cloud billing, paired with `claudex 0.16`-powered local usage insights across
-all 11 local agent session sources.
+cloud billing, paired with `scriber 0.17`-powered local usage insights across
+all 21 local agent session sources.
 
 ## Architecture
 
@@ -43,12 +43,15 @@ independent VitePress documentation site).
 - `state.rs` — `AppState` async controller (zero GUI coupling). Coordinates
   account CRUD, auto-detection, parallel snapshot fan-out, per-account forced
   fetch, interactive login/device-auth orchestration, desktop notification
-  evaluation, and detached `claudex` insights collection.
-- `insights.rs` — `claudex 0.16` local usage analytics across all 11 local
-  session sources (`Claude`, `Codex`, `Copilot` + `CopilotVscode`, `Gemini`,
-  `Pi`, `Omp`, `OpenCode`, `Cline`, `Roo`, `OpenClaw`), producing aggregate KPIs,
-  a combined 14-day daily series, per-provider timelines, model distributions,
-  and top projects. Local history is strictly provider-level (never per-account).
+  evaluation, and detached `scriber` insights collection.
+- `insights.rs` — `scriber 0.17` local usage analytics across all 21 local
+  session sources (`Claude`, `Codex`, `Antigravity`, `Copilot` + `CopilotVscode`,
+  `Gemini`, `Pi`, `Omp`, `OpenCode`, `Cline`, `Roo`, `OpenClaw`, plus `Cursor`,
+  `Goose`, `Zed`, `Kilo`, `Droid`, `Kiro`, `Vibe`, `Crush`, `OpenHands`),
+  producing aggregate KPIs, prompt-cache hit rate, outlier-resistant `p50` turn
+  duration, canonical git-first worktree project rollups, normalized tool
+  capabilities, a combined 14-day daily series, per-provider timelines, and
+  model distributions. Local history is strictly provider-level (never per-account).
 - `tray.rs` — Native system tray (`tray-icon 0.28` + `muda 0.22`; uses pure-Rust
   `ksni` on Linux so no GTK3 dep is needed), live menu-bar status title
   (`IconOnly`, `StatusBadge`, `WorstQuota`), macOS Dock/Accessory activation
@@ -72,14 +75,14 @@ independent VitePress documentation site).
   and `CLAUDE_CODE_OAUTH_TOKEN`.
 - `codex.rs` — Codex app-server JSON stdio + HTTP override + JWT email decode.
 - `copilot.rs` — GitHub Copilot monthly premium requests via GitHub billing API
-  or claudex local estimate fallback.
+  or scriber local estimate fallback.
 - `nous.rs` — Read-only Nous Portal credit balances from Hermes auth files.
 - `openrouter.rs`, `runpod.rs`, `deepseek.rs`, `anthropic_api.rs`, `openai_api.rs` —
   Direct API balance/cost providers with keyring storage and optional env-var discovery.
 - `aws.rs` — AWS Cost Explorer MTD spend, local `SERVICE` category derivation,
   `~/.aws/config` & `~/.aws/credentials` profile discovery, request estimator,
   and exact billable page counting.
-- `local_harness.rs` — Auto-detection and claudex-backed MTD/7d/today/projected
+- `local_harness.rs` — Auto-detection and scriber-backed MTD/7d/today/projected
   budget cards for Gemini CLI, Pi, OMP, OpenCode, Cline, Roo Code, and OpenClaw.
 - `login.rs` — Interactive CLI sign-in for Claude Code (browser + code paste),
   Codex (browser + `--device-auth` device token flow), and Antigravity (`agy login`),
@@ -107,7 +110,7 @@ independent VitePress documentation site).
 - `dashboard.rs` — Main Dashboard with conditional KPI strip, category/status
   filters with counts, search, deterministic row-major 2-column drag-reorderable
   quota cards, and safe per-account AWS Fetch controls.
-- `account_detail_view.rs` — Dedicated per-account detail & `claudex` insights
+- `account_detail_view.rs` — Dedicated per-account detail & `scriber` insights
   page with dynamic breadcrumbs, full error diagnostics, and configuration summary.
 - `insights_view.rs` — Cross-harness Local Insights dashboard & daily bar chart.
 - `accounts_view.rs` — Drag-reorderable accounts list with inline usage bars &
@@ -128,7 +131,8 @@ independent VitePress documentation site).
   request cap (default 60 requests = `$0.60`/mo). Global "Refresh" never polls
   billable AWS accounts; only an explicit single-account Fetch or an opted-in
   schedule does.
-- **`claudex` / `rusqlite` lockstep**: `claudex 0.16` pins `rusqlite 0.39`; keep
+- **HUD resize stability**: `hud.rs` computes `ScrollArea::max_height` solely from the fixed screen ceiling (`max_hud_height`) and measures natural height from `scroll_out.content_size.y` — never from `ui.available_height()` — so expand/collapse converges in one step with zero resize oscillation (guarded by `layout_tests::hud_expand_and_collapse_converge_instantly_without_oscillation`).
+- **`scriber` / `rusqlite` lockstep**: `scriber 0.17` pins `rusqlite 0.39`; keep
   `rusqlite = "=0.39.0"` aligned to prevent `libsqlite3-sys` link conflicts.
 - **Credential env stripping**: Spawned provider CLIs strip `CREDENTIAL_ENV_OVERRIDES`
   so inherited agent tokens never hijack CLI auth status or sign-in flows.

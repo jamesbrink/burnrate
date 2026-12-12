@@ -1,8 +1,10 @@
-//! Local Insights view powered by `claudex 0.16` across all 11+ local harnesses.
+//! Local Insights view powered by `scriber 0.17` across all 21 local coding-agent harnesses.
 
-use egui::{RichText, ScrollArea, Ui, Vec2, containers::Sides};
+use egui::{
+    Color32, CornerRadius, Frame, Margin, RichText, ScrollArea, Stroke, Ui, Vec2, containers::Sides,
+};
 
-use crate::models::{LocalUsageReport, ProviderLocalUsage};
+use crate::models::{LocalProjectCost, LocalToolUsage, LocalUsageReport, ProviderLocalUsage};
 
 use super::{
     format,
@@ -37,7 +39,7 @@ pub(crate) fn render_insights(
                 );
                 ui.label(
                     RichText::new(
-                        "claudex analytics across Claude Code, Codex, Copilot, Gemini CLI, Pi, OMP, OpenCode, Cline, Roo Code & OpenClaw",
+                        "scriber analytics across 21 local coding-agent harnesses (~/.scriber/index.db)",
                     )
                     .size(12.0)
                     .color(palette.fg_soft),
@@ -68,7 +70,7 @@ pub(crate) fn render_insights(
             ui.set_width(ui.available_width());
             ui.label(
                 RichText::new(
-                    "Local insights are disabled. Enable them above to index local CLI session logs via ~/.claudex/index.db.",
+                    "Local insights are disabled. Enable them above to index local CLI session logs via ~/.scriber/index.db.",
                 )
                 .color(palette.fg_soft),
             );
@@ -81,7 +83,7 @@ pub(crate) fn render_insights(
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
                 ui.spinner();
-                ui.label("Indexing local session history via claudex…");
+                ui.label("Indexing local session history via scriber…");
             });
         });
         return action;
@@ -108,11 +110,20 @@ pub(crate) fn render_insights(
             .total_projected_month_cost_usd
             .map(format::format_usd)
             .unwrap_or_else(|| "—".to_string());
-        let tokens_str = format!(
-            "{} in / {} out",
-            format::format_tokens(report.total_month_input_tokens),
-            format::format_tokens(report.total_month_output_tokens)
-        );
+        let tokens_str = if let Some(hit) = report.cache_hit_rate_pct() {
+            format!(
+                "{} in · {} out · {:.0}% cache hit",
+                format::format_tokens(report.total_month_input_tokens),
+                format::format_tokens(report.total_month_output_tokens),
+                hit
+            )
+        } else {
+            format!(
+                "{} in / {} out",
+                format::format_tokens(report.total_month_input_tokens),
+                format::format_tokens(report.total_month_output_tokens)
+            )
+        };
         let today_sub = format!(
             "{} session{}",
             report.total_today_sessions,
@@ -165,9 +176,32 @@ pub(crate) fn render_insights(
             );
             ui.add_space(8.0);
             widgets::daily_bar_chart(ui, palette, &report.combined_daily, 138.0, palette.accent);
+
+            let has_highlights = report.cache_hit_rate_pct().is_some()
+                || report.median_turn_duration_ms.is_some()
+                || report.total_files_modified > 0
+                || report.total_prs > 0
+                || !report.top_tools.is_empty();
+            if has_highlights {
+                ui.add_space(10.0);
+                render_efficiency_strip(
+                    ui,
+                    palette,
+                    report.month_cache_summary().as_deref(),
+                    report.median_turn_duration_ms,
+                    report.total_files_modified,
+                    report.total_prs,
+                    &report.top_tools,
+                );
+            }
         });
 
         ui.add_space(12.0);
+
+        if report.providers.len() > 1 && !report.top_projects.is_empty() {
+            render_combined_projects_card(ui, palette, &report.top_projects);
+            ui.add_space(12.0);
+        }
 
         if report.providers.is_empty() {
             widgets::card_frame(palette).show(ui, |ui| {
@@ -195,7 +229,7 @@ pub(crate) fn render_insights(
 
         ui.label(
             RichText::new(
-                "Note: Local session transcripts are provider-level and span all accounts used on this machine.",
+                "Note: Local session transcripts are provider-level and span all accounts used on this machine. Custom model pricing overrides in ~/.scriber/config.json apply automatically.",
             )
             .size(11.0)
             .color(palette.fg_faint),
@@ -205,8 +239,247 @@ pub(crate) fn render_insights(
     action
 }
 
+trait CacheSummaryExt {
+    fn month_cache_summary(&self) -> Option<String>;
+}
+
+impl CacheSummaryExt for LocalUsageReport {
+    fn month_cache_summary(&self) -> Option<String> {
+        let hit = self.cache_hit_rate_pct()?;
+        Some(format!(
+            "{:.0}% hit ({} read)",
+            hit,
+            format::format_tokens(self.total_month_cache_read_tokens)
+        ))
+    }
+}
+
+pub(crate) fn render_efficiency_strip(
+    ui: &mut Ui,
+    palette: Palette,
+    cache_summary: Option<&str>,
+    median_turn_ms: Option<f64>,
+    files_modified: i64,
+    pr_count: i64,
+    top_tools: &[LocalToolUsage],
+) {
+    Frame::NONE
+        .fill(palette.bg_elevated)
+        .stroke(Stroke::new(1.0, palette.border_subtle))
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(Margin::symmetric(10, 7))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 6.0;
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 16.0;
+                    if let Some(cache) = cache_summary {
+                        stat_inline(ui, palette, "Prompt Cache", cache);
+                    }
+                    if let Some(p50) = median_turn_ms {
+                        stat_inline(
+                            ui,
+                            palette,
+                            "Median Turn (p50)",
+                            &format::format_duration_ms(p50),
+                        );
+                    }
+                    if files_modified > 0 {
+                        stat_inline(
+                            ui,
+                            palette,
+                            "Files Edited",
+                            &format::format_tokens(files_modified),
+                        );
+                    }
+                    if pr_count > 0 {
+                        stat_inline(ui, palette, "PRs Linked", &pr_count.to_string());
+                    }
+                });
+
+                if !top_tools.is_empty() {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        ui.label(
+                            RichText::new("Capabilities:")
+                                .size(11.0)
+                                .color(palette.fg_faint),
+                        );
+                        for tool in top_tools.iter().take(5) {
+                            Frame::NONE
+                                .fill(palette.bg_card)
+                                .stroke(Stroke::new(1.0, palette.border_subtle))
+                                .corner_radius(CornerRadius::same(5))
+                                .inner_margin(Margin::symmetric(6, 2))
+                                .show(ui, |ui| {
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "{} {}",
+                                            tool.tool,
+                                            format::format_tokens(tool.count)
+                                        ))
+                                        .size(10.5)
+                                        .color(palette.fg_soft),
+                                    );
+                                });
+                        }
+                    });
+                }
+            });
+        });
+}
+
+fn render_combined_projects_card(ui: &mut Ui, palette: Palette, projects: &[LocalProjectCost]) {
+    widgets::card_frame(palette).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = 6.0;
+            Sides::new().shrink_left().show(
+                ui,
+                |ui| {
+                    ui.label(
+                        RichText::new("Top Projects Across Harnesses")
+                            .size(14.0)
+                            .strong()
+                            .color(palette.fg),
+                    );
+                },
+                |ui| {
+                    ui.label(
+                        RichText::new("Canonical git repos · worktrees rolled up")
+                            .size(11.0)
+                            .color(palette.fg_faint),
+                    );
+                },
+            );
+            for p in projects {
+                let label = format_project_label(p);
+                let right = if p.providers.len() > 1 {
+                    format!(
+                        "{} · {} sess · {} harnesses",
+                        format::format_usd(p.cost_usd),
+                        p.sessions,
+                        p.providers.len()
+                    )
+                } else {
+                    format!("{} · {} sess", format::format_usd(p.cost_usd), p.sessions)
+                };
+                Sides::new().shrink_left().show(
+                    ui,
+                    |ui| {
+                        ui.add(
+                            egui::Label::new(RichText::new(label).size(12.0).color(palette.fg))
+                                .truncate(),
+                        );
+                    },
+                    |ui| {
+                        ui.label(RichText::new(right).size(11.5).color(palette.fg_soft));
+                    },
+                );
+            }
+        });
+    });
+}
+
+pub(crate) fn format_project_label(p: &LocalProjectCost) -> String {
+    if p.worktree_count > 0 {
+        format!("{} (+{} wt)", p.project, p.worktree_count)
+    } else {
+        p.project.clone()
+    }
+}
+
+fn extra_harness_accent(source_id: &str, is_dark: bool) -> (Color32, &'static str) {
+    match source_id {
+        "cursor" => (
+            if is_dark {
+                Color32::from_rgb(138, 180, 248)
+            } else {
+                Color32::from_rgb(37, 99, 235)
+            },
+            "CR",
+        ),
+        "goose" => (
+            if is_dark {
+                Color32::from_rgb(245, 169, 127)
+            } else {
+                Color32::from_rgb(194, 65, 12)
+            },
+            "GS",
+        ),
+        "zed" => (
+            if is_dark {
+                Color32::from_rgb(96, 165, 250)
+            } else {
+                Color32::from_rgb(29, 78, 216)
+            },
+            "ZD",
+        ),
+        "kilo" => (
+            if is_dark {
+                Color32::from_rgb(250, 204, 21)
+            } else {
+                Color32::from_rgb(161, 98, 7)
+            },
+            "KL",
+        ),
+        "droid" => (
+            if is_dark {
+                Color32::from_rgb(167, 139, 250)
+            } else {
+                Color32::from_rgb(109, 40, 217)
+            },
+            "DR",
+        ),
+        "kiro" => (
+            if is_dark {
+                Color32::from_rgb(192, 132, 252)
+            } else {
+                Color32::from_rgb(126, 34, 206)
+            },
+            "KR",
+        ),
+        "vibe" => (
+            if is_dark {
+                Color32::from_rgb(251, 146, 60)
+            } else {
+                Color32::from_rgb(234, 88, 12)
+            },
+            "VB",
+        ),
+        "crush" => (
+            if is_dark {
+                Color32::from_rgb(244, 114, 182)
+            } else {
+                Color32::from_rgb(190, 24, 93)
+            },
+            "CH",
+        ),
+        "openhands" => (
+            if is_dark {
+                Color32::from_rgb(52, 211, 153)
+            } else {
+                Color32::from_rgb(4, 120, 87)
+            },
+            "OH",
+        ),
+        _ => (
+            if is_dark {
+                Color32::from_rgb(148, 163, 184)
+            } else {
+                Color32::from_rgb(71, 85, 105)
+            },
+            "AI",
+        ),
+    }
+}
+
 fn render_provider_insights_card(ui: &mut Ui, palette: Palette, usage: &ProviderLocalUsage) {
-    let accent = provider_accent_for_theme(usage.provider, palette.is_dark);
+    let accent = match usage.provider {
+        Some(kind) => provider_accent_for_theme(kind, palette.is_dark),
+        None => extra_harness_accent(&usage.source_id, palette.is_dark).0,
+    };
     widgets::card_frame(palette).show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.vertical(|ui| {
@@ -217,11 +490,18 @@ fn render_provider_insights_card(ui: &mut Ui, palette: Palette, usage: &Provider
                 |ui| {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 10.0;
-                        widgets::provider_badge(ui, usage.provider, false);
+                        match usage.provider {
+                            Some(kind) => widgets::provider_badge(ui, kind, false),
+                            None => {
+                                let (_, code) =
+                                    extra_harness_accent(&usage.source_id, palette.is_dark);
+                                widgets::monogram_badge(ui, code, accent, false);
+                            }
+                        }
                         ui.vertical(|ui| {
                             ui.spacing_mut().item_spacing.y = 1.0;
                             ui.label(
-                                RichText::new(usage.provider.display_name())
+                                RichText::new(&usage.display_name)
                                     .size(14.5)
                                     .strong()
                                     .color(palette.fg),
@@ -274,6 +554,21 @@ fn render_provider_insights_card(ui: &mut Ui, palette: Palette, usage: &Provider
                         format::format_tokens(usage.month_output_tokens)
                     ),
                 );
+                if let Some(hit) = usage.cache_hit_rate_pct() {
+                    stat_inline(
+                        ui,
+                        palette,
+                        "Cache",
+                        &format!(
+                            "{:.0}% hit ({} read)",
+                            hit,
+                            format::format_tokens(usage.month_cache_read_tokens)
+                        ),
+                    );
+                }
+                if let Some(p50) = usage.median_turn_duration_ms {
+                    stat_inline(ui, palette, "p50 Turn", &format::format_duration_ms(p50));
+                }
             });
 
             if !usage.model_distribution.is_empty() || !usage.top_projects.is_empty() {
@@ -316,12 +611,13 @@ fn render_provider_insights_card(ui: &mut Ui, palette: Palette, usage: &Provider
                             .color(palette.fg_soft),
                     );
                     for p in &usage.top_projects {
+                        let label = format_project_label(p);
                         Sides::new().shrink_left().show(
                             &mut cols[1],
                             |ui| {
                                 ui.add(
                                     egui::Label::new(
-                                        RichText::new(&p.project).size(11.5).color(palette.fg),
+                                        RichText::new(label).size(11.5).color(palette.fg),
                                     )
                                     .truncate(),
                                 );

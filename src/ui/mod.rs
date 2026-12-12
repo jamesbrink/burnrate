@@ -1180,6 +1180,7 @@ impl BurnrateApp {
                 self.busy_dashboard,
                 &self.fetching_accounts,
                 &mut self.hud_expanded_id,
+                self.hud_max_height,
             );
             if let Some(act) = act {
                 pending_hud_action = Some(act);
@@ -1189,11 +1190,14 @@ impl BurnrateApp {
             }
         });
 
-        // Snap viewport height tightly to the painted rounded card so there is zero
-        // transparent slack or floating shadow gap below the HUD.
-        if self.hud_expanded_id == prev_expanded
-            && let Some(h) = painted_height
-        {
+        // Snap viewport height cleanly to the measured natural height in a single step.
+        // When `hud_expanded_id` just changed on this frame's click, trigger an immediate
+        // repaint so the next frame measures and resizes to the exact expanded/collapsed
+        // height without lagging.
+        if self.hud_expanded_id != prev_expanded {
+            self.hud_measured_height = None;
+            ctx.request_repaint();
+        } else if let Some(h) = painted_height {
             let clamped = h.clamp(140.0, self.hud_max_height.max(240.0));
             if (clamped - desired_height).abs() > 1.5 {
                 self.hud_measured_height = Some(clamped);
