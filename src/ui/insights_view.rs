@@ -1,4 +1,4 @@
-//! Local Insights view powered by `scriber 0.17` across all 21 local coding-agent harnesses.
+//! Local Insights view powered by `scriber 0.18` across all 21 local coding-agent harnesses.
 
 use egui::{
     Color32, CornerRadius, Frame, Margin, RichText, ScrollArea, Stroke, Ui, Vec2, containers::Sides,

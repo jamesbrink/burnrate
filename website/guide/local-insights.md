@@ -2,7 +2,7 @@
 
 Quota buckets tell you what a vendor says **remains**; local insights show
 what your local coding agents actually **consumed**. Burnrate embeds
-[scriber 0.17](https://utensils.io/scriber/) to index all **21 local session sources** —
+[scriber 0.18](https://utensils.io/scriber/) to index all **21 local session sources** —
 Claude Code, Codex, Antigravity, GitHub Copilot (CLI & VS Code), Gemini CLI,
 Pi, OMP, OpenCode, Cline, Roo Code, OpenClaw, Cursor, Goose, Zed, Kilo Code,
 Factory Droid, Kiro, Mistral Vibe, Crush, and OpenHands — and surfaces

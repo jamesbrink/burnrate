@@ -61,7 +61,7 @@ hero:
         <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 3v18h18"/><rect x="7" y="12" width="3" height="6" rx="1"/><rect x="12" y="8" width="3" height="10" rx="1"/><rect x="17" y="5" width="3" height="13" rx="1"/></svg>
       </div>
       <h3>21-source Local Insights</h3>
-      <p>Powered by scriber 0.17 — 14-day burn charts, prompt-cache hit rates, p50 turn duration, and canonical git worktree rollups.</p>
+      <p>Powered by scriber 0.18 — 14-day burn charts, prompt-cache hit rates, p50 turn duration, and canonical git worktree rollups.</p>
     </div>
     <div class="br-feature-card">
       <div class="br-feature-icon" aria-hidden="true">
