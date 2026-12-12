@@ -358,7 +358,7 @@ fn run_migrations(conn: &mut Connection) -> Result<()> {
         let tx = conn.transaction()?;
         tx.execute_batch(
             r#"
-            ALTER TABLE app_settings ADD COLUMN start_in_tray INTEGER NOT NULL DEFAULT 0
+            ALTER TABLE app_settings ADD COLUMN start_in_tray INTEGER NOT NULL DEFAULT 1
                 CHECK (start_in_tray IN (0, 1));
             ALTER TABLE app_settings ADD COLUMN theme TEXT NOT NULL DEFAULT 'system';
             ALTER TABLE app_settings ADD COLUMN default_refresh_secs INTEGER NOT NULL DEFAULT 300;

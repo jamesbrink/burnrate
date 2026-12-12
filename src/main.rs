@@ -69,10 +69,15 @@ fn main() {
             .expect("failed to build Tokio runtime"),
     );
 
+    let force_show = args.iter().any(|arg| arg == "--show");
+    let start_hidden = state.settings().start_in_tray && !force_show;
+
     let mut viewport = ViewportBuilder::default()
         .with_title("Burnrate")
         .with_inner_size([1040.0, 720.0])
-        .with_min_inner_size([820.0, 520.0]);
+        .with_min_inner_size([820.0, 520.0])
+        .with_visible(!start_hidden)
+        .with_active(!start_hidden);
     if let Some(icon) = tray::load_window_icon() {
         viewport = viewport.with_icon(Arc::new(icon));
     }
@@ -85,7 +90,7 @@ fn main() {
     if let Err(err) = eframe::run_native(
         "Burnrate",
         native_options,
-        Box::new(move |cc| Ok(Box::new(BurnrateApp::new(cc, state, runtime)))),
+        Box::new(move |cc| Ok(Box::new(BurnrateApp::new(cc, state, runtime, start_hidden)))),
     ) {
         eprintln!("Burnrate UI exited with error: {err}");
         std::process::exit(1);

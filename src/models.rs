@@ -360,7 +360,7 @@ impl UpdateChannel {
 pub struct AppSettings {
     #[serde(default = "default_true")]
     pub hide_from_dock: bool,
-    #[serde(default)]
+    #[serde(default = "default_true")]
     pub start_in_tray: bool,
     #[serde(default)]
     pub theme: ThemePreference,
@@ -395,7 +395,7 @@ impl Default for AppSettings {
     fn default() -> Self {
         Self {
             hide_from_dock: true,
-            start_in_tray: false,
+            start_in_tray: true,
             theme: ThemePreference::System,
             update_channel: UpdateChannel::Stable,
             tray_scale: default_tray_scale(),

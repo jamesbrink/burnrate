@@ -123,6 +123,7 @@ impl BurnrateApp {
         cc: &eframe::CreationContext<'_>,
         state: Arc<AppState>,
         runtime: Arc<tokio::runtime::Runtime>,
+        requested_start_hidden: bool,
     ) -> Self {
         let initial: DashboardState = state.initial_cached_dashboard();
         let (event_tx, event_rx) = mpsc::unbounded_channel();
@@ -147,7 +148,8 @@ impl BurnrateApp {
             }
         };
 
-        let start_hidden = initial.settings.start_in_tray;
+        // Only stay hidden at launch if the system tray icon actually installed.
+        let start_hidden = requested_start_hidden && tray_handle.is_some();
         if start_hidden {
             tray::apply_activation_policy(initial.settings.hide_from_dock);
             cc.egui_ctx
@@ -155,6 +157,10 @@ impl BurnrateApp {
         } else {
             tray::apply_activation_policy(false);
             tray::set_dock_icon_if_unbundled();
+            if requested_start_hidden {
+                cc.egui_ctx
+                    .send_viewport_cmd(ViewportCommand::Visible(true));
+            }
         }
 
         let mut app = Self {
