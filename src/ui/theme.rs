@@ -90,7 +90,7 @@ impl Palette {
             bg_elevated: Color32::from_rgb(242, 244, 247),
             bg_segment: Color32::from_rgb(229, 232, 238),
             bg_segment_active: Color32::from_rgb(255, 255, 255),
-            track: Color32::from_rgb(229, 233, 239),
+            track: Color32::from_rgb(214, 220, 230),
             border: Color32::from_rgb(223, 227, 234),
             border_subtle: Color32::from_rgb(234, 237, 242),
             border_strong: Color32::from_rgb(196, 203, 214),
@@ -274,12 +274,14 @@ pub(crate) fn apply_theme(ctx: &egui::Context, palette: Palette) {
     visuals.selection.bg_fill = palette.accent_soft;
     visuals.selection.stroke = Stroke::new(1.0, palette.accent);
 
+    visuals.slider_trailing_fill = true;
+
     visuals.widgets.noninteractive.bg_fill = palette.bg_card;
     visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, palette.border_subtle);
     visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0, palette.fg);
     visuals.widgets.noninteractive.corner_radius = CornerRadius::same(8);
 
-    visuals.widgets.inactive.bg_fill = palette.bg_card;
+    visuals.widgets.inactive.bg_fill = palette.bg_elevated;
     visuals.widgets.inactive.weak_bg_fill = palette.bg_elevated;
     visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, palette.border);
     visuals.widgets.inactive.fg_stroke = Stroke::new(1.0, palette.fg);

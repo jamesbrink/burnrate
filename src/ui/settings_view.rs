@@ -1,7 +1,7 @@
 //! Settings view: Appearance & Menu Bar, Open at Login, Local Insights,
 //! Refresh & AWS Cost Safety, unified Alerts & Notifications, and Updates.
 
-use egui::{ComboBox, RichText, ScrollArea, Slider, Ui, containers::Sides};
+use egui::{ComboBox, Frame, Margin, RichText, ScrollArea, Ui, containers::Sides};
 
 #[cfg(feature = "updater")]
 use crate::models::UpdateChannel;
@@ -73,6 +73,15 @@ pub(crate) fn render_settings(
     ScrollArea::vertical()
         .auto_shrink([false, false])
         .show(ui, |ui| {
+            // Reserve clean breathing room on the right so the scrollbar never crowds card borders.
+            Frame::NONE
+                .inner_margin(Margin {
+                    left: 0,
+                    right: 12,
+                    top: 0,
+                    bottom: 8,
+                })
+                .show(ui, |ui| {
             // 1. Appearance, Menu Bar & Startup
             widgets::card_frame(palette).show(ui, |ui| {
                 ui.set_width(ui.available_width());
@@ -516,10 +525,15 @@ pub(crate) fn render_settings(
                                 });
                             },
                             |ui| {
-                                let resp = ui.add(
-                                    Slider::new(&mut notif_val, 50.0..=100.0)
-                                        .step_by(5.0)
-                                        .suffix("% used"),
+                                let resp = widgets::threshold_slider(
+                                    ui,
+                                    palette,
+                                    "settings_notif_threshold_slider",
+                                    &mut notif_val,
+                                    50.0..=100.0,
+                                    5.0,
+                                    palette.accent,
+                                    draft.notifications_enabled,
                                 );
                                 if resp.dragged() {
                                     ui.ctx()
@@ -586,10 +600,15 @@ pub(crate) fn render_settings(
                             });
                         },
                         |ui| {
-                            let resp = ui.add(
-                                Slider::new(&mut warn_used, 50.0..=95.0)
-                                    .step_by(1.0)
-                                    .suffix("% used"),
+                            let resp = widgets::threshold_slider(
+                                ui,
+                                palette,
+                                "settings_warn_threshold_slider",
+                                &mut warn_used,
+                                50.0..=95.0,
+                                1.0,
+                                palette.warn,
+                                true,
                             );
                             if resp.dragged() {
                                 ui.ctx().data_mut(|d| d.insert_temp(warn_used_id, warn_used));
@@ -623,10 +642,15 @@ pub(crate) fn render_settings(
                             });
                         },
                         |ui| {
-                            let resp = ui.add(
-                                Slider::new(&mut crit_used, 70.0..=99.0)
-                                    .step_by(1.0)
-                                    .suffix("% used"),
+                            let resp = widgets::threshold_slider(
+                                ui,
+                                palette,
+                                "settings_crit_threshold_slider",
+                                &mut crit_used,
+                                70.0..=99.0,
+                                1.0,
+                                palette.crit,
+                                true,
                             );
                             if resp.dragged() {
                                 ui.ctx().data_mut(|d| d.insert_temp(crit_used_id, crit_used));
@@ -784,6 +808,7 @@ pub(crate) fn render_settings(
             });
             #[cfg(not(feature = "updater"))]
             let _ = update_state;
+                });
         });
 
     if changed {

@@ -145,7 +145,7 @@ function jumpToTour() {
           >
             Refresh
           </button>
-          <button type="button" class="br-hud-btn" @click="jumpToTour">Open</button>
+          <button type="button" class="br-hud-btn" @click="jumpToTour">Dashboard</button>
         </div>
       </div>
 

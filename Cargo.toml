@@ -100,6 +100,7 @@ objc2 = "0.6"
 objc2-app-kit = { version = "0.3", features = [
   "NSAlert",
   "NSApplication",
+  "NSColor",
   "NSEvent",
   "NSImage",
   "NSMenu",

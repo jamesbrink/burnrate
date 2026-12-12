@@ -174,6 +174,213 @@ pub(crate) fn toggle_switch(ui: &mut Ui, palette: Palette, on: &mut bool) -> Res
     resp
 }
 
+/// Crisp macOS-style percentage threshold slider with a clearly visible track,
+/// semantic active fill, circular thumb, and fixed-width integer value pill.
+///
+/// Allocates one exact-sized rect (`244×26`) and paints left-to-right directly,
+/// so stacked rows inside `Sides` align pixel-for-pixel in both Light and Dark mode.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn threshold_slider(
+    ui: &mut Ui,
+    palette: Palette,
+    id_salt: impl egui::AsIdSalt,
+    value: &mut f64,
+    range: std::ops::RangeInclusive<f64>,
+    step: f64,
+    fill_color: Color32,
+    enabled: bool,
+) -> Response {
+    let min = *range.start();
+    let max = *range.end();
+    let span = (max - min).max(f64::EPSILON);
+
+    let total_w = 244.0_f32;
+    let total_h = 26.0_f32;
+    let pill_w = 68.0_f32;
+    let gap = 10.0_f32;
+    let track_pad = 8.0_f32;
+
+    let (outer_rect, _) = ui.allocate_exact_size(Vec2::new(total_w, total_h), Sense::hover());
+    let track_hit_rect = Rect::from_min_max(
+        outer_rect.min,
+        Pos2::new(outer_rect.right() - pill_w - gap, outer_rect.bottom()),
+    );
+    let track_left = track_hit_rect.left() + track_pad;
+    let track_right = track_hit_rect.right() - track_pad;
+    let track_w = (track_right - track_left).max(1.0);
+
+    let sense = if enabled {
+        Sense::click_and_drag()
+    } else {
+        Sense::hover()
+    };
+    let mut resp = ui.interact(track_hit_rect, ui.make_persistent_id(id_salt), sense);
+    if enabled {
+        let cursor = if resp.dragged() {
+            egui::CursorIcon::Grabbing
+        } else {
+            egui::CursorIcon::PointingHand
+        };
+        resp = resp.on_hover_cursor(cursor);
+    }
+
+    let snap = |raw: f64| -> f64 {
+        let clamped = raw.clamp(min, max);
+        if step > 0.0 {
+            (((clamped - min) / step).round() * step + min).clamp(min, max)
+        } else {
+            clamped
+        }
+    };
+
+    let before = *value;
+    if enabled {
+        if (resp.clicked() || resp.dragged())
+            && let Some(pos) = resp.interact_pointer_pos()
+        {
+            let t = f64::from(((pos.x - track_left) / track_w).clamp(0.0, 1.0));
+            *value = snap(min + t * span);
+        }
+        if resp.has_focus() {
+            let delta = ui.input(|i| {
+                if i.key_pressed(egui::Key::ArrowRight) || i.key_pressed(egui::Key::ArrowUp) {
+                    Some(step.max(1.0))
+                } else if i.key_pressed(egui::Key::ArrowLeft) || i.key_pressed(egui::Key::ArrowDown)
+                {
+                    Some(-step.max(1.0))
+                } else {
+                    None
+                }
+            });
+            if let Some(d) = delta {
+                *value = snap(*value + d);
+            }
+        }
+    }
+    if (*value - before).abs() > f64::EPSILON {
+        resp.mark_changed();
+    }
+
+    let frac = ((*value - min) / span).clamp(0.0, 1.0) as f32;
+    let cy = outer_rect.center().y;
+    let knob_x = track_left + frac * track_w;
+
+    let painter = ui.painter();
+    let track_h = 6.0_f32;
+    let track_rect = Rect::from_min_max(
+        Pos2::new(track_left, cy - track_h * 0.5),
+        Pos2::new(track_right, cy + track_h * 0.5),
+    );
+    let track_radius = CornerRadius::same(3);
+
+    // 1. Clearly visible background rail (high contrast in both Light and Dark mode)
+    let rail_fill = if enabled {
+        palette.track
+    } else {
+        palette.bg_elevated
+    };
+    let rail_border = if palette.is_dark {
+        palette.border
+    } else {
+        palette.border_strong
+    };
+    painter.rect_filled(track_rect, track_radius, rail_fill);
+    painter.rect_stroke(
+        track_rect,
+        track_radius,
+        Stroke::new(1.0, rail_border),
+        egui::StrokeKind::Inside,
+    );
+
+    // 2. Semantic filled portion up to knob
+    let active_fill = if enabled {
+        fill_color
+    } else {
+        palette.fg_faint
+    };
+    if knob_x > track_left + 1.0 {
+        let filled_rect = Rect::from_min_max(
+            track_rect.min,
+            Pos2::new(knob_x.min(track_right), track_rect.bottom()),
+        );
+        painter.rect_filled(filled_rect, track_radius, active_fill);
+    }
+
+    // 3. Crisp macOS circular thumb with subtle shadow & focus/hover ring
+    let knob_r = if enabled && (resp.hovered() || resp.dragged()) {
+        8.25
+    } else {
+        7.5
+    };
+    let knob_center = Pos2::new(knob_x, cy);
+    painter.circle_filled(
+        Pos2::new(knob_center.x, knob_center.y + 1.0),
+        knob_r + 0.5,
+        Color32::from_black_alpha(if palette.is_dark { 80 } else { 32 }),
+    );
+    painter.circle_filled(
+        knob_center,
+        knob_r,
+        if enabled {
+            Color32::WHITE
+        } else {
+            palette.bg_elevated
+        },
+    );
+    let knob_stroke_color = if enabled && (resp.hovered() || resp.dragged() || resp.has_focus()) {
+        active_fill
+    } else {
+        palette.border_strong
+    };
+    painter.circle_stroke(
+        knob_center,
+        knob_r,
+        Stroke::new(
+            if enabled && (resp.dragged() || resp.has_focus()) {
+                2.0
+            } else {
+                1.25
+            },
+            knob_stroke_color,
+        ),
+    );
+
+    // 4. Fixed-width integer readout pill (`80% used`, `95% used`) aligned cleanly to right edge
+    let pill_rect = Rect::from_min_max(
+        Pos2::new(outer_rect.right() - pill_w, cy - 12.0),
+        Pos2::new(outer_rect.right(), cy + 12.0),
+    );
+    let pill_radius = CornerRadius::same(7);
+    painter.rect_filled(pill_rect, pill_radius, palette.bg_elevated);
+    painter.rect_stroke(
+        pill_rect,
+        pill_radius,
+        Stroke::new(
+            1.0,
+            if enabled && (resp.hovered() || resp.dragged()) {
+                palette.border_strong
+            } else {
+                palette.border
+            },
+        ),
+        egui::StrokeKind::Inside,
+    );
+    let value_text = format!("{}% used", value.round() as i32);
+    painter.text(
+        pill_rect.center(),
+        Align2::CENTER_CENTER,
+        value_text,
+        FontId::proportional(11.5),
+        if enabled {
+            palette.fg
+        } else {
+            palette.fg_faint
+        },
+    );
+
+    resp
+}
+
 /// Compact inline rounded micro progress bar for dense HUD and Accounts rows.
 pub(crate) fn micro_progress_bar(
     ui: &mut Ui,

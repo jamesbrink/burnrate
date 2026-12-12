@@ -1053,7 +1053,7 @@ fn hud_collapsed_and_expanded_have_no_overlaps_or_overflow() {
             "[{tag}] raw OAuth JSON leaked on collapsed HUD"
         );
 
-        // Verify header button visual order left-to-right: Refresh < Open < ⚙
+        // Verify header button visual order left-to-right: Refresh < Dashboard < ⚙
         let texts = collect_visible_text(&collapsed_out);
         let x_of = |label: &str| {
             texts
@@ -1065,10 +1065,10 @@ fn hud_collapsed_and_expanded_have_no_overlaps_or_overflow() {
                 .x
         };
         assert!(
-            x_of("Refresh") < x_of("Open") && x_of("Open") < x_of("⚙"),
-            "[{tag}] header buttons must read left-to-right: Refresh ({:.1}) < Open ({:.1}) < ⚙ ({:.1})",
+            x_of("Refresh") < x_of("Dashboard") && x_of("Dashboard") < x_of("⚙"),
+            "[{tag}] header buttons must read left-to-right: Refresh ({:.1}) < Dashboard ({:.1}) < ⚙ ({:.1})",
             x_of("Refresh"),
-            x_of("Open"),
+            x_of("Dashboard"),
             x_of("⚙")
         );
         assert!(
@@ -1369,6 +1369,54 @@ fn insights_and_settings_views_have_no_overlaps_or_overflow() {
         monthly_cap: 60,
     };
     let update_state = UpdateUiState::default();
+    for dark in [true, false] {
+        let tag = format!("settings-view-dark={dark}");
+        let settings_out = render_settled(1040.0, 1600.0, dark, |ui, palette| {
+            let _ = settings_view::render_settings(
+                ui,
+                palette,
+                &accounts,
+                &settings,
+                &aws_usage,
+                &update_state,
+                false,
+                false,
+                None,
+            );
+        });
+        assert_no_overlapping_text(&settings_out, &tag);
+        assert_no_horizontal_overflow(&settings_out, 1040.0, &tag);
+        let settings_txt = all_visible_text_joined(&settings_out);
+        assert!(
+            settings_txt.contains("Alerts & Desktop Notifications")
+                && settings_txt.contains("Send Test")
+                && settings_txt.contains("Menu bar indicator")
+                && !settings_txt.contains(".0% used"),
+            "[{tag}] Settings must render unified Alerts card and clean integer slider labels, got:\n{settings_txt}"
+        );
+
+        // Verify all three threshold slider pills align to the exact same right column.
+        let texts = collect_visible_text(&settings_out);
+        let pct_pills: Vec<_> = texts
+            .iter()
+            .filter(|t| t.text == "80% used" || t.text == "95% used")
+            .collect();
+        assert_eq!(
+            pct_pills.len(),
+            3,
+            "[{tag}] expected 3 integer '% used' slider readout pills, found: {pct_pills:?}"
+        );
+        let first_cx = pct_pills[0].rect.center().x;
+        for pill in &pct_pills[1..] {
+            assert!(
+                (pill.rect.center().x - first_cx).abs() <= 1.0,
+                "[{tag}] threshold slider pills must align flush vertically: {:.1} vs {:.1}",
+                first_cx,
+                pill.rect.center().x
+            );
+        }
+    }
+
     let settings_out = render_settled(1040.0, 1600.0, true, |ui, palette| {
         let _ = settings_view::render_settings(
             ui,
@@ -1382,15 +1430,6 @@ fn insights_and_settings_views_have_no_overlaps_or_overflow() {
             None,
         );
     });
-    assert_no_overlapping_text(&settings_out, "settings-view");
-    assert_no_horizontal_overflow(&settings_out, 1040.0, "settings-view");
-    let settings_txt = all_visible_text_joined(&settings_out);
-    assert!(
-        settings_txt.contains("Alerts & Desktop Notifications")
-            && settings_txt.contains("Send Test")
-            && settings_txt.contains("Menu bar indicator"),
-        "Settings must render unified Alerts & Desktop Notifications card and Menu bar indicator, got:\n{settings_txt}"
-    );
 
     // Verify visual left-to-right order of segmented controls inside Sides (never reversed by RTL)
     let stexts = collect_visible_text(&settings_out);

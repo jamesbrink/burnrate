@@ -155,7 +155,7 @@ pub(crate) fn render_hud_with_height(
             ui.set_width(ui.available_width());
             let content_top = ui.cursor().top();
 
-            // 1. Compact Header Row (visual left-to-right: Burnrate [status] ... [Refresh] [Open] [×])
+            // 1. Compact Header Row (visual left-to-right: Burnrate [status] ... [Refresh] [Dashboard] [⚙])
             let (left_action, right_action) = Sides::new().shrink_left().show(
                 ui,
                 |ui| {
@@ -199,7 +199,7 @@ pub(crate) fn render_hud_with_height(
                 },
                 |ui| {
                     // Sides lays out the right slot right-to-left, so add rightmost button first
-                    // to render visually left-to-right as: [Refresh] [Open] [⚙].
+                    // to render visually left-to-right as: [Refresh] [Dashboard] [⚙].
                     let mut right = None;
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 4.0;
@@ -209,7 +209,7 @@ pub(crate) fn render_hud_with_height(
                         {
                             right = Some(HudAction::OpenSettings);
                         }
-                        if compact_header_btn(ui, palette, "Open", true)
+                        if compact_header_btn(ui, palette, "Dashboard", true)
                             .on_hover_text("Open Burnrate Dashboard")
                             .clicked()
                         {
