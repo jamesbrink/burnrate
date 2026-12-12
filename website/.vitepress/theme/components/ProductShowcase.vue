@@ -5,7 +5,7 @@ import ProviderIcon from "./ProviderIcon.vue";
 
 const logoUrl = withBase("/logo.svg");
 
-type TourTab = "dashboard" | "insights" | "aws" | "alerts";
+type TourTab = "dashboard" | "insights" | "accounts" | "alerts";
 
 const activeTab = ref<TourTab>("dashboard");
 const tabRefs = ref<Record<string, HTMLButtonElement | null>>({});
@@ -13,7 +13,7 @@ const tabRefs = ref<Record<string, HTMLButtonElement | null>>({});
 const tabs: { id: TourTab; label: string; tag: string }[] = [
   { id: "dashboard", label: "Dashboard", tag: "⌘1" },
   { id: "insights", label: "Local Insights", tag: "⌘2" },
-  { id: "aws", label: "AWS Cost Safety", tag: "Safe" },
+  { id: "accounts", label: "Multi-Account", tag: "⌘3" },
   { id: "alerts", label: "Smart Alerts", tag: "Native" },
 ];
 
@@ -63,46 +63,67 @@ function stepDay(delta: number) {
   }
 }
 
-// Interactive AWS cost estimator (matches src/providers/aws.rs + src/ui/accounts_view.rs)
-type AwsSchedule = "manual" | "daily" | "12h" | "1h";
-const awsSchedule = ref<AwsSchedule>("manual");
-const DEFAULT_AWS_CAP = 60;
+// Interactive Multi-Account auth method switcher
+type AuthMethod = "oauth" | "device" | "token" | "api";
+const authMethod = ref<AuthMethod>("oauth");
 
-const awsPresets: { id: AwsSchedule; label: string; reqsPerMonth: number; note: string }[] = [
+const authOptions: {
+  id: AuthMethod;
+  label: string;
+  headline: string;
+  summary: string;
+  command: string;
+  accounts: { slug: string; accent: string; fullColor?: boolean; name: string; detail: string; status: string }[];
+}[] = [
   {
-    id: "manual",
-    label: "Manual only (Default)",
-    reqsPerMonth: 0,
-    note: "Zero background calls — fetches only when you click Fetch (from $0.01 per request).",
+    id: "oauth",
+    label: "Browser OAuth",
+    headline: "Isolated per-account sign-in for Claude Code & Codex",
+    summary: "Keep your primary ~/.claude or ~/.codex untouched while adding extra work or client accounts in isolated directories with automatic token refresh.",
+    command: "Accounts → + Add Account → Sign in with browser",
+    accounts: [
+      { slug: "claude-code", accent: "#d97757", fullColor: true, name: "Claude Personal", detail: "~/.claude · Auto-detected", status: "5h 76% left" },
+      { slug: "claude-code", accent: "#d97757", fullColor: true, name: "Claude Work", detail: "Isolated dir · Auto-refreshing", status: "5h 91% left" },
+    ],
   },
   {
-    id: "daily",
-    label: "Daily (24h)",
-    reqsPerMonth: 30,
-    note: "≈30 req/mo at 1 req/fetch — matches AWS Cost Explorer's daily billing cadence cleanly.",
+    id: "device",
+    label: "Device Auth",
+    headline: "Headless & secondary sign-in via Codex --device-auth",
+    summary: "Sign in extra OpenAI Codex accounts with a one-click device code — no browser hijacking or session clashes.",
+    command: "codex login --device-auth",
+    accounts: [
+      { slug: "codex", accent: "#10b981", name: "Codex Personal", detail: "~/.codex · JWT email decoded", status: "Wk 69% left" },
+      { slug: "codex", accent: "#10b981", name: "Codex Team", detail: "Isolated dir · Device auth", status: "Wk 84% left" },
+    ],
   },
   {
-    id: "12h",
-    label: "Every 12h",
-    reqsPerMonth: 60,
-    note: "≈60 req/mo at 1 req/fetch (30-day month) — right at the default 60-request monthly cap.",
+    id: "token",
+    label: "Long-Lived Tokens",
+    headline: "Paste claude setup-token or monitor Antigravity directly",
+    summary: "Drop in a long-lived sk-ant-oat01-... token for zero-maintenance Claude tracking, or let Burnrate auto-discover your active Antigravity CLI login.",
+    command: "claude setup-token",
+    accounts: [
+      { slug: "claude-code", accent: "#d97757", fullColor: true, name: "Claude CI / Token", detail: "OS Keyring · Long-lived token", status: "Wk 88% left" },
+      { slug: "antigravity", accent: "#76b9ff", fullColor: true, name: "Antigravity", detail: "agy CLI · Gemini + 3P buckets", status: "Wk 62% left" },
+    ],
   },
   {
-    id: "1h",
-    label: "Hourly (1h)",
-    reqsPerMonth: 720,
-    note: "Requests ≈720 calls/mo at 1 req/fetch. The default cap allows 60 ($0.60), then polling pauses.",
+    id: "api",
+    label: "API Keys & AWS",
+    headline: "Prepaid API balances and AWS cloud spend alongside your harnesses",
+    summary: "Auto-discover API keys from your environment or store them in the OS keyring — plus monitor AWS month-to-date spend from your ~/.aws profiles on a daily schedule.",
+    command: "OPENROUTER_API_KEY / ~/.aws/config",
+    accounts: [
+      { slug: "openrouter", accent: "#a78bfa", name: "OpenRouter", detail: "OS Keyring · Prepaid credits", status: "$121 / $150" },
+      { slug: "aws", accent: "#ffb84d", name: "AWS Prod", detail: "~/.aws profile · Daily check", status: "$86 / $250" },
+    ],
   },
 ];
 
-const awsEstimate = computed(() => {
-  const preset = awsPresets.find((p) => p.id === awsSchedule.value) ?? awsPresets[0];
-  const overCap = preset.reqsPerMonth > DEFAULT_AWS_CAP;
-  const effectiveReqs = Math.min(preset.reqsPerMonth, DEFAULT_AWS_CAP);
-  const uncappedUsd = preset.reqsPerMonth * 0.01;
-  const cappedUsd = effectiveReqs * 0.01;
-  return { ...preset, overCap, effectiveReqs, uncappedUsd, cappedUsd };
-});
+const activeAuth = computed(
+  () => authOptions.find((a) => a.id === authMethod.value) ?? authOptions[0]
+);
 
 // Interactive alert threshold preview (matches src/ui/accounts_view.rs 50..=100 & src/notifications.rs)
 const SAMPLE_FIVE_HOUR_USED = 82;
@@ -175,9 +196,9 @@ const alertTriggered = computed(() => SAMPLE_FIVE_HOUR_USED >= fiveHourThreshold
               <span class="sub">~$1,180/mo projected</span>
             </div>
             <div class="br-kpi-box">
-              <span class="label">AWS CE API Calls</span>
-              <span class="val ok">4 / 60</span>
-              <span class="sub">$0.04 est. this month</span>
+              <span class="label">Cloud Spend MTD</span>
+              <span class="val ok">$86.20</span>
+              <span class="sub">AWS · 34% of $250 budget</span>
             </div>
           </div>
 
@@ -362,58 +383,54 @@ const alertTriggered = computed(() => SAMPLE_FIVE_HOUR_USED >= fiveHourThreshold
           </div>
         </div>
 
-        <!-- TAB 3: AWS COST SAFETY -->
-        <div v-else-if="activeTab === 'aws'" class="br-panel">
-          <div class="br-panel-title">Interactive AWS Cost Explorer Safety Estimator</div>
+        <!-- TAB 3: MULTI-ACCOUNT & AUTH -->
+        <div v-else-if="activeTab === 'accounts'" class="br-panel">
+          <div class="br-panel-title">Personal, Work &amp; Cloud Accounts — Side by Side</div>
           <div class="br-panel-sub">
-            AWS charges $0.01 per Cost Explorer request. Compare schedule demand against Burnrate's default 60 req/mo safety cap (1 req/fetch baseline).
+            Auto-discovers what's already installed, and lets you add extra accounts with browser OAuth, device auth, long-lived tokens, API keys, or AWS profiles.
           </div>
 
-          <fieldset class="br-aws-presets">
-            <legend class="br-sr-only">AWS Cost Explorer refresh schedule</legend>
+          <fieldset class="br-auth-presets">
+            <legend class="br-sr-only">Account authentication methods</legend>
             <label
-              v-for="p in awsPresets"
-              :key="p.id"
-              :class="['br-aws-btn', { active: awsSchedule === p.id }]"
+              v-for="opt in authOptions"
+              :key="opt.id"
+              :class="['br-auth-btn', { active: authMethod === opt.id }]"
             >
               <input
-                v-model="awsSchedule"
+                v-model="authMethod"
                 type="radio"
-                name="aws-schedule-demo"
-                :value="p.id"
+                name="auth-method-demo"
+                :value="opt.id"
                 class="br-sr-only"
               />
-              <span>{{ p.label }}</span>
+              <span>{{ opt.label }}</span>
             </label>
           </fieldset>
 
-          <div :class="['br-aws-banner', { warn: awsEstimate.overCap }]" aria-live="polite">
-            <div class="br-aws-banner-top">
-              <strong v-if="!awsEstimate.overCap">
-                Estimated Cost Explorer Spend: ${{ awsEstimate.cappedUsd.toFixed(2) }}/mo
-              </strong>
-              <strong v-else>
-                Cap Reached: ${{ awsEstimate.cappedUsd.toFixed(2) }}/mo max (${{ awsEstimate.uncappedUsd.toFixed(2) }} uncapped demand)
-              </strong>
-              <span class="mono">
-                {{ awsEstimate.overCap ? `${DEFAULT_AWS_CAP} / ${awsEstimate.reqsPerMonth} req` : `${awsEstimate.reqsPerMonth} req/mo` }}
-              </span>
+          <div class="br-auth-banner" aria-live="polite">
+            <div class="br-auth-banner-top">
+              <strong>{{ activeAuth.headline }}</strong>
+              <code class="br-auth-cmd">{{ activeAuth.command }}</code>
             </div>
-            <p>{{ awsEstimate.note }}</p>
+            <p>{{ activeAuth.summary }}</p>
           </div>
 
-          <div class="br-aws-guardrails">
-            <div class="br-guard">
-              <strong>Persistent SQLite Cache</strong>
-              <span>App restarts and global Refresh never re-poll billable AWS accounts.</span>
-            </div>
-            <div class="br-guard">
-              <strong>Atomic Per-Page Hard Cap</strong>
-              <span>Every paginated request is reserved in SQLite before hitting AWS (default 60 req = $0.60 max).</span>
-            </div>
-            <div class="br-guard">
-              <strong>Zero-Extra-Call Categories</strong>
-              <span>Service filters derive locally from one grouped query — no extra API charges.</span>
+          <div class="br-auth-rows">
+            <div v-for="acc in activeAuth.accounts" :key="acc.name" class="br-auth-row">
+              <div class="br-auth-row-left">
+                <ProviderIcon
+                  :slug="acc.slug"
+                  :accent="acc.accent"
+                  :full-color="acc.fullColor"
+                  :size="28"
+                />
+                <div class="br-auth-row-text">
+                  <strong>{{ acc.name }}</strong>
+                  <span>{{ acc.detail }}</span>
+                </div>
+              </div>
+              <span class="br-status-pill ok">{{ acc.status }}</span>
             </div>
           </div>
         </div>

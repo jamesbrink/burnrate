@@ -257,7 +257,7 @@ pub(crate) fn render_settings(
                     ui.add(
                         egui::Label::new(
                             RichText::new(
-                                "Free providers poll on your global interval. Billable AWS Cost Explorer accounts default to Manual-only and persist cached snapshots across restarts.",
+                                "Free providers poll on your global interval. AWS Cost Explorer accounts default to Daily (24h) and persist cached snapshots across restarts.",
                             )
                             .size(11.5)
                             .color(palette.fg_soft),

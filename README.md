@@ -32,7 +32,7 @@
 - **Nous Portal (Hermes)** — read-only total, subscription, and purchased credit balances from Hermes shared/profile credentials.
 
 ### Cloud & Direct API Providers
-- **AWS Cost Explorer** — SDK credential chain / named profiles discovered locally from `~/.aws/config` & `~/.aws/credentials`, month-to-date USD spend, zero-extra-request `SERVICE`-derived categories, optional monthly budget, **Manual-only safe default**, **persistent SQLite snapshot cache across restarts**, and a **hard monthly Cost Explorer API request cap** (default 60 req/mo = `$0.60` max).
+- **AWS Cost Explorer** — SDK credential chain / named profiles discovered locally from `~/.aws/config` & `~/.aws/credentials`, month-to-date USD spend, zero-extra-request `SERVICE`-derived categories, optional monthly budget, **Daily (24h) default** (or Manual-only / custom schedule), **persistent SQLite snapshot cache across restarts**, and a **hard monthly Cost Explorer API request cap** (default 60 req/mo = `$0.60` max).
 - **OpenRouter** — prepaid credit balance (`OPENROUTER_API_KEY` auto-discovery or OS keyring).
 - **Runpod** — GraphQL balance, hourly burn runway, active pods/endpoints, and 24h billing breakdown (`RUNPOD_API_KEY` or OS keyring).
 - **DeepSeek** — prepaid granted + topped-up balance via `/user/balance` (`DEEPSEEK_API_KEY` or OS keyring).

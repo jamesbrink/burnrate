@@ -60,7 +60,7 @@ enabled: service discovery/autocomplete (`ce:GetDimensionValues`), Budgets
 ## Cost safety & caveats
 
 - AWS charges **$0.01 per paginated Cost Explorer API request** (`GetCostAndUsage`).
-- Burnrate defaults AWS accounts to **Manual Only** (`$0.00/mo` automatically) and persists cached snapshots in SQLite across restarts. Global **Refresh** never polls billable AWS accounts — only an explicit per-account **Fetch ($0.01+)** button or an opted-in schedule (`30m`..`7d`) does.
+- Burnrate defaults AWS accounts to **Daily (24h)** (`~$0.30/mo` at 1 req/fetch) and persists cached snapshots in SQLite across restarts. You can switch to **Manual Only** (`$0.00/mo` automatically) or any custom interval (`30m`..`7d`) in **Edit Account** or **Settings**, and global **Refresh** never double-polls AWS accounts.
 - The **Edit Account** and **Settings** schedule pickers calculate the live estimated monthly API cost before you save, and Burnrate enforces a **hard monthly Cost Explorer request cap** (default `60 req/mo` = `$0.60`, configurable in Settings) before every individual paginated API page.
 - See [AWS Cost Explorer pricing](https://aws.amazon.com/aws-cost-management/aws-cost-explorer/pricing/).
 - Cost Explorer data is **not real time** — current-month data can be

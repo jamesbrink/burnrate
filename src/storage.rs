@@ -401,7 +401,7 @@ fn run_migrations(conn: &mut Connection) -> Result<()> {
             ALTER TABLE app_settings ADD COLUMN theme TEXT NOT NULL DEFAULT 'system';
             ALTER TABLE app_settings ADD COLUMN default_refresh_secs INTEGER NOT NULL DEFAULT 300;
             ALTER TABLE app_settings ADD COLUMN insights_refresh_secs INTEGER NOT NULL DEFAULT 600;
-            ALTER TABLE app_settings ADD COLUMN aws_default_policy_json TEXT NOT NULL DEFAULT '{"mode":"manual-only"}';
+            ALTER TABLE app_settings ADD COLUMN aws_default_policy_json TEXT NOT NULL DEFAULT '{"mode":"interval","seconds":86400}';
             ALTER TABLE app_settings ADD COLUMN aws_monthly_request_cap INTEGER NOT NULL DEFAULT 60;
             ALTER TABLE app_settings ADD COLUMN warning_threshold_pct REAL NOT NULL DEFAULT 20.0;
             ALTER TABLE app_settings ADD COLUMN critical_threshold_pct REAL NOT NULL DEFAULT 5.0;
@@ -590,7 +590,7 @@ fn load_settings(conn: &Connection) -> Result<AppSettings> {
         default_refresh_secs: default_refresh_secs.max(60) as u64,
         insights_refresh_secs: insights_refresh_secs.max(60) as u64,
         aws_default_policy: serde_json::from_str(&aws_default_policy_json)
-            .unwrap_or(RefreshPolicy::ManualOnly),
+            .unwrap_or_else(|_| AppSettings::default().aws_default_policy),
         aws_monthly_request_cap: aws_monthly_request_cap.max(0) as u32,
         warning_threshold_pct: warning_threshold_pct.clamp(1.0, 99.0),
         critical_threshold_pct: critical_threshold_pct.clamp(0.0, 99.0),
@@ -978,7 +978,10 @@ mod tests {
         let store = ConfigStore::open_at(db_path, legacy).unwrap();
         assert!(!store.created_database());
         let cfg = store.load_config().unwrap();
-        assert_eq!(cfg.settings.aws_default_policy, RefreshPolicy::ManualOnly);
+        assert_eq!(
+            cfg.settings.aws_default_policy,
+            RefreshPolicy::Interval { seconds: 86_400 }
+        );
         assert_eq!(cfg.settings.aws_monthly_request_cap, 60);
         assert_eq!(cfg.settings.default_refresh_secs, 300);
         assert_eq!(cfg.settings.theme, ThemePreference::System);

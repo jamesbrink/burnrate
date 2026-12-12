@@ -1207,9 +1207,9 @@ fn aws_editor_shows_live_monthly_cost_across_default_manual_and_custom_intervals
         .iter()
         .find(|a| a.provider == ProviderKind::Aws)
         .unwrap();
-    let settings = AppSettings::default(); // aws_default_policy = ManualOnly, cap = 60
+    let settings = AppSettings::default(); // aws_default_policy = Daily (24h), cap = 60
 
-    // 1. Inherit (Default -> Manual only) explicitly shows $0.00/mo automatically
+    // 1. Inherit (Default -> Daily 24h) explicitly shows ~$0.30/mo and Remove Account button
     let mut state_default = AccountEditorState::from_account(aws_acc, None, 80.0);
     state_default.refresh_policy = RefreshPolicy::Inherit;
     let default_out = render_settled_raw(540.0, 760.0, true, |ui, palette| {
@@ -1220,10 +1220,25 @@ fn aws_editor_shows_live_monthly_cost_across_default_manual_and_custom_intervals
     assert_no_horizontal_overflow(&default_out, 540.0, "aws-editor-default");
     let default_txt = all_visible_text_joined(&default_out);
     assert!(
-        default_txt.contains("$0.00/mo automatically")
-            && default_txt.contains("Manual only")
+        default_txt.contains("$0.30/mo")
+            && default_txt.contains("Daily (24h)")
             && default_txt.contains("Remove Account"),
-        "AWS Default policy must reveal resolved Manual cost and Remove Account button, got:\n{default_txt}"
+        "AWS Default policy must reveal resolved Daily cost and Remove Account button, got:\n{default_txt}"
+    );
+
+    // 1b. Explicit Manual only shows $0.00/mo automatically
+    let mut state_manual = AccountEditorState::from_account(aws_acc, None, 80.0);
+    state_manual.refresh_policy = RefreshPolicy::ManualOnly;
+    let manual_out = render_settled_raw(540.0, 760.0, true, |ui, palette| {
+        let _ =
+            accounts_view::render_account_editor_window(ui, palette, &mut state_manual, &settings);
+    });
+    assert_no_overlapping_text(&manual_out, "aws-editor-manual");
+    assert_no_horizontal_overflow(&manual_out, 540.0, "aws-editor-manual");
+    let manual_txt = all_visible_text_joined(&manual_out);
+    assert!(
+        manual_txt.contains("$0.00/mo automatically"),
+        "AWS Manual policy must reveal $0.00/mo automatically, got:\n{manual_txt}"
     );
 
     // 2. Custom 30-minute schedule shows ~$14.40/mo and cap warning

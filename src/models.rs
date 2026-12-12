@@ -9,6 +9,9 @@ pub const AWS_COST_PER_REQUEST_USD: f64 = 0.01;
 /// with live monthly cost estimates while preventing sub-minute polling loops.
 pub const AWS_MIN_REFRESH_INTERVAL_SECS: u64 = 300;
 
+/// Default automatic polling interval for AWS Cost Explorer accounts (Daily / 24h).
+pub const AWS_DEFAULT_REFRESH_SECS: u64 = 86_400;
+
 /// Estimate monthly AWS Cost Explorer API requests and USD cost for a given
 /// refresh policy and per-fetch request count (assuming a 30-day month).
 pub fn estimate_aws_monthly_cost(policy: RefreshPolicy, requests_per_fetch: u32) -> (u32, f64) {
@@ -257,7 +260,7 @@ impl ProviderKind {
             RefreshPolicy::Inherit => {
                 if self.is_billable() {
                     match settings.aws_default_policy {
-                        RefreshPolicy::Inherit => RefreshPolicy::ManualOnly,
+                        RefreshPolicy::Inherit => default_aws_policy(),
                         other => other,
                     }
                 } else if self.is_local_harness() {
@@ -289,7 +292,7 @@ impl ProviderKind {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "mode", rename_all = "kebab-case")]
 pub enum RefreshPolicy {
-    /// Use the global default for this provider class (ManualOnly for AWS, default interval otherwise).
+    /// Use the global default for this provider class (Daily 24h for AWS, default interval otherwise).
     #[default]
     Inherit,
     /// Never poll automatically in the background or on startup; only fetch when the user clicks Fetch.
@@ -456,7 +459,7 @@ pub struct AppSettings {
     /// Refresh interval (seconds) for scriber local usage insights. Default: 10 min.
     #[serde(default = "default_insights_refresh_secs")]
     pub insights_refresh_secs: u64,
-    /// Safe default refresh policy for billable AWS Cost Explorer accounts. Default: ManualOnly.
+    /// Default refresh policy for billable AWS Cost Explorer accounts. Default: Daily (24h).
     #[serde(default = "default_aws_policy")]
     pub aws_default_policy: RefreshPolicy,
     /// Hard monthly cap on billable AWS Cost Explorer API requests across all AWS accounts.
@@ -800,7 +803,9 @@ fn default_insights_refresh_secs() -> u64 {
 }
 
 fn default_aws_policy() -> RefreshPolicy {
-    RefreshPolicy::ManualOnly
+    RefreshPolicy::Interval {
+        seconds: AWS_DEFAULT_REFRESH_SECS,
+    }
 }
 
 fn default_aws_monthly_cap() -> u32 {
@@ -1143,13 +1148,16 @@ mod tests {
     }
 
     #[test]
-    fn aws_defaults_to_manual_only_and_60_request_cap() {
+    fn aws_defaults_to_daily_and_60_request_cap() {
         let settings = AppSettings::default();
-        assert_eq!(settings.aws_default_policy, RefreshPolicy::ManualOnly);
+        let expected_default = RefreshPolicy::Interval {
+            seconds: AWS_DEFAULT_REFRESH_SECS,
+        };
+        assert_eq!(settings.aws_default_policy, expected_default);
         assert_eq!(settings.aws_monthly_request_cap, 60);
         assert_eq!(
             ProviderKind::Aws.effective_refresh_policy(RefreshPolicy::Inherit, &settings),
-            RefreshPolicy::ManualOnly
+            expected_default
         );
         assert_eq!(
             ProviderKind::ClaudeCode.effective_refresh_policy(RefreshPolicy::Inherit, &settings),
@@ -1189,7 +1197,12 @@ mod tests {
         let settings: AppSettings = serde_json::from_str(r#"{"hideFromDock":false}"#).unwrap();
         assert!(!settings.hide_from_dock);
         assert!(settings.local_insights);
-        assert_eq!(settings.aws_default_policy, RefreshPolicy::ManualOnly);
+        assert_eq!(
+            settings.aws_default_policy,
+            RefreshPolicy::Interval {
+                seconds: AWS_DEFAULT_REFRESH_SECS
+            }
+        );
         assert_eq!(settings.default_refresh_secs, 300);
         assert_eq!(settings.warning_threshold_pct, 20.0);
         assert_eq!(settings.critical_threshold_pct, 5.0);

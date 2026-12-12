@@ -126,11 +126,7 @@ independent VitePress documentation site).
 
 ## Cross-Cutting Invariants
 
-- **AWS Cost Safety**: AWS Cost Explorer defaults to `RefreshPolicy::ManualOnly`
-  with a persistent SQLite snapshot cache across restarts and a hard monthly
-  request cap (default 60 requests = `$0.60`/mo). Global "Refresh" never polls
-  billable AWS accounts; only an explicit single-account Fetch or an opted-in
-  schedule does.
+- **AWS Cost Safety**: AWS Cost Explorer defaults to Daily (`24h`, `RefreshPolicy::Interval { seconds: 86_400 }`) with a persistent SQLite snapshot cache across restarts, optional `ManualOnly` or custom schedules, and a hard monthly request cap (default 60 requests = `$0.60`/mo). Global "Refresh" never polls billable AWS accounts; only an explicit single-account Fetch or the configured schedule does.
 - **HUD resize stability**: `hud.rs` computes `ScrollArea::max_height` solely from the fixed screen ceiling (`max_hud_height`) and measures natural height from `scroll_out.content_size.y` — never from `ui.available_height()` — so expand/collapse converges in one step with zero resize oscillation (guarded by `layout_tests::hud_expand_and_collapse_converge_instantly_without_oscillation`).
 - **`scriber` / `rusqlite` lockstep**: `scriber 0.17` pins `rusqlite 0.39`; keep
   `rusqlite = "=0.39.0"` aligned to prevent `libsqlite3-sys` link conflicts.

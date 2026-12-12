@@ -29,7 +29,7 @@ every launch. See
 ## Refresh cadence & AWS cost safety
 
 - **Free providers** refresh on your global interval (configurable in **Settings**, default 5 minutes) and can also be overridden per account (`Manual Only` or custom interval).
-- **AWS Cost Explorer** defaults to **Manual Only** with a persistent SQLite snapshot cache across restarts. Global **Refresh** never polls billable AWS accounts; only an explicit single-account **Fetch ($0.01+)** or an opted-in custom schedule (`30m`..`7d` with live monthly cost preview) does. A hard monthly Cost Explorer API request cap (default `60 req/mo` = `$0.60`) is enforced before every paginated request.
+- **AWS Cost Explorer** defaults to **Daily (24h)** with a persistent SQLite snapshot cache across restarts, or can be switched to **Manual Only** or a custom schedule (`30m`..`7d`) with a live monthly cost preview. Global **Refresh** never polls billable AWS accounts, and a hard monthly Cost Explorer API request cap (default `60 req/mo` = `$0.60`) is enforced before every paginated request.
 
 ## Alerts & desktop notifications
 
