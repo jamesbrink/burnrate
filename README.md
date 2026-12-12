@@ -17,11 +17,9 @@
 </p>
 
 <p align="center">
-  <img src="website/public/screenshots/preferences.png" alt="Burnrate Dashboard" width="760" />
-</p>
-
-<p align="center">
-  <img src="website/public/screenshots/tray.png" alt="Burnrate Menu-Bar Quick HUD" width="380" />
+  <a href="https://jamesbrink.online/burnrate/">
+    <img src="website/public/og-card.png" alt="Burnrate menu-bar Quick HUD and multi-provider overview" width="760" />
+  </a>
 </p>
 
 ## Supported Harnesses & Providers

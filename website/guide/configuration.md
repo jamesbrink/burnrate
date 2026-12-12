@@ -2,8 +2,8 @@
 
 ## Where settings live
 
-Only non-secret account configuration is stored on disk, in a SQLite
-database. On macOS the default path is:
+By default, only non-secret account configuration is stored on disk, in a SQLite
+database (unless you explicitly opt into plaintext secret storage for a specific account). On macOS the default path is:
 
 ```
 ~/Library/Application Support/burnrate/burnrate.sqlite
