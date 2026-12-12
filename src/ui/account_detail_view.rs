@@ -440,11 +440,20 @@ fn render_provider_insights_section(
     );
     let week_str = format::format_usd(usage.week_cost_usd);
     let mtd_str = format::format_usd(usage.month_cost_usd);
-    let tokens_sub = format!(
-        "{} in / {} out",
-        format::format_tokens(usage.month_input_tokens),
-        format::format_tokens(usage.month_output_tokens)
-    );
+    let tokens_sub = if let Some(hit) = usage.cache_hit_rate_pct() {
+        format!(
+            "{} in · {} out · {:.0}% cache hit",
+            format::format_tokens(usage.month_input_tokens),
+            format::format_tokens(usage.month_output_tokens),
+            hit
+        )
+    } else {
+        format!(
+            "{} in / {} out",
+            format::format_tokens(usage.month_input_tokens),
+            format::format_tokens(usage.month_output_tokens)
+        )
+    };
     let proj_str = usage
         .projected_month_cost_usd
         .map(format::format_usd)
@@ -524,47 +533,51 @@ fn render_provider_insights_section(
         });
     }
 
-    // 14-day daily spend bar chart
-    if !usage.daily.is_empty() {
+    let cache_summary = usage.cache_hit_rate_pct().map(|hit| {
+        format!(
+            "{:.0}% hit ({} read)",
+            hit,
+            format::format_tokens(usage.month_cache_read_tokens)
+        )
+    });
+    let has_efficiency = cache_summary.is_some()
+        || usage.median_turn_duration_ms.is_some()
+        || usage.files_modified_count > 0
+        || usage.pr_count > 0
+        || !usage.top_tools.is_empty();
+
+    // 14-day daily spend bar chart + efficiency highlights
+    if !usage.daily.is_empty() || has_efficiency {
         widgets::card_frame(palette).show(ui, |ui| {
             ui.set_width(ui.available_width());
-            Sides::new().shrink_left().show(
-                ui,
-                |ui| {
-                    ui.label(
-                        RichText::new("14-Day Daily Spend")
-                            .size(14.0)
-                            .strong()
-                            .color(palette.fg),
-                    );
-                },
-                |ui| {
-                    if let Some(top) = &usage.top_model {
+            if !usage.daily.is_empty() {
+                Sides::new().shrink_left().show(
+                    ui,
+                    |ui| {
                         ui.label(
-                            RichText::new(format!("Top model: {top}"))
-                                .size(11.5)
-                                .color(palette.fg_soft),
+                            RichText::new("14-Day Daily Spend")
+                                .size(14.0)
+                                .strong()
+                                .color(palette.fg),
                         );
-                    }
-                },
-            );
-            ui.add_space(8.0);
-            widgets::daily_bar_chart(ui, palette, &usage.daily, 138.0, accent);
-
-            let cache_summary = usage.cache_hit_rate_pct().map(|hit| {
-                format!(
-                    "{:.0}% hit ({} read)",
-                    hit,
-                    format::format_tokens(usage.month_cache_read_tokens)
-                )
-            });
-            if cache_summary.is_some()
-                || usage.median_turn_duration_ms.is_some()
-                || usage.files_modified_count > 0
-                || usage.pr_count > 0
-                || !usage.top_tools.is_empty()
-            {
-                ui.add_space(10.0);
+                    },
+                    |ui| {
+                        if let Some(top) = &usage.top_model {
+                            ui.label(
+                                RichText::new(format!("Top model: {top}"))
+                                    .size(11.5)
+                                    .color(palette.fg_soft),
+                            );
+                        }
+                    },
+                );
+                ui.add_space(8.0);
+                widgets::daily_bar_chart(ui, palette, &usage.daily, 138.0, accent);
+            }
+            if has_efficiency {
+                if !usage.daily.is_empty() {
+                    ui.add_space(10.0);
+                }
                 super::insights_view::render_efficiency_strip(
                     ui,
                     palette,

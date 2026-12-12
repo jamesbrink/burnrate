@@ -12,14 +12,14 @@ readme = "README.md"
 keywords = ["usage", "quota", "claude", "codex", "egui"]
 categories = ["command-line-utilities", "gui"]
 include = [
-  "src/**",
-  ".cargo/config.toml",
-  "Cargo.toml",
-  "Cargo.lock",
-  "entitlements.macos.plist",
-  "icons/**",
-  "README.md",
-  "LICENSE",
+  "/src/**",
+  "/.cargo/config.toml",
+  "/Cargo.toml",
+  "/Cargo.lock",
+  "/entitlements.macos.plist",
+  "/icons/**",
+  "/README.md",
+  "/LICENSE",
 ]
 
 [features]

@@ -128,18 +128,16 @@ pub(crate) fn discover_aws_profiles() -> Vec<String> {
     profiles.into_iter().collect()
 }
 
-/// Fetches AWS Cost Explorer spend while strictly enforcing `max_requests` BEFORE
-/// every individual paginated `GetCostAndUsage` request so multi-page responses
-/// can never overshoot the user's configured monthly cap.
-pub(crate) async fn fetch_with_budget(
+/// Fetches AWS Cost Explorer spend while atomically reserving every single
+/// paginated `GetCostAndUsage` request via `reserve_page` BEFORE issuing it so
+/// neither multi-page responses nor concurrent processes can overshoot the cap.
+pub(crate) async fn fetch_with_reserver<F>(
     account: &AccountConfig,
-    max_requests: Option<u32>,
-) -> std::result::Result<AwsFetchOutcome, AwsFetchError> {
-    if max_requests == Some(0) {
-        return Err(AwsFetchError::before_cost_explorer(anyhow!(
-            "Monthly AWS Cost Explorer request cap reached."
-        )));
-    }
+    mut reserve_page: F,
+) -> std::result::Result<AwsFetchOutcome, AwsFetchError>
+where
+    F: FnMut() -> Result<bool>,
+{
     let shared_config = sdk_config(account).await;
     let identity = caller_identity(&shared_config)
         .await
@@ -162,7 +160,7 @@ pub(crate) async fn fetch_with_budget(
             key: "SERVICE".to_string(),
         })),
         &mut requests_made,
-        max_requests,
+        &mut reserve_page,
         &mut cap_truncated,
     )
     .await
@@ -176,12 +174,6 @@ pub(crate) async fn fetch_with_budget(
             category_results.push((category, result));
             continue;
         }
-        if let Some(limit) = max_requests
-            && requests_made >= limit
-        {
-            cap_truncated = true;
-            break;
-        }
         let filter = category_filter_expression(category)
             .map_err(|err| AwsFetchError::after_cost_explorer(err, requests_made))?;
         let group_by = group_definition(category.group_by.as_ref());
@@ -191,13 +183,23 @@ pub(crate) async fn fetch_with_budget(
             filter,
             group_by,
             &mut requests_made,
-            max_requests,
+            &mut reserve_page,
             &mut cap_truncated,
         )
-        .await
-        .with_context(|| format!("AWS Cost Explorer failed for category '{}'", category.label))
-        .map_err(|err| AwsFetchError::after_cost_explorer(err, requests_made))?;
-        category_results.push((category, result));
+        .await;
+        match result {
+            Ok(res) => category_results.push((category, res)),
+            Err(_) if cap_truncated => break,
+            Err(err) => {
+                return Err(AwsFetchError::after_cost_explorer(
+                    err.context(format!(
+                        "AWS Cost Explorer failed for category '{}'",
+                        category.label
+                    )),
+                    requests_made,
+                ));
+            }
+        }
     }
 
     let mut snapshot = snapshot_from_costs(account, &identity, overall, &category_results);
@@ -348,15 +350,18 @@ async fn caller_identity(config: &aws_types::SdkConfig) -> Result<String> {
     Ok(format!("{account} ({arn})"))
 }
 
-async fn query_cost(
+async fn query_cost<F>(
     client: &CostExplorerClient,
     period: DateInterval,
     filter: Option<Expression>,
     group_by: Option<GroupDefinition>,
     requests_made: &mut u32,
-    max_requests: Option<u32>,
+    reserve_page: &mut F,
     cap_truncated: &mut bool,
-) -> Result<CostQueryResult> {
+) -> Result<CostQueryResult>
+where
+    F: FnMut() -> Result<bool>,
+{
     let mut next_page_token: Option<String> = None;
     let mut aggregate = CostQueryResult {
         unit: USD.to_string(),
@@ -364,13 +369,15 @@ async fn query_cost(
     };
 
     loop {
-        if let Some(limit) = max_requests
-            && *requests_made >= limit
-        {
+        // Atomically reserve this page in SQLite BEFORE calling AWS so neither
+        // concurrent processes nor a mid-fetch crash can overshoot the cap.
+        let allowed = reserve_page()
+            .context("Blocked billable AWS Cost Explorer page: cap accounting failed")?;
+        if !allowed {
+            *cap_truncated = true;
             if aggregate.pages == 0 {
                 return Err(anyhow!("Monthly AWS Cost Explorer request cap reached."));
             }
-            *cap_truncated = true;
             break;
         }
         let mut request = client
@@ -388,8 +395,6 @@ async fn query_cost(
             request = request.next_page_token(token);
         }
 
-        // Count every attempted Cost Explorer GetCostAndUsage page before awaiting
-        // so mid-pagination failures still accurately record billable pages.
         *requests_made = requests_made.saturating_add(1);
         let page = request
             .send()

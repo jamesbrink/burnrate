@@ -365,8 +365,33 @@ pub(crate) fn is_managed_cli_dir(path: &Path) -> bool {
     let Ok(root) = config_dir() else {
         return false;
     };
-    let cli_root = root.join("cli");
-    path.starts_with(&cli_root) && path != cli_root
+    is_managed_cli_dir_under(&root.join("cli"), path)
+}
+
+fn is_managed_cli_dir_under(cli_root: &Path, path: &Path) -> bool {
+    if path
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return false;
+    }
+    if !path.starts_with(cli_root) || path == cli_root {
+        return false;
+    }
+    // Reject symlinks on the target or any intermediate ancestor inside `cli_root`.
+    if fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
+        return false;
+    }
+    if let Some(parent) = path.parent()
+        && fs::symlink_metadata(parent).is_ok_and(|m| m.file_type().is_symlink())
+    {
+        return false;
+    }
+    // When both exist on disk, require canonical containment inside canonical `cli_root`.
+    if let (Ok(canon_root), Ok(canon_path)) = (fs::canonicalize(cli_root), fs::canonicalize(path)) {
+        return canon_path.starts_with(&canon_root) && canon_path != canon_root;
+    }
+    true
 }
 
 pub(crate) fn existing_managed_cli_dirs() -> Vec<PathBuf> {
@@ -378,6 +403,9 @@ pub(crate) fn existing_managed_cli_dirs() -> Vec<PathBuf> {
 
 fn managed_cli_dirs_under(cli_root: &Path) -> Vec<PathBuf> {
     let mut dirs = Vec::new();
+    if fs::symlink_metadata(cli_root).is_ok_and(|m| m.file_type().is_symlink()) {
+        return dirs;
+    }
     let Ok(providers) = fs::read_dir(cli_root) else {
         return dirs;
     };
@@ -392,12 +420,22 @@ fn managed_cli_dirs_under(cli_root: &Path) -> Vec<PathBuf> {
         if !known_provider {
             continue;
         }
-        let Ok(accounts) = fs::read_dir(provider.path()) else {
+        let provider_path = provider.path();
+        if fs::symlink_metadata(&provider_path)
+            .map(|m| !m.file_type().is_dir() || m.file_type().is_symlink())
+            .unwrap_or(true)
+        {
+            continue;
+        }
+        let Ok(accounts) = fs::read_dir(&provider_path) else {
             continue;
         };
         for account in accounts.flatten() {
             let path = account.path();
-            if path.is_dir() {
+            if fs::symlink_metadata(&path)
+                .map(|m| m.file_type().is_dir() && !m.file_type().is_symlink())
+                .unwrap_or(false)
+            {
                 dirs.push(path);
             }
         }
@@ -468,5 +506,20 @@ mod tests {
 
         let found = managed_cli_dirs_under(dir.path());
         assert_eq!(found.len(), 2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn managed_cli_dirs_skips_symlinks_escaping_root() {
+        let cli_root = tempdir().unwrap();
+        let outside = tempdir().unwrap();
+        fs::create_dir_all(outside.path().join("victim-account")).unwrap();
+        std::os::unix::fs::symlink(outside.path(), cli_root.path().join("claude-code")).unwrap();
+
+        assert!(managed_cli_dirs_under(cli_root.path()).is_empty());
+        assert!(!is_managed_cli_dir_under(
+            cli_root.path(),
+            &cli_root.path().join("claude-code/victim-account")
+        ));
     }
 }

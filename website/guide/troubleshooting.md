@@ -44,14 +44,10 @@ step instead of the link step, so the linker pin alone doesn't cover it:
 ```
 gcc: error: unrecognized command-line option '-mmacos-version-min=11.0';
 did you mean '-mmacosx-version-min='?
-error: failed to run custom build command for `mac-notification-sys`
+error: failed to run custom build command for `zstd-sys` (or another C crate)
 ```
 
-Build scripts that compile C/Objective-C through the Rust `cc` crate
-(Burnrate's macOS notification dependency `mac-notification-sys`, among
-others in the wider ecosystem) pass clang-only flags such as
-`-mmacos-version-min`; GNU GCC only knows the `-mmacosx-version-min=`
-spelling and aborts.
+Build scripts that compile C/Objective-C through the Rust `cc` crate pass clang-only flags such as `-mmacos-version-min`; GNU GCC only knows the `-mmacosx-version-min=` spelling and aborts.
 
 The `cc` crate honors compiler overrides from the environment. Permanent —
 add to `~/.cargo/config.toml`, alongside the linker pins from the section
@@ -121,7 +117,7 @@ missing-subscription state, refresh the login:
 claude auth login
 ```
 
-Or use **Sign in again** on the account in Preferences — for the
+Or use **Re-auth** on the account in **Accounts** (or Account Detail) — for the
 auto-detected account it refreshes your real `~/.claude` session.
 
 ## A secondary Claude account reports an expired token
@@ -131,7 +127,7 @@ manages (added via browser sign-in) refreshed automatically, so an "OAuth
 token is expired" error on a secondary account should self-heal within one
 refresh cycle on Burnrate 0.1.10+. If it persists, the refresh token itself
 has been revoked (for example, the same account was signed in somewhere else —
-Claude refresh tokens are single-use) and a **Sign in again** from Preferences
+Claude refresh tokens are single-use) and a **Re-auth** from **Accounts**
 is required.
 
 Burnrate never refreshes your primary `~/.claude` login; your own `claude`

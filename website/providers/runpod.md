@@ -8,7 +8,7 @@ storage costs.
 
 1. Create an API key in the
    [Runpod console](https://www.runpod.io/console/user/settings).
-2. In **Preferences → Add account → Runpod**, paste the key.
+2. In **Accounts → Add Account → Runpod**, paste the key (or set `RUNPOD_API_KEY` for auto-discovery).
 
 The key is stored in the OS keyring by default (plaintext storage is an
 explicit opt-in per account).

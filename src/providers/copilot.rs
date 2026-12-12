@@ -115,7 +115,7 @@ impl UsageSource {
         match self {
             UsageSource::Billing => "Premium requests from GitHub billing.".to_string(),
             UsageSource::LocalEstimate => {
-                "Local estimate — counts Copilot CLI sessions on this Mac only.".to_string()
+                "Local estimate — counts Copilot CLI sessions on this machine only.".to_string()
             }
             UsageSource::BillingFallback { reason } => {
                 format!("GitHub billing unavailable ({reason}); showing local CLI estimate.")

@@ -122,49 +122,57 @@ fn is_checksum_or_sig(lower_name: &str) -> bool {
 }
 
 fn pick_platform_asset(assets: &[GhAsset]) -> Option<String> {
+    pick_platform_asset_for(assets, std::env::consts::OS, std::env::consts::ARCH)
+}
+
+fn pick_platform_asset_for(assets: &[GhAsset], os: &str, arch: &str) -> Option<String> {
     let candidates: Vec<&GhAsset> = assets
         .iter()
         .filter(|a| !is_checksum_or_sig(&a.name.to_ascii_lowercase()))
         .collect();
 
-    #[cfg(target_os = "macos")]
-    let (ext_priority, arch_tokens): (&[&str], &[&str]) = (
-        &[".dmg", ".app.tar.gz", ".tar.gz"],
-        if cfg!(target_arch = "aarch64") {
-            &["arm64", "aarch64", "universal"]
-        } else {
-            &["x86_64", "x64", "amd64", "universal"]
-        },
-    );
-    #[cfg(target_os = "linux")]
-    let (ext_priority, arch_tokens): (&[&str], &[&str]) = (
-        &[".appimage", ".deb", ".tar.gz"],
-        if cfg!(target_arch = "aarch64") {
-            &["aarch64", "arm64"]
-        } else {
-            &["x86_64", "amd64"]
-        },
-    );
-    #[cfg(target_os = "windows")]
-    let (ext_priority, arch_tokens): (&[&str], &[&str]) = (&[".msi", ".exe", ".zip"], &["x86_64"]);
-    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
-    let (ext_priority, arch_tokens): (&[&str], &[&str]) = (&[], &[]);
+    let (ext_priority, arch_tokens, forbidden_os_tokens): (&[&str], &[&str], &[&str]) = match os {
+        "macos" => (
+            &[".dmg", ".app.tar.gz"],
+            if arch == "aarch64" {
+                &["arm64", "aarch64", "universal"]
+            } else {
+                &["x86_64", "x64", "amd64", "universal"]
+            },
+            &["linux", "windows", "win32", "win64"],
+        ),
+        "linux" => (
+            &[".appimage", ".deb", ".tar.gz"],
+            if arch == "aarch64" {
+                &["aarch64", "arm64"]
+            } else {
+                &["x86_64", "amd64"]
+            },
+            &[
+                "darwin", "macos", "osx", "apple", "windows", "win32", "win64",
+            ],
+        ),
+        "windows" => (
+            &[".msi", ".exe", ".zip"],
+            if arch == "aarch64" {
+                &["aarch64", "arm64"]
+            } else {
+                &["x86_64", "x64", "amd64"]
+            },
+            &["darwin", "macos", "linux"],
+        ),
+        _ => (&[], &[], &[]),
+    };
 
-    // Pass 1: exact extension + matching CPU architecture.
+    // Match exact OS-compatible extension + matching CPU architecture (never fall
+    // back to a wrong-OS or wrong-CPU archive; let the UI link to the release page).
     for ext in ext_priority {
         if let Some(asset) = candidates.iter().find(|a| {
             let lower = a.name.to_ascii_lowercase();
-            lower.ends_with(ext) && arch_tokens.iter().any(|t| lower.contains(t))
+            lower.ends_with(ext)
+                && !forbidden_os_tokens.iter().any(|bad| lower.contains(bad))
+                && arch_tokens.iter().any(|t| lower.contains(t))
         }) {
-            return Some(asset.browser_download_url.clone());
-        }
-    }
-    // Pass 2: exact extension regardless of arch label.
-    for ext in ext_priority {
-        if let Some(asset) = candidates
-            .iter()
-            .find(|a| a.name.to_ascii_lowercase().ends_with(ext))
-        {
             return Some(asset.browser_download_url.clone());
         }
     }
@@ -225,6 +233,34 @@ mod tests {
         assert!(
             !picked.ends_with(".sha256"),
             "picked checksum asset: {picked}"
+        );
+    }
+
+    #[test]
+    fn pick_platform_asset_never_picks_wrong_os_or_arch() {
+        let assets = vec![
+            GhAsset {
+                name: "Burnrate_0.3.0_arm64.dmg".to_string(),
+                browser_download_url: "https://example.com/arm64.dmg".to_string(),
+            },
+            GhAsset {
+                name: "burnrate-v0.3.0-x86_64-linux.tar.gz".to_string(),
+                browser_download_url: "https://example.com/x86_64-linux.tar.gz".to_string(),
+            },
+        ];
+        // Intel macOS must NOT pick the Linux x86_64 tarball or arm64 DMG
+        assert_eq!(pick_platform_asset_for(&assets, "macos", "x86_64"), None);
+        // ARM Linux must NOT pick the x86_64 Linux tarball
+        assert_eq!(pick_platform_asset_for(&assets, "linux", "aarch64"), None);
+        // Apple Silicon macOS picks the arm64 DMG
+        assert_eq!(
+            pick_platform_asset_for(&assets, "macos", "aarch64").as_deref(),
+            Some("https://example.com/arm64.dmg")
+        );
+        // x86_64 Linux picks the x86_64 Linux tarball
+        assert_eq!(
+            pick_platform_asset_for(&assets, "linux", "x86_64").as_deref(),
+            Some("https://example.com/x86_64-linux.tar.gz")
         );
     }
 }

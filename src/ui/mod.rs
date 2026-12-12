@@ -876,6 +876,7 @@ impl BurnrateApp {
         while let Ok(action) = self.tray_rx.try_recv() {
             match action {
                 TrayAction::ToggleHud { anchor } => self.toggle_hud(ctx, anchor),
+                #[cfg(target_os = "macos")]
                 TrayAction::DismissHud => self.close_hud(ctx),
                 TrayAction::OpenDashboard => {
                     self.close_hud(ctx);

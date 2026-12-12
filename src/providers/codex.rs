@@ -107,8 +107,18 @@ pub(crate) fn detect() -> Option<AccountConfig> {
 
 pub(crate) async fn fetch(http: &Client, account: &AccountConfig) -> Result<UsageSnapshot> {
     let email = read_codex_email(account.cli_config_dir());
+    // Only route directly to the HTTP endpoint when an explicit endpoint override
+    // is configured OR the user explicitly stored a manual Codex token (keyring/plaintext).
+    // Auto-detected `~/.codex/auth.json` and managed CLI dirs MUST stay on the app-server
+    // path so Codex refreshes OAuth tokens automatically.
+    let has_manual_secret = account.keyring_account.is_some()
+        || account
+            .plaintext_secret
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty());
     let mut snapshot = if account.endpoint_override.is_some()
         || std::env::var("BURNRATE_CODEX_RATE_LIMITS_URL").is_ok()
+        || has_manual_secret
     {
         fetch_http_override(http, account).await?
     } else {

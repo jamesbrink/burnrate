@@ -8,7 +8,7 @@ monthly allowance. The allowance resets on the **1st of each month at
 
 If you use the **Copilot CLI**, Burnrate auto-detects it from
 `~/.copilot/session-state` — no configuration needed. You can also add it
-manually via **Preferences → Add account → GitHub Copilot**.
+manually via **Accounts → Add Account → GitHub Copilot**.
 
 Pick your **plan** so usage becomes a quota with warning/critical status:
 
@@ -44,7 +44,7 @@ the local estimate with an explanatory note instead of erroring.
 
 ## Caveats
 
-- The local estimate counts **Copilot CLI sessions on this Mac only**.
+- The local estimate counts **Copilot CLI sessions on this machine only** (UTC month boundary matching the 1st-of-month `00:00 UTC` reset).
 - `SCRIBER_COPILOT_DIR` (or legacy `CLAUDEX_COPILOT_DIR`) overrides the detected `~/.copilot` location for
   both detection and indexing.
 - Copilot usage also appears in [Local insights](/guide/local-insights)

@@ -62,9 +62,28 @@ struct ProviderCacheEntry {
 
 impl ProviderClient {
     pub(crate) fn new() -> Self {
+        // Forbid cross-origin redirects on credentialed provider requests so
+        // non-Authorization headers (e.g. Anthropic's `x-api-key`) can never be
+        // forwarded to a different scheme/host/port.
+        let same_origin_redirects = reqwest::redirect::Policy::custom(|attempt| {
+            if attempt.previous().len() >= 5 {
+                return attempt.error("too many redirects");
+            }
+            if let Some(prev) = attempt.previous().last() {
+                let next = attempt.url();
+                let same_origin = prev.scheme() == next.scheme()
+                    && prev.host_str() == next.host_str()
+                    && prev.port_or_known_default() == next.port_or_known_default();
+                if !same_origin {
+                    return attempt.error("blocked cross-origin redirect for credentialed request");
+                }
+            }
+            attempt.follow()
+        });
         Self {
             http: Client::builder()
                 .timeout(PROVIDER_TIMEOUT)
+                .redirect(same_origin_redirects)
                 .build()
                 .expect("provider HTTP client should build"),
             cache: Arc::new(Mutex::new(HashMap::new())),
@@ -115,13 +134,12 @@ impl ProviderClient {
         };
 
         // Enforce the hard monthly AWS Cost Explorer request cap BEFORE making any AWS API call
-        // and pass the exact remaining allowance into `aws::fetch_with_budget` so paginated
-        // responses can never overshoot the displayed maximum. Fails closed if usage accounting
-        // cannot be read from SQLite.
-        let mut aws_remaining_budget: Option<u32> = None;
+        // (and reserve every paginated request atomically in SQLite inside `aws::fetch_with_reserver`
+        // so concurrent processes or crashes can never overshoot the cap). Fails closed if usage
+        // accounting cannot be read from SQLite.
+        let aws_month_key = storage::current_month_key();
         if account.provider == ProviderKind::Aws && settings.aws_monthly_request_cap > 0 {
-            let month_key = storage::current_month_key();
-            match store.aws_api_usage_for_month(&month_key, settings.aws_monthly_request_cap) {
+            match store.aws_api_usage_for_month(&aws_month_key, settings.aws_monthly_request_cap) {
                 Ok(stats) => {
                     if stats.cap_reached() {
                         let msg = format!(
@@ -139,8 +157,6 @@ impl ProviderClient {
                         }
                         return error_snapshot(account, anyhow!(msg));
                     }
-                    aws_remaining_budget =
-                        Some(stats.monthly_cap.saturating_sub(stats.requests_used));
                 }
                 Err(err) => {
                     let msg = format!(
@@ -172,7 +188,12 @@ impl ProviderClient {
             ProviderKind::AnthropicApi => anthropic_api::fetch(&self.http, account).await,
             ProviderKind::OpenAiApi => openai_api::fetch(&self.http, account).await,
             ProviderKind::Aws => {
-                match aws::fetch_with_budget(account, aws_remaining_budget).await {
+                let cap = settings.aws_monthly_request_cap;
+                match aws::fetch_with_reserver(account, || {
+                    store.try_reserve_aws_api_request(&aws_month_key, cap)
+                })
+                .await
+                {
                     Ok(outcome) => {
                         aws_billable_requests_made = outcome.billable_requests;
                         Ok(outcome.snapshot)
@@ -192,11 +213,6 @@ impl ProviderClient {
             | ProviderKind::RooCode
             | ProviderKind::OpenClaw => local_harness::fetch(account).await,
         };
-
-        if aws_billable_requests_made > 0 {
-            let month_key = storage::current_month_key();
-            let _ = store.record_aws_api_requests(&month_key, aws_billable_requests_made);
-        }
 
         let revision_ms = account.updated_at.timestamp_millis();
         match result {
@@ -377,14 +393,25 @@ fn apply_thresholds(mut snapshot: UsageSnapshot, settings: &AppSettings) -> Usag
         }
     }
     if any_recomputed && !snapshot.usage_buckets.is_empty() {
-        let scored: Vec<_> = snapshot
-            .usage_buckets
-            .iter()
-            .filter(|b| !b.id.eq_ignore_ascii_case("local-projected"))
-            .cloned()
-            .collect();
-        if !scored.is_empty() {
-            snapshot.status = overall_status(&scored);
+        // Nous Portal intentionally remains Healthy when `subscription-credits` hits $0
+        // as long as `total-credits` (which includes purchased top-up credits) is positive.
+        let nous_has_total_credits = snapshot.provider == ProviderKind::Nous
+            && snapshot
+                .usage_buckets
+                .iter()
+                .any(|b| b.id == "total-credits" && b.remaining.is_some_and(|r| r > 0.0));
+        if nous_has_total_credits {
+            snapshot.status = SnapshotStatus::Healthy;
+        } else {
+            let scored: Vec<_> = snapshot
+                .usage_buckets
+                .iter()
+                .filter(|b| !b.id.eq_ignore_ascii_case("local-projected"))
+                .cloned()
+                .collect();
+            if !scored.is_empty() {
+                snapshot.status = overall_status(&scored);
+            }
         }
     }
     snapshot
@@ -1192,5 +1219,47 @@ mod tests {
         let updated = apply_thresholds(snap, &settings);
         assert_eq!(updated.status, SnapshotStatus::Warning);
         assert_eq!(updated.usage_buckets[0].status, SnapshotStatus::Warning);
+    }
+
+    #[test]
+    fn apply_thresholds_preserves_nous_healthy_when_purchased_credits_remain() {
+        let settings = AppSettings::default();
+        let snap = UsageSnapshot {
+            account_id: "nous-1".to_string(),
+            provider: ProviderKind::Nous,
+            label: "Nous Portal".to_string(),
+            status: SnapshotStatus::Healthy,
+            email: None,
+            subscription: None,
+            usage_buckets: vec![
+                UsageBucketSnapshot {
+                    id: "total-credits".to_string(),
+                    label: "Total credits".to_string(),
+                    window: None,
+                    used: 0.0,
+                    limit: None,
+                    remaining: Some(42.50),
+                    unit: "USD".to_string(),
+                    reset_at: None,
+                    status: SnapshotStatus::Healthy,
+                },
+                UsageBucketSnapshot {
+                    id: "subscription-credits".to_string(),
+                    label: "Subscription credits".to_string(),
+                    window: None,
+                    used: 0.0,
+                    limit: Some(110.0),
+                    remaining: Some(0.0),
+                    unit: "USD".to_string(),
+                    reset_at: None,
+                    status: SnapshotStatus::Exhausted,
+                },
+            ],
+            quota: None,
+            message: None,
+            fetched_at: Utc::now(),
+        };
+        let updated = apply_thresholds(snap, &settings);
+        assert_eq!(updated.status, SnapshotStatus::Healthy);
     }
 }

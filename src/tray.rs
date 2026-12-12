@@ -39,6 +39,7 @@ pub(crate) enum TrayAction {
     ToggleHud {
         anchor: Option<TrayClickAnchor>,
     },
+    #[cfg(target_os = "macos")]
     DismissHud,
     OpenDashboard,
     OpenFromNotification {
@@ -556,6 +557,7 @@ pub(crate) fn invalidate_macos_hud_shadow() {}
 /// screen's usable top edge (`visible_top`), and clamped inside `[vis_left + 8, vis_right - width - 8]`.
 /// Works cleanly across multi-monitor setups including monitors to the left
 /// (`vis_left < 0`) or above (`vis_top < 0`) the primary display.
+#[cfg(any(target_os = "macos", test))]
 fn compute_clamped_hud_pos(
     anchor_center_x: f32,
     hud_width: f32,

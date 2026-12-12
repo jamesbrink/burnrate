@@ -27,7 +27,7 @@ use crate::models::{
 
 const TIMELINE_DAYS: usize = 14;
 const TOP_LIMIT: usize = 5;
-const TOOL_QUERY_LIMIT: usize = 64;
+const TOOL_QUERY_LIMIT: usize = 256;
 
 /// Every Burnrate provider backed by local session transcripts in `scriber 0.17`.
 pub(crate) const ALL_LOCAL_INSIGHT_PROVIDERS: &[ProviderKind] = &[
@@ -218,7 +218,7 @@ fn try_collect(
         rows.iter().map(|r| r.month_cache_creation_tokens).sum();
     let total_projected_month_cost_usd =
         projected_month_cost(total_month_cost_usd, now.date_naive());
-    let combined_daily = merge_daily_series(&rows);
+    let combined_daily = merge_daily_series(&rows, now.date_naive());
 
     let (median_turn_duration_ms, total_files_modified, total_prs, top_tools, top_projects) =
         if active_kinds.is_empty() {
@@ -276,8 +276,16 @@ fn try_collect(
     })
 }
 
-fn merge_daily_series(rows: &[ProviderLocalUsage]) -> Vec<LocalDailyUsage> {
+fn merge_daily_series(rows: &[ProviderLocalUsage], today: NaiveDate) -> Vec<LocalDailyUsage> {
+    if rows.is_empty() {
+        return Vec::new();
+    }
     let mut by_date: BTreeMap<String, (f64, i64)> = BTreeMap::new();
+    for offset in (0..TIMELINE_DAYS as i64).rev() {
+        if let Some(date) = today.checked_sub_days(chrono::Days::new(offset as u64)) {
+            by_date.insert(date.format("%Y-%m-%d").to_string(), (0.0, 0));
+        }
+    }
     for provider in rows {
         for day in &provider.daily {
             let entry = by_date.entry(day.date.clone()).or_insert((0.0, 0));
@@ -312,12 +320,19 @@ fn harness_usage(
     let month_filter = since(start_of_month(now));
     let month = client.cost_summary(None, month_filter.clone())?;
     let week = client.cost_summary(None, since("7d".to_string()))?;
-    if month.session_count == 0 && month.cost_usd <= 0.0 && week.session_count == 0 {
+    let timeline = client.timeline(since(format!("{TIMELINE_DAYS}d")), false, TIMELINE_DAYS)?;
+    let has_timeline_activity = timeline
+        .iter()
+        .any(|row| row.session_count > 0 || row.cost_usd > 0.0);
+    if month.session_count == 0
+        && month.cost_usd <= 0.0
+        && week.session_count == 0
+        && !has_timeline_activity
+    {
         return Ok(None);
     }
 
     let today = client.cost_summary(None, since(start_of_day(now)))?;
-    let timeline = client.timeline(since(format!("{TIMELINE_DAYS}d")), false, TIMELINE_DAYS)?;
     let (top_model, model_distribution) =
         model_breakdown(client.models(None, month_filter.clone())?);
     let top_projects = project_breakdown(client.projects(None, month_filter.clone(), TOP_LIMIT)?);
@@ -347,7 +362,7 @@ fn harness_usage(
         top_model,
         model_distribution,
         top_projects,
-        daily: daily_series(timeline),
+        daily: daily_series(timeline, now.date_naive()),
     }))
 }
 
@@ -391,17 +406,26 @@ fn canonical_tool_breakdown(rows: Vec<ToolRow>) -> Vec<LocalToolUsage> {
     list
 }
 
-fn daily_series(rows: Vec<TimelineRow>) -> Vec<LocalDailyUsage> {
-    let mut daily: Vec<LocalDailyUsage> = rows
+fn daily_series(rows: Vec<TimelineRow>, today: NaiveDate) -> Vec<LocalDailyUsage> {
+    let mut by_date: BTreeMap<String, (f64, i64)> = BTreeMap::new();
+    for offset in (0..TIMELINE_DAYS as i64).rev() {
+        if let Some(date) = today.checked_sub_days(chrono::Days::new(offset as u64)) {
+            by_date.insert(date.format("%Y-%m-%d").to_string(), (0.0, 0));
+        }
+    }
+    for row in rows {
+        let entry = by_date.entry(row.bucket).or_insert((0.0, 0));
+        entry.0 += row.cost_usd;
+        entry.1 += row.session_count;
+    }
+    by_date
         .into_iter()
-        .map(|row| LocalDailyUsage {
-            date: row.bucket,
-            cost_usd: row.cost_usd,
-            sessions: row.session_count,
+        .map(|(date, (cost_usd, sessions))| LocalDailyUsage {
+            date,
+            cost_usd,
+            sessions,
         })
-        .collect();
-    daily.sort_by(|a, b| a.date.cmp(&b.date));
-    daily
+        .collect()
 }
 
 fn model_breakdown(rows: Vec<ModelUsageRow>) -> (Option<String>, Vec<LocalModelUsage>) {
@@ -454,6 +478,17 @@ fn start_of_month(now: DateTime<Local>) -> String {
     local_midnight(first).to_rfc3339()
 }
 
+fn start_of_month_utc(now: DateTime<Utc>) -> String {
+    let first = now
+        .date_naive()
+        .with_day(1)
+        .expect("day 1 exists")
+        .and_hms_opt(0, 0, 0)
+        .expect("midnight exists")
+        .and_utc();
+    first.to_rfc3339()
+}
+
 fn local_midnight(date: NaiveDate) -> DateTime<Utc> {
     let naive = date.and_hms_opt(0, 0, 0).expect("midnight exists");
     naive
@@ -478,7 +513,8 @@ fn premium_requests_blocking(state_dir: Option<PathBuf>) -> Result<u64> {
     })?;
     let filter = Filter {
         providers: vec![Provider::Copilot],
-        since: Some(start_of_month(Local::now())),
+        // Copilot premium request allowances reset on the 1st of each month at 00:00 UTC.
+        since: Some(start_of_month_utc(Utc::now())),
         ..Filter::default()
     };
     let sessions = client.sessions(None, None, filter, 100_000)?;

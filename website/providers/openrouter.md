@@ -7,7 +7,7 @@ OpenRouter credits API.
 
 1. Create an API key at
    [openrouter.ai/keys](https://openrouter.ai/keys).
-2. In **Preferences → Add account → OpenRouter**, paste the key.
+2. In **Accounts → Add Account → OpenRouter**, paste the key (or set `OPENROUTER_API_KEY` for auto-discovery).
 
 The key is stored in the OS keyring by default (plaintext storage is an
 explicit opt-in per account).

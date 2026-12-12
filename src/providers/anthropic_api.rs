@@ -162,18 +162,20 @@ pub(crate) async fn fetch(http: &Client, account: &AccountConfig) -> Result<Usag
 }
 
 fn sum_page_usd(page: &CostReportPage) -> f64 {
-    let mut total = 0.0;
+    // Anthropic's `/v1/organizations/cost_report` returns `amount` as a decimal
+    // string in lowest currency units (USD cents), so divide by 100.0 for USD.
+    let mut total_cents = 0.0;
     for entry in &page.data {
         if let Some(amount) = entry.amount.as_ref().and_then(parse_amount) {
-            total += amount;
+            total_cents += amount;
         }
         for item in &entry.results {
             if let Some(amount) = item.amount.as_ref().and_then(parse_amount) {
-                total += amount;
+                total_cents += amount;
             }
         }
     }
-    total
+    total_cents / 100.0
 }
 
 fn parse_amount(value: &serde_json::Value) -> Option<f64> {
@@ -198,8 +200,8 @@ mod tests {
             .and(header("x-api-key", "sk-ant-admin-test"))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
                 "data": [
-                    { "starting_at": "2026-12-01T00:00:00Z", "amount": "14.25" },
-                    { "starting_at": "2026-12-02T00:00:00Z", "results": [{ "amount": "5.75" }] }
+                    { "starting_at": "2026-12-01T00:00:00Z", "amount": "1425.00" },
+                    { "starting_at": "2026-12-02T00:00:00Z", "results": [{ "amount": "575" }] }
                 ],
                 "has_more": false,
                 "next_page": null

@@ -14,20 +14,55 @@ jobs:
   nightly-macos:
     if: ${{ github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success' }}
     runs-on: macos-15
+    env:
+      TARGET_SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TARGET_SHA }}
       - uses: dtolnay/rust-toolchain@stable
-      - run: ./scripts/package-dmg
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - name: Import Developer ID certificate
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+        run: |
+          if [ -z "$APPLE_CERTIFICATE" ] || [ -z "$APPLE_SIGNING_IDENTITY" ]; then
+            echo "Developer ID signing secrets not configured; skipping keychain import."
+            exit 0
+          fi
+          KEYCHAIN_PATH="$RUNNER_TEMP/burnrate-signing.keychain-db"
+          KEYCHAIN_PASS="$(uuidgen)"
+          echo "KEYCHAIN_PATH=$KEYCHAIN_PATH" >> "$GITHUB_ENV"
+          CERT_PATH="$RUNNER_TEMP/certificate.p12"
+          echo "$APPLE_CERTIFICATE" | base64 --decode > "$CERT_PATH"
+          security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+          security unlock-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security import "$CERT_PATH" -P "$APPLE_CERTIFICATE_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security list-keychains -d user -s "$KEYCHAIN_PATH" $(security list-keychains -d user | tr -d '"')
+          rm -f "$CERT_PATH"
+      - name: Build universal macOS DMG
+        env:
+          BURNRATE_UNIVERSAL: "1"
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+        run: ./scripts/package-dmg
+      - name: Clean up temporary signing keychain
+        if: always() && env.KEYCHAIN_PATH != ''
+        run: security delete-keychain "$KEYCHAIN_PATH" || true
       - name: Publish rolling nightly release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           dmg="$(find target/release/bundle -name '*.dmg' | head -1)"
-          shasum -a 256 "$dmg" > "${dmg}.sha256"
+          (cd "$(dirname "$dmg")" && shasum -a 256 "$(basename "$dmg")") > "${dmg}.sha256"
           gh release delete nightly --yes || true
-          git tag -f nightly
+          git tag -f nightly "$TARGET_SHA"
           git push -f origin nightly
           gh release create nightly "$dmg" "${dmg}.sha256" \
             --prerelease \
-            --title "Burnrate Nightly (${GITHUB_SHA::7})" \
-            --notes "Automated nightly build from \`main\` (${GITHUB_SHA})."
+            --title "Burnrate Nightly (${TARGET_SHA::7})" \
+            --notes "Automated nightly build from \`main\` (${TARGET_SHA})."

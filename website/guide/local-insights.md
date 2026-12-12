@@ -32,7 +32,7 @@ shared when several accounts exist.
 
 ## Turning it off
 
-Disable **Settings → Enable Local Insights** (or toggle it directly on the **Local Insights** tab) and Burnrate immediately clears cached local burn metrics and stops reading session logs. Headless inspection is available via:
+Disable **Settings → Enable Local Insights** (or toggle it directly on the **Local Insights** tab) and Burnrate immediately hides the HUD local burn strip, clears cached local analytics, and stops background cross-harness insight scans (any explicitly enabled Local Harness or local-fallback Copilot account cards still read their own local logs until disabled in **Accounts**). Headless inspection is available via:
 
 ```sh
 burnrate debug insights

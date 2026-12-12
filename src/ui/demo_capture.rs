@@ -72,7 +72,7 @@ pub(crate) fn run(out_dir: PathBuf) -> i32 {
 
     let viewport = ViewportBuilder::default()
         .with_title("Burnrate Demo Capture")
-        .with_inner_size([1080.0, 720.0])
+        .with_inner_size([1080.0, 756.0])
         .with_decorations(false)
         .with_transparent(true)
         .with_resizable(false)

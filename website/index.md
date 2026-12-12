@@ -29,7 +29,7 @@ features:
   - icon: 👥
     title: Multi-account & device auth
     details:
-      Sign in extra Claude Code, Codex, and Antigravity accounts via browser OAuth, Codex --device-auth, or long-lived claude setup-token. Each account stays isolated in its own CLI dir.
+      Sign in extra Claude Code and Codex accounts in isolated CLI directories via browser OAuth, Codex --device-auth, or long-lived claude setup-token, plus monitor your active Antigravity CLI login.
   - icon: 🔔
     title: Smart quota & error alerts
     details:

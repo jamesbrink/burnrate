@@ -196,6 +196,7 @@ impl ConfigStore {
         })
     }
 
+    #[cfg(test)]
     pub(crate) fn record_aws_api_requests(&self, month_key: &str, count: u32) -> Result<u32> {
         if count == 0 {
             return Ok(self.aws_api_usage_for_month(month_key, 0)?.requests_used);
@@ -216,6 +217,43 @@ impl ConfigStore {
             |row| row.get(0),
         )?;
         Ok(total.max(0) as u32)
+    }
+
+    /// Atomically reserve 1 billable AWS Cost Explorer request in SQLite BEFORE
+    /// sending the HTTP page. Uses an IMMEDIATE transaction so even concurrent
+    /// Burnrate processes or a crash mid-fetch can never overshoot `monthly_cap`.
+    /// When `monthly_cap == 0` (uncapped), increments unconditionally and returns `Ok(true)`.
+    pub(crate) fn try_reserve_aws_api_request(
+        &self,
+        month_key: &str,
+        monthly_cap: u32,
+    ) -> Result<bool> {
+        let mut conn = self.conn.lock().expect("config store lock");
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let current: i64 = tx
+            .query_row(
+                "SELECT request_count FROM aws_api_usage WHERE month_key = ?1",
+                params![month_key],
+                |row| row.get(0),
+            )
+            .optional()?
+            .unwrap_or(0)
+            .max(0);
+        if monthly_cap > 0 && current >= i64::from(monthly_cap) {
+            tx.commit()?;
+            return Ok(false);
+        }
+        tx.execute(
+            r#"
+            INSERT INTO aws_api_usage (month_key, request_count)
+            VALUES (?1, 1)
+            ON CONFLICT(month_key) DO UPDATE SET
+                request_count = request_count + 1
+            "#,
+            params![month_key],
+        )?;
+        tx.commit()?;
+        Ok(true)
     }
 }
 
@@ -1108,5 +1146,22 @@ mod tests {
             reloaded.accounts[0].notifications,
             cfg.accounts[0].notifications
         );
+    }
+
+    #[test]
+    fn atomic_aws_request_reservation_never_exceeds_cap() {
+        let dir = tempdir().unwrap();
+        let store = ConfigStore::open_at(
+            dir.path().join("burnrate.sqlite"),
+            dir.path().join("accounts.json"),
+        )
+        .unwrap();
+
+        assert!(store.try_reserve_aws_api_request("2026-12", 2).unwrap());
+        assert!(store.try_reserve_aws_api_request("2026-12", 2).unwrap());
+        assert!(!store.try_reserve_aws_api_request("2026-12", 2).unwrap());
+        let stats = store.aws_api_usage_for_month("2026-12", 2).unwrap();
+        assert_eq!(stats.requests_used, 2);
+        assert!(stats.cap_reached());
     }
 }
