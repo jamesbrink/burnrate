@@ -1137,7 +1137,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn aws_manual_only_default_never_polls_on_scheduled_or_global_refresh() {
+    async fn aws_manual_only_and_global_refresh_never_poll_billable_accounts() {
         let dir = tempdir().unwrap();
         let store = ConfigStore::open_at(
             dir.path().join("burnrate.sqlite"),
@@ -1146,15 +1146,18 @@ mod tests {
         .unwrap();
         let client = ProviderClient::new();
         let settings = AppSettings::default();
-        let account = aws_account();
+        let mut manual_account = aws_account();
+        manual_account.refresh_policy = RefreshPolicy::ManualOnly;
 
         let scheduled = client
-            .refresh_account(&account, &settings, &store, FetchMode::Scheduled)
+            .refresh_account(&manual_account, &settings, &store, FetchMode::Scheduled)
             .await;
         assert_eq!(scheduled.status, SnapshotStatus::ManualPending);
 
+        // Even with the default Daily policy, global Refresh (ManualAll) never polls AWS.
+        let default_account = aws_account();
         let global = client
-            .refresh_account(&account, &settings, &store, FetchMode::ManualAll)
+            .refresh_account(&default_account, &settings, &store, FetchMode::ManualAll)
             .await;
         assert_eq!(global.status, SnapshotStatus::ManualPending);
     }

@@ -16,7 +16,7 @@ Open **Accounts** (`⌘3` / `Ctrl+3`) and click **+ Add Account** (`⌘N` / `Ctr
 - **Long-lived token / Manual token** — supports `claude setup-token` (`sk-ant-oat01-...`) and manual OAuth tokens.
 - **API keys** (OpenRouter, Runpod, DeepSeek, Anthropic Admin API, OpenAI Admin API) — stored in the OS keyring by default.
 - **Hermes-backed** (Nous Portal) — auto-detected read-only from Hermes auth files. See [Nous Portal](/providers/nous-portal).
-- **AWS Cost Explorer** — pick from locally discovered `~/.aws` profiles with Manual-only default and live monthly API cost preview. See [AWS](/providers/aws).
+- **AWS Cost Explorer** — pick from locally discovered `~/.aws` profiles with a Daily (24h) default and live monthly API cost preview. See [AWS](/providers/aws).
 
 ### Multiple accounts
 

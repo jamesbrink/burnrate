@@ -32,7 +32,7 @@ pub(crate) fn run(args: &[String]) -> i32 {
             eprintln!("  detect      run provider auto-detection across macOS/Linux (read-only)");
             eprintln!("  load        full startup load: detect + merge + orphan GC");
             eprintln!(
-                "  snapshot    load, then fetch scheduled snapshots (AWS ManualOnly stays safe!)"
+                "  snapshot    load, then fetch scheduled snapshots (respects AWS cache & cap)"
             );
             eprintln!(
                 "  insights    collect scriber 0.17 local usage across all 21 local harnesses"

@@ -5,8 +5,6 @@ import ProviderIcon from "./ProviderIcon.vue";
 
 const logoUrl = withBase("/logo.svg");
 
-type IndicatorMode = "icon" | "alerts" | "quota";
-
 interface HudRow {
   id: string;
   slug: string;
@@ -15,14 +13,12 @@ interface HudRow {
   badge?: string;
   accent: string;
   summary: string;
-  usedPct?: number;
-  status: "ok" | "warn" | "idle";
-  awsManual?: boolean;
+  usedPct: number;
+  status: "ok" | "warn";
   buckets: { label: string; value: string; usedPct: number; reset?: string; status: "ok" | "warn" }[];
   localLine?: string;
 }
 
-const indicatorMode = ref<IndicatorMode>("alerts");
 const expandedId = ref<string | null>("claude");
 const refreshedAgo = ref("1m ago");
 const isRefreshing = ref(false);
@@ -89,24 +85,19 @@ const rows: HudRow[] = [
   {
     id: "aws",
     slug: "aws",
-    name: "AWS Prod",
+    name: "AWS",
     accent: "#ffb84d",
-    summary: "Manual · $0.01+",
-    status: "idle",
-    awsManual: true,
+    summary: "$86 / $250",
+    usedPct: 34,
+    status: "ok",
     buckets: [
-      { label: "Month-to-date", value: "$86.20 / $250.00", usedPct: 34, status: "ok" },
+      { label: "Month-to-date spend", value: "$86.20 / $250.00", usedPct: 34, status: "ok" },
     ],
-    localLine: "Cached in SQLite · 4/60 req cap used this month",
+    localLine: "Bedrock $41.80 · EC2 $28.10 · S3 $16.30",
   },
 ];
 
-// Derive tray readouts from the same sample fixture to match src/tray.rs::summarize_with_display
 const warnCount = computed(() => rows.filter((r) => r.status === "warn").length);
-const worstRemainingPct = computed(() => {
-  const pcts = rows.flatMap((r) => r.buckets.map((b) => Math.max(0, 100 - b.usedPct)));
-  return pcts.length ? Math.min(...pcts) : 100;
-});
 
 function toggleRow(id: string) {
   expandedId.value = expandedId.value === id ? null : id;
@@ -134,43 +125,6 @@ function jumpToTour() {
   <div class="br-hero-stage" role="region" aria-label="Interactive Burnrate menu-bar Quick HUD demo">
     <div class="br-hero-glow-clip" aria-hidden="true">
       <div class="br-hero-glow"></div>
-    </div>
-
-    <!-- Simulated macOS menu-bar pill matching src/models.rs MenuBarDisplayMode -->
-    <div class="br-menubar-strip">
-      <div class="br-menubar-pill" aria-live="polite">
-        <img :src="logoUrl" alt="" class="br-menubar-icon" width="14" height="14" />
-        <span v-if="indicatorMode === 'alerts'" class="br-menubar-readout warn">⚠{{ warnCount }}</span>
-        <span v-else-if="indicatorMode === 'quota'" class="br-menubar-readout warn">
-          {{ worstRemainingPct }}% left
-        </span>
-      </div>
-      <div class="br-menubar-modes" role="group" aria-label="Menu bar indicator mode">
-        <button
-          type="button"
-          :aria-pressed="indicatorMode === 'icon'"
-          :class="['br-mode-btn', { active: indicatorMode === 'icon' }]"
-          @click="indicatorMode = 'icon'"
-        >
-          Icon only
-        </button>
-        <button
-          type="button"
-          :aria-pressed="indicatorMode === 'alerts'"
-          :class="['br-mode-btn', { active: indicatorMode === 'alerts' }]"
-          @click="indicatorMode = 'alerts'"
-        >
-          Status alerts
-        </button>
-        <button
-          type="button"
-          :aria-pressed="indicatorMode === 'quota'"
-          :class="['br-mode-btn', { active: indicatorMode === 'quota' }]"
-          @click="indicatorMode = 'quota'"
-        >
-          Worst quota
-        </button>
-      </div>
     </div>
 
     <!-- Floating Quick HUD Popover -->
@@ -229,13 +183,13 @@ function jumpToTour() {
               <span v-if="row.badge" class="br-hud-plan">{{ row.badge }}</span>
             </div>
             <div class="br-hud-row-right">
-              <span v-if="row.usedPct !== undefined" class="br-hud-mini-track" aria-hidden="true">
+              <span class="br-hud-mini-track" aria-hidden="true">
                 <span
                   :class="['br-hud-mini-fill', row.status]"
                   :style="{ width: row.usedPct + '%' }"
                 ></span>
               </span>
-              <span :class="['br-hud-summary', { warn: row.status === 'warn', aws: row.awsManual }]">
+              <span :class="['br-hud-summary', { warn: row.status === 'warn' }]">
                 {{ row.summary }}
               </span>
               <span :class="['br-hud-dot', row.status]" aria-hidden="true"></span>

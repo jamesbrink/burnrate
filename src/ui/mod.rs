@@ -267,7 +267,7 @@ impl BurnrateApp {
             macos_menu_patched: false,
         };
 
-        // Kick off initial scheduled refresh (respects AWS ManualOnly default!) + detached insights + optional update check.
+        // Kick off initial scheduled refresh (respects AWS Daily cache & cap!) + detached insights + optional update check.
         app.trigger_dashboard_refresh(FetchMode::Scheduled);
         if app.settings.local_insights {
             app.trigger_insights_refresh();

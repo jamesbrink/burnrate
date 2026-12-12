@@ -44,8 +44,8 @@ watch(() => route.path, () => {
             <span>Native App · No WebView</span>
           </div>
           <div class="br-proof-item">
-            <strong>$0.00</strong>
-            <span>Default AWS Auto-Poll</span>
+            <strong>Multi-Account</strong>
+            <span>Isolated OAuth &amp; Device Auth</span>
           </div>
         </div>
       </div>

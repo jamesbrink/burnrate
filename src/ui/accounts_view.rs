@@ -1209,7 +1209,7 @@ pub(super) fn render_editor_body(
                     state.secret_input.clear();
                     state.endpoint_override.clear();
                     state.reveal_secret = false;
-                    // Inherit resolves safely to Settings' AWS default (ManualOnly) while keeping
+                    // Inherit resolves to Settings' AWS default (Daily 24h) while keeping
                     // new AWS accounts enrolled in the global AWS schedule.
                     state.refresh_policy = RefreshPolicy::Inherit;
                     state.notifications.bucket_rules.clear();

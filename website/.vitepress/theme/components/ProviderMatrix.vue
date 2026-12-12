@@ -24,7 +24,7 @@ const providers: ProviderItem[] = [
   { name: "Antigravity", slug: "antigravity", accent: "#76b9ff", fullColor: true, cat: "sub", detail: "Gemini & 3P buckets + local session analytics" },
   { name: "GitHub Copilot", slug: "copilot", accent: "#818cf8", cat: "sub", detail: "Billing API or local CLI session estimate", docPath: "/providers/github-copilot" },
   { name: "Nous Portal", slug: "nous", accent: "#e879f9", cat: "sub", detail: "Read-only Hermes subscription & top-up credits", docPath: "/providers/nous-portal" },
-  { name: "AWS Cost Explorer", slug: "aws", accent: "#ffb84d", cat: "cloud", detail: "Manual-only default, SQLite cache & hard cap", docPath: "/providers/aws" },
+  { name: "AWS Cost Explorer", slug: "aws", accent: "#ffb84d", cat: "cloud", detail: "Month-to-date spend, service buckets & budgets", docPath: "/providers/aws" },
   { name: "OpenRouter", slug: "openrouter", accent: "#a78bfa", cat: "cloud", detail: "Prepaid credit balance & threshold alerts", docPath: "/providers/openrouter" },
   { name: "Runpod", slug: "runpod", accent: "#c084fc", cat: "cloud", detail: "Balance, hourly burn runway & active GPUs", docPath: "/providers/runpod" },
   { name: "DeepSeek", slug: "deepseek", accent: "#60a5fa", fullColor: true, cat: "cloud", detail: "Granted + topped-up API balances" },

@@ -67,7 +67,6 @@
   border: 0;
 }
 
-.br-mode-btn:focus-visible,
 .br-hud-btn:focus-visible,
 .br-hud-row:focus-visible,
 .br-tour-tab:focus-visible,
@@ -81,7 +80,7 @@
   outline-offset: 2px;
 }
 
-.br-aws-btn:has(input:focus-visible) {
+.br-auth-btn:has(input:focus-visible) {
   outline: 2px solid var(--vp-c-brand-1);
   outline-offset: 2px;
 }
@@ -246,87 +245,6 @@ h4,
     transparent 86%
   );
   filter: blur(26px);
-}
-
-.br-menubar-strip {
-  position: relative;
-  z-index: 1;
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  margin-bottom: 10px;
-  padding: 6px 8px;
-  border-radius: 12px;
-  background: rgba(20, 22, 30, 0.92);
-  border: 1px solid rgba(255, 255, 255, 0.1);
-  backdrop-filter: blur(12px);
-}
-
-.br-menubar-pill {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  min-height: 30px;
-  padding: 4px 9px;
-  border-radius: 7px;
-  background: rgba(255, 255, 255, 0.07);
-  font-size: 12px;
-  font-weight: 600;
-  white-space: nowrap;
-}
-
-.br-menubar-icon {
-  display: block;
-  border-radius: 3px;
-  flex-shrink: 0;
-}
-
-.br-menubar-readout.warn {
-  color: var(--br-meter-warn);
-  font-family: var(--vp-font-family-mono);
-  font-size: 11.5px;
-}
-
-.br-menubar-modes {
-  display: inline-flex;
-  align-items: center;
-  gap: 2px;
-  padding: 2px;
-  border-radius: 8px;
-  background: rgba(0, 0, 0, 0.34);
-  margin-left: auto;
-}
-
-.br-mode-btn {
-  border: 0;
-  background: transparent;
-  color: var(--vp-c-text-2);
-  font-size: 11.5px;
-  font-weight: 500;
-  min-height: 36px;
-  padding: 6px 9px;
-  border-radius: 6px;
-  cursor: pointer;
-  white-space: nowrap;
-  transition: background-color 0.15s ease, color 0.15s ease;
-}
-
-@media (pointer: coarse) {
-  .br-mode-btn {
-    min-height: 44px;
-    padding: 8px 10px;
-  }
-}
-
-.br-mode-btn:hover {
-  color: #ffffff;
-}
-
-.br-mode-btn.active {
-  background: rgba(255, 255, 255, 0.13);
-  color: #ffffff;
 }
 
 .br-hud-card {
@@ -588,10 +506,6 @@ h4,
   color: var(--br-meter-warn);
 }
 
-.br-hud-summary.aws {
-  color: var(--br-ember-1);
-}
-
 .br-hud-dot {
   width: 6px;
   height: 6px;
@@ -605,10 +519,6 @@ h4,
 
 .br-hud-dot.warn {
   background: var(--br-meter-warn);
-}
-
-.br-hud-dot.idle {
-  background: var(--br-accent);
 }
 
 .br-hud-chevron-svg {
@@ -1509,29 +1419,23 @@ h4,
   color: var(--vp-c-text-2);
 }
 
-/* AWS Cost Safety tab */
-.br-aws-presets {
+/* Multi-Account & Auth tab */
+.br-auth-presets {
   display: grid;
-  grid-template-columns: minmax(0, 1fr);
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 8px;
   margin: 0;
   padding: 0;
   border: 0;
 }
 
-@media (min-width: 560px) {
-  .br-aws-presets {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-}
-
 @media (min-width: 820px) {
-  .br-aws-presets {
+  .br-auth-presets {
     grid-template-columns: repeat(4, minmax(0, 1fr));
   }
 }
 
-.br-aws-btn {
+.br-auth-btn {
   display: flex;
   align-items: center;
   justify-content: center;
@@ -1548,92 +1452,108 @@ h4,
   transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease;
 }
 
-.br-aws-btn:hover {
+.br-auth-btn:hover {
   color: var(--vp-c-text-1);
-  border-color: rgba(255, 184, 77, 0.45);
+  border-color: rgba(255, 134, 80, 0.45);
 }
 
-.br-aws-btn.active {
+.br-auth-btn.active {
   color: #ffffff;
-  background: rgba(255, 184, 77, 0.18);
-  border-color: rgba(255, 184, 77, 0.58);
+  background: rgba(255, 106, 43, 0.18);
+  border-color: rgba(255, 134, 80, 0.58);
 }
 
-.br-aws-banner {
+.br-auth-banner {
   padding: 14px 16px;
   border-radius: 12px;
-  background: rgba(76, 217, 155, 0.1);
-  border: 1px solid rgba(76, 217, 155, 0.34);
+  background: rgba(118, 185, 255, 0.08);
+  border: 1px solid rgba(118, 185, 255, 0.25);
 }
 
-.br-aws-banner.warn {
-  background: rgba(255, 110, 122, 0.13);
-  border-color: rgba(255, 110, 122, 0.45);
-}
-
-.br-aws-banner-top {
+.br-auth-banner-top {
   display: flex;
   flex-wrap: wrap;
   justify-content: space-between;
   align-items: baseline;
   gap: 8px;
-  margin-bottom: 5px;
+  margin-bottom: 6px;
 }
 
-.br-aws-banner-top strong {
+.br-auth-banner-top strong {
   font-size: 14px;
   color: #f3f5fa;
 }
 
-.br-aws-banner-top .mono {
+.br-auth-cmd {
   font-family: var(--vp-font-family-mono);
-  font-size: 12px;
-  color: var(--br-meter-ok);
+  font-size: 11.5px;
+  color: var(--br-accent);
+  background: rgba(0, 0, 0, 0.32);
+  padding: 3px 8px;
+  border-radius: 6px;
+  overflow-wrap: anywhere;
 }
 
-.br-aws-banner.warn .br-aws-banner-top .mono {
-  color: var(--br-meter-crit);
-}
-
-.br-aws-banner p {
+.br-auth-banner p {
   margin: 0 !important;
   font-size: 13px;
   line-height: 1.5;
-  color: var(--vp-c-text-1);
+  color: var(--vp-c-text-2);
 }
 
-.br-aws-guardrails {
+.br-auth-rows {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
   gap: 10px;
 }
 
 @media (min-width: 720px) {
-  .br-aws-guardrails {
-    grid-template-columns: repeat(3, minmax(0, 1fr));
+  .br-auth-rows {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 }
 
-.br-guard {
-  padding: 14px;
+.br-auth-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 12px 14px;
   border-radius: 12px;
   background: #1b1e28;
   border: 1px solid rgba(255, 255, 255, 0.08);
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
   min-width: 0;
 }
 
-.br-guard strong {
-  font-size: 13px;
-  color: #f3f5fa;
+.br-auth-row-left {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  flex: 1;
 }
 
-.br-guard span {
-  font-size: 12px;
-  line-height: 1.5;
-  color: var(--vp-c-text-2);
+.br-auth-row-text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.br-auth-row-text strong {
+  font-size: 13px;
+  color: #f3f5fa;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.br-auth-row-text span {
+  font-size: 11.5px;
+  color: var(--vp-c-text-3);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 /* Smart Alerts tab */
@@ -2040,9 +1960,8 @@ h4,
   .br-tour-tab,
   .br-hud-row,
   .br-hud-chevron-svg,
-  .br-mode-btn,
   .br-filter-btn,
-  .br-aws-btn,
+  .br-auth-btn,
   .br-day-btn,
   .br-macos-notif {
     transition: none;
