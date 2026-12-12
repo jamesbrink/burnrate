@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod autostart;
 mod config;
 mod debug;
 mod insights;
@@ -71,7 +72,9 @@ fn main() {
     );
 
     let force_show = args.iter().any(|arg| arg == "--show");
-    let start_hidden = state.settings().start_in_tray && !force_show;
+    // Always show the main window on first launch (`is_first_run`) so new users
+    // never experience a confusing silent "ghost launch".
+    let start_hidden = state.settings().start_in_tray && !force_show && !state.is_first_run();
 
     let mut viewport = ViewportBuilder::default()
         .with_title("Burnrate")

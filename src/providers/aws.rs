@@ -128,9 +128,18 @@ pub(crate) fn discover_aws_profiles() -> Vec<String> {
     profiles.into_iter().collect()
 }
 
-pub(crate) async fn fetch(
+/// Fetches AWS Cost Explorer spend while strictly enforcing `max_requests` BEFORE
+/// every individual paginated `GetCostAndUsage` request so multi-page responses
+/// can never overshoot the user's configured monthly cap.
+pub(crate) async fn fetch_with_budget(
     account: &AccountConfig,
+    max_requests: Option<u32>,
 ) -> std::result::Result<AwsFetchOutcome, AwsFetchError> {
+    if max_requests == Some(0) {
+        return Err(AwsFetchError::before_cost_explorer(anyhow!(
+            "Monthly AWS Cost Explorer request cap reached."
+        )));
+    }
     let shared_config = sdk_config(account).await;
     let identity = caller_identity(&shared_config)
         .await
@@ -143,6 +152,7 @@ pub(crate) async fn fetch(
     // overall amount. Simple SERVICE categories can then be derived locally
     // instead of each generating another billable request.
     let mut requests_made = 0u32;
+    let mut cap_truncated = false;
     let overall = query_cost(
         &client,
         period.clone(),
@@ -152,10 +162,12 @@ pub(crate) async fn fetch(
             key: "SERVICE".to_string(),
         })),
         &mut requests_made,
+        max_requests,
+        &mut cap_truncated,
     )
     .await
     .context("AWS Cost Explorer GetCostAndUsage failed for all AWS spend")
-    .map_err(|err| AwsFetchError::after_cost_explorer(err, requests_made.max(1)))?;
+    .map_err(|err| AwsFetchError::after_cost_explorer(err, requests_made))?;
 
     let categories = enabled_categories(account);
     let mut category_results = Vec::new();
@@ -163,6 +175,12 @@ pub(crate) async fn fetch(
         if let Some(result) = derive_service_category(category, &overall) {
             category_results.push((category, result));
             continue;
+        }
+        if let Some(limit) = max_requests
+            && requests_made >= limit
+        {
+            cap_truncated = true;
+            break;
         }
         let filter = category_filter_expression(category)
             .map_err(|err| AwsFetchError::after_cost_explorer(err, requests_made))?;
@@ -173,6 +191,8 @@ pub(crate) async fn fetch(
             filter,
             group_by,
             &mut requests_made,
+            max_requests,
+            &mut cap_truncated,
         )
         .await
         .with_context(|| format!("AWS Cost Explorer failed for category '{}'", category.label))
@@ -180,7 +200,14 @@ pub(crate) async fn fetch(
         category_results.push((category, result));
     }
 
-    let snapshot = snapshot_from_costs(account, &identity, overall, &category_results);
+    let mut snapshot = snapshot_from_costs(account, &identity, overall, &category_results);
+    if cap_truncated {
+        snapshot.status = SnapshotStatus::Stale;
+        snapshot.message = Some(
+            "Monthly AWS Cost Explorer request cap reached mid-fetch — showing partial results."
+                .to_string(),
+        );
+    }
     Ok(AwsFetchOutcome {
         snapshot,
         billable_requests: requests_made,
@@ -326,6 +353,8 @@ async fn query_cost(
     filter: Option<Expression>,
     group_by: Option<GroupDefinition>,
     requests_made: &mut u32,
+    max_requests: Option<u32>,
+    cap_truncated: &mut bool,
 ) -> Result<CostQueryResult> {
     let mut next_page_token: Option<String> = None;
     let mut aggregate = CostQueryResult {
@@ -334,6 +363,15 @@ async fn query_cost(
     };
 
     loop {
+        if let Some(limit) = max_requests
+            && *requests_made >= limit
+        {
+            if aggregate.pages == 0 {
+                return Err(anyhow!("Monthly AWS Cost Explorer request cap reached."));
+            }
+            *cap_truncated = true;
+            break;
+        }
         let mut request = client
             .get_cost_and_usage()
             .time_period(period.clone())

@@ -69,8 +69,8 @@ impl Palette {
             warn_bg: Color32::from_rgba_unmultiplied(251, 196, 56, 26),
             crit: Color32::from_rgb(255, 174, 178),
             crit_bg: Color32::from_rgba_unmultiplied(255, 96, 104, 24),
-            info: Color32::from_rgb(138, 196, 255),
-            info_bg: Color32::from_rgba_unmultiplied(112, 178, 255, 24),
+            info: Color32::from_rgb(98, 214, 240),
+            info_bg: Color32::from_rgba_unmultiplied(80, 200, 232, 24),
             card_shadow: Shadow {
                 offset: [0, 2],
                 blur: 10,
@@ -108,8 +108,8 @@ impl Palette {
             warn_bg: Color32::from_rgba_unmultiplied(220, 140, 10, 18),
             crit: Color32::from_rgb(168, 18, 26),
             crit_bg: Color32::from_rgba_unmultiplied(214, 38, 42, 16),
-            info: Color32::from_rgb(0, 78, 184),
-            info_bg: Color32::from_rgba_unmultiplied(0, 102, 224, 16),
+            info: Color32::from_rgb(0, 96, 126),
+            info_bg: Color32::from_rgba_unmultiplied(0, 128, 164, 16),
             card_shadow: Shadow {
                 offset: [0, 1],
                 blur: 6,
@@ -203,6 +203,44 @@ fn system_theme(pref: ThemePreference) -> SystemTheme {
         ThemePreference::System => SystemTheme::SystemDefault,
         ThemePreference::Light => SystemTheme::Light,
         ThemePreference::Dark => SystemTheme::Dark,
+    }
+}
+
+/// Loads the OS's native UI font (`SF Pro` on macOS, `Inter` / `DejaVu Sans` on
+/// Linux) into `egui::FontDefinitions` so Burnrate reads like a native desktop app.
+/// Falls back cleanly to egui's bundled font if no system font file is readable.
+pub(crate) fn install_system_fonts(ctx: &egui::Context) {
+    #[cfg(target_os = "macos")]
+    const CANDIDATES: &[&str] = &[
+        "/System/Library/Fonts/SFNS.ttf",
+        "/System/Library/Fonts/SFNSText.ttf",
+        "/System/Library/Fonts/Supplemental/Arial.ttf",
+    ];
+    #[cfg(target_os = "linux")]
+    const CANDIDATES: &[&str] = &[
+        "/usr/share/fonts/truetype/inter/Inter-Regular.ttf",
+        "/usr/share/fonts/opentype/inter/Inter-Regular.otf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        "/usr/share/fonts/TTF/DejaVuSans.ttf",
+    ];
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    const CANDIDATES: &[&str] = &[];
+
+    for path in CANDIDATES {
+        if let Ok(bytes) = std::fs::read(path) {
+            let mut fonts = egui::FontDefinitions::default();
+            fonts.font_data.insert(
+                "system_ui".to_owned(),
+                std::sync::Arc::new(egui::FontData::from_owned(bytes)),
+            );
+            fonts
+                .families
+                .entry(egui::FontFamily::Proportional)
+                .or_default()
+                .insert(0, "system_ui".to_owned());
+            ctx.set_fonts(fonts);
+            return;
+        }
     }
 }
 

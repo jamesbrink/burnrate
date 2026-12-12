@@ -1,11 +1,11 @@
-//! Settings view: macOS Appearance (System / Light / Dark), Tray/Dock behavior,
-//! Refresh & AWS Cost Safety, Alert Thresholds, and GitHub Releases Updates.
+//! Settings view: Appearance & Menu Bar, Open at Login, Local Insights,
+//! Refresh & AWS Cost Safety, unified Alerts & Notifications, and Updates.
 
 use egui::{ComboBox, RichText, ScrollArea, Slider, Ui, containers::Sides};
 
 use crate::models::{
-    AppSettings, AwsApiUsageStats, ThemePreference, UpdateChannel, UpdateInfo,
-    format_duration_short,
+    AccountView, AppSettings, AwsApiUsageStats, AwsCostFilter, MenuBarDisplay, ProviderKind,
+    RefreshPolicy, ThemePreference, UpdateChannel, UpdateInfo, format_duration_short,
 };
 
 use super::{accounts_view::aws_refresh_policy_editor, format, theme::Palette, widgets};
@@ -14,6 +14,7 @@ pub(crate) enum SettingsAction {
     SaveSettings(AppSettings),
     CheckForUpdates,
     SendTestNotification,
+    ToggleOpenAtLogin(bool),
 }
 
 #[derive(Debug, Clone, Default)]
@@ -24,16 +25,26 @@ pub(crate) struct UpdateUiState {
     pub error: Option<String>,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn render_settings(
     ui: &mut Ui,
     palette: Palette,
+    accounts: &[AccountView],
     settings: &AppSettings,
     aws_usage: &AwsApiUsageStats,
     update_state: &UpdateUiState,
+    open_at_login: bool,
+    test_notif_feedback: Option<&Result<String, String>>,
 ) -> Option<SettingsAction> {
     let mut action = None;
     let mut draft = settings.clone();
     let mut changed = false;
+
+    let platform_subtitle = if cfg!(target_os = "macos") {
+        "Configure macOS appearance, menu-bar readout, refresh schedules, AWS cost guardrails, and alerts"
+    } else {
+        "Configure appearance, system tray, refresh schedules, AWS cost guardrails, and alerts"
+    };
 
     ui.vertical(|ui| {
         ui.spacing_mut().item_spacing.y = 2.0;
@@ -44,11 +55,9 @@ pub(crate) fn render_settings(
                 .color(palette.fg),
         );
         ui.label(
-            RichText::new(
-                "Configure macOS appearance, refresh schedules, AWS cost safety guardrails, and thresholds",
-            )
-            .size(12.5)
-            .color(palette.fg_soft),
+            RichText::new(platform_subtitle)
+                .size(12.5)
+                .color(palette.fg_soft),
         );
     });
 
@@ -57,13 +66,13 @@ pub(crate) fn render_settings(
     ScrollArea::vertical()
         .auto_shrink([false, false])
         .show(ui, |ui| {
-            // 1. Appearance & Desktop Behavior (top card — easy to find!)
+            // 1. Appearance, Menu Bar & Startup
             widgets::card_frame(palette).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 10.0;
                     ui.label(
-                        RichText::new("Appearance & Tray")
+                        RichText::new("Appearance & Menu Bar")
                             .size(15.0)
                             .strong()
                             .color(palette.fg),
@@ -77,7 +86,7 @@ pub(crate) fn render_settings(
                                 ui.label(RichText::new("Appearance").size(13.0).color(palette.fg));
                                 ui.label(
                                     RichText::new(
-                                        "Match macOS System appearance or lock Light / Dark mode",
+                                        "Follow system appearance or lock Light / Dark mode",
                                     )
                                     .size(11.0)
                                     .color(palette.fg_soft),
@@ -101,61 +110,130 @@ pub(crate) fn render_settings(
                         },
                     );
 
+                    Sides::new().shrink_left().show(
+                        ui,
+                        |ui| {
+                            ui.vertical(|ui| {
+                                ui.spacing_mut().item_spacing.y = 1.0;
+                                ui.label(
+                                    RichText::new("Menu bar indicator")
+                                        .size(13.0)
+                                        .color(palette.fg),
+                                );
+                                ui.label(
+                                    RichText::new(
+                                        "Show live alert badge or worst remaining quota next to the tray icon",
+                                    )
+                                    .size(11.0)
+                                    .color(palette.fg_soft),
+                                );
+                            });
+                        },
+                        |ui| {
+                            if widgets::segmented_control(
+                                ui,
+                                palette,
+                                &mut draft.menubar_display,
+                                &[
+                                    (MenuBarDisplay::IconOnly, MenuBarDisplay::IconOnly.label()),
+                                    (
+                                        MenuBarDisplay::StatusBadge,
+                                        MenuBarDisplay::StatusBadge.label(),
+                                    ),
+                                    (
+                                        MenuBarDisplay::WorstQuota,
+                                        MenuBarDisplay::WorstQuota.label(),
+                                    ),
+                                ],
+                                false,
+                            ) {
+                                changed = true;
+                            }
+                        },
+                    );
+
+                    let mut login_draft = open_at_login;
+                    if ui
+                        .checkbox(&mut login_draft, "Open Burnrate automatically at login")
+                        .changed()
+                    {
+                        action = Some(SettingsAction::ToggleOpenAtLogin(login_draft));
+                    }
+
+                    if cfg!(target_os = "macos")
+                        && ui
+                            .checkbox(
+                                &mut draft.hide_from_dock,
+                                "Hide from Dock when Dashboard window is closed (menu-bar mode)",
+                            )
+                            .changed()
+                    {
+                        changed = true;
+                    }
                     if ui
                         .checkbox(
-                            &mut draft.hide_from_dock,
-                            "Hide from Dock when Dashboard window is closed (macOS menu-bar mode)",
+                            &mut draft.start_in_tray,
+                            "Start silently in menu bar / system tray on subsequent launches",
                         )
                         .changed()
                     {
                         changed = true;
                     }
+
+                    ui.separator();
+
                     if ui
-                        .checkbox(&mut draft.start_in_tray, "Start minimized in system tray")
+                        .checkbox(
+                            &mut draft.local_insights,
+                            "Enable Local Insights (index local AI agent session logs for API-equivalent burn)",
+                        )
                         .changed()
                     {
                         changed = true;
                     }
 
-                    Sides::new().shrink_left().show(
-                        ui,
-                        |ui| {
-                            ui.label(
-                                RichText::new("Local insights sync interval")
-                                    .size(13.0)
-                                    .color(palette.fg),
-                            );
-                        },
-                        |ui| {
-                            ComboBox::from_id_salt("insights_sync_interval")
-                                .selected_text(format!(
-                                    "Every {}",
-                                    format_duration_short(draft.insights_refresh_secs)
-                                ))
-                                .show_ui(ui, |ui| {
-                                    for &secs in &[300u64, 600, 1800, 3600] {
-                                        let label =
-                                            format!("Every {}", format_duration_short(secs));
-                                        if ui
-                                            .selectable_value(
-                                                &mut draft.insights_refresh_secs,
-                                                secs,
-                                                label,
-                                            )
-                                            .changed()
-                                        {
-                                            changed = true;
+                    ui.add_enabled_ui(draft.local_insights, |ui| {
+                        Sides::new().shrink_left().show(
+                            ui,
+                            |ui| {
+                                ui.label(
+                                    RichText::new("Local insights sync interval")
+                                        .size(13.0)
+                                        .color(palette.fg),
+                                );
+                            },
+                            |ui| {
+                                ComboBox::from_id_salt("insights_sync_interval")
+                                    .selected_text(format!(
+                                        "Every {}",
+                                        format_duration_short(draft.insights_refresh_secs)
+                                    ))
+                                    .show_ui(ui, |ui| {
+                                        for &secs in &[300u64, 600, 1800, 3600] {
+                                            let label =
+                                                format!("Every {}", format_duration_short(secs));
+                                            if ui
+                                                .selectable_value(
+                                                    &mut draft.insights_refresh_secs,
+                                                    secs,
+                                                    label,
+                                                )
+                                                .changed()
+                                            {
+                                                changed = true;
+                                            }
                                         }
-                                    }
-                                });
-                        },
-                    );
+                                    });
+                            },
+                        );
+                    });
                 });
             });
 
             ui.add_space(12.0);
 
             // 2. Refresh & AWS Cost Safety
+            let aws_inherited_reqs = total_inherited_aws_requests(accounts);
             widgets::card_frame(palette).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.vertical(|ui| {
@@ -214,21 +292,23 @@ pub(crate) fn render_settings(
                                 .size(13.0)
                                 .color(palette.fg),
                         );
-                        ui.label(
-                            RichText::new(
-                                "AWS billing data updates ~once per day; Manual or Daily keeps API spend minimal.",
+                        let inherited_note = if aws_inherited_reqs > 1 {
+                            format!(
+                                "Estimates below reflect {aws_inherited_reqs} total req/fetch across AWS accounts using this default."
                             )
-                            .size(11.0)
-                            .color(palette.fg_faint),
+                        } else {
+                            "AWS billing data updates ~once per day; Manual or Daily keeps API spend minimal.".to_string()
+                        };
+                        ui.label(
+                            RichText::new(inherited_note)
+                                .size(11.0)
+                                .color(palette.fg_faint),
                         );
                         ui.add_space(2.0);
-                        // Keep a local draft in egui memory so exploring intervals & units
-                        // shows live monthly cost safely without firing billable AWS calls
-                        // until the user explicitly clicks Apply AWS Schedule!
                         let aws_draft_id = egui::Id::unique("settings_aws_policy_draft");
                         let mut aws_draft = ui
                             .ctx()
-                            .data(|d| d.get_temp::<crate::models::RefreshPolicy>(aws_draft_id))
+                            .data(|d| d.get_temp::<RefreshPolicy>(aws_draft_id))
                             .unwrap_or(draft.aws_default_policy);
                         let aws_draft_before = aws_draft;
                         let _ = aws_refresh_policy_editor(
@@ -238,7 +318,7 @@ pub(crate) fn render_settings(
                             &mut aws_draft,
                             false,
                             aws_draft_before,
-                            1,
+                            aws_inherited_reqs,
                             draft.aws_monthly_request_cap,
                         );
                         if aws_draft != draft.aws_default_policy {
@@ -251,13 +331,13 @@ pub(crate) fn render_settings(
                                     draft.aws_default_policy = aws_draft;
                                     changed = true;
                                     ui.ctx().data_mut(|d| {
-                                        d.remove::<crate::models::RefreshPolicy>(aws_draft_id);
+                                        d.remove::<RefreshPolicy>(aws_draft_id);
                                     });
                                 } else if widgets::subtle_button(ui, palette, "Reset", true)
                                     .clicked()
                                 {
                                     ui.ctx().data_mut(|d| {
-                                        d.remove::<crate::models::RefreshPolicy>(aws_draft_id);
+                                        d.remove::<RefreshPolicy>(aws_draft_id);
                                     });
                                 } else {
                                     ui.ctx().data_mut(|d| {
@@ -267,7 +347,7 @@ pub(crate) fn render_settings(
                             });
                         } else {
                             ui.ctx().data_mut(|d| {
-                                d.remove::<crate::models::RefreshPolicy>(aws_draft_id);
+                                d.remove::<RefreshPolicy>(aws_draft_id);
                             });
                         }
                     });
@@ -282,7 +362,7 @@ pub(crate) fn render_settings(
                                 "Unlimited (not recommended)".to_string()
                             } else {
                                 format!(
-                                    "{} req/mo (max {}/mo)",
+                                    "{} req/mo (hard max {}/mo)",
                                     draft.aws_monthly_request_cap,
                                     format::format_usd(
                                         f64::from(draft.aws_monthly_request_cap) * 0.01
@@ -291,7 +371,7 @@ pub(crate) fn render_settings(
                             };
                             ComboBox::from_id_salt("aws_monthly_cap")
                                 .selected_text(cap_text)
-                                .width(220.0)
+                                .width(230.0)
                                 .show_ui(ui, |ui| {
                                     for &(cap, desc) in &[
                                         (30u32, "30 requests / month ($0.30 max)"),
@@ -336,16 +416,16 @@ pub(crate) fn render_settings(
 
             ui.add_space(12.0);
 
-            // 3. Desktop Notifications
+            // 3. Unified Alerts & Desktop Notifications (consistent `% used` scale!)
             widgets::card_frame(palette).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.vertical(|ui| {
-                    ui.spacing_mut().item_spacing.y = 8.0;
+                    ui.spacing_mut().item_spacing.y = 9.0;
                     Sides::new().shrink_left().show(
                         ui,
                         |ui| {
                             ui.label(
-                                RichText::new("Desktop Notifications")
+                                RichText::new("Alerts & Desktop Notifications")
                                     .size(15.0)
                                     .strong()
                                     .color(palette.fg),
@@ -368,13 +448,14 @@ pub(crate) fn render_settings(
                     ui.add(
                         egui::Label::new(
                             RichText::new(
-                                "Notify when any account reaches its quota threshold (e.g. 80% of 5-hour or Weekly) or loses authentication. Fine-tune per account & per quota type in Accounts → Edit.",
+                                "All alert thresholds use the same % used scale. Customize per-account & per-quota-type rules (e.g. 5-hour vs Weekly) in Accounts → Edit.",
                             )
                             .size(11.5)
                             .color(palette.fg_soft),
                         )
                         .wrap(),
                     );
+
                     if ui
                         .checkbox(
                             &mut draft.notifications_enabled,
@@ -384,6 +465,15 @@ pub(crate) fn render_settings(
                     {
                         changed = true;
                     }
+
+                    if let Some(feedback) = test_notif_feedback {
+                        let (msg, col) = match feedback {
+                            Ok(ok) => (ok.as_str(), palette.ok),
+                            Err(err) => (err.as_str(), palette.crit),
+                        };
+                        ui.add(egui::Label::new(RichText::new(msg).size(11.5).color(col)).wrap());
+                    }
+
                     ui.add_enabled_ui(draft.notifications_enabled, |ui| {
                         ui.spacing_mut().item_spacing.y = 8.0;
                         let notif_slider_id = egui::Id::unique("settings_notif_threshold_draft");
@@ -398,10 +488,10 @@ pub(crate) fn render_settings(
                             |ui| {
                                 ui.vertical(|ui| {
                                     ui.spacing_mut().item_spacing.y = 1.0;
-                                    ui.label("Default usage alert threshold");
+                                    ui.label("Default push notification threshold");
                                     ui.label(
                                         RichText::new(format!(
-                                            "Notifies at {used_pct}% used ({left_pct}% remaining)"
+                                            "Notifies at {used_pct}% used ({left_pct}% left)"
                                         ))
                                         .size(11.0)
                                         .color(palette.fg_faint),
@@ -415,7 +505,8 @@ pub(crate) fn render_settings(
                                         .suffix("% used"),
                                 );
                                 if resp.dragged() {
-                                    ui.ctx().data_mut(|d| d.insert_temp(notif_slider_id, notif_val));
+                                    ui.ctx()
+                                        .data_mut(|d| d.insert_temp(notif_slider_id, notif_val));
                                 } else if resp.drag_stopped() || resp.lost_focus() || resp.changed()
                                 {
                                     ui.ctx().data_mut(|d| d.remove::<f64>(notif_slider_id));
@@ -438,46 +529,57 @@ pub(crate) fn render_settings(
                             changed = true;
                         }
                     });
-                });
-            });
 
-            ui.add_space(12.0);
+                    ui.separator();
 
-            // 4. Quota Alert Thresholds
-            widgets::card_frame(palette).show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.vertical(|ui| {
-                    ui.spacing_mut().item_spacing.y = 8.0;
                     ui.label(
-                        RichText::new("Alert Thresholds")
-                            .size(15.0)
+                        RichText::new("Dashboard Status Colors")
+                            .size(13.0)
                             .strong()
                             .color(palette.fg),
                     );
-                    let warn_slider_id = egui::Id::unique("settings_warn_threshold_draft");
-                    let crit_slider_id = egui::Id::unique("settings_crit_threshold_draft");
-                    let mut warn_val = ui
+                    let warn_used_id = egui::Id::unique("settings_warn_used_draft");
+                    let crit_used_id = egui::Id::unique("settings_crit_used_draft");
+                    let saved_warn_used = (100.0 - draft.warning_threshold_pct).clamp(50.0, 95.0);
+                    let saved_crit_used = (100.0 - draft.critical_threshold_pct).clamp(70.0, 99.0);
+                    let mut warn_used = ui
                         .ctx()
-                        .data(|d| d.get_temp::<f64>(warn_slider_id))
-                        .unwrap_or(draft.warning_threshold_pct);
-                    let mut crit_val = ui
+                        .data(|d| d.get_temp::<f64>(warn_used_id))
+                        .unwrap_or(saved_warn_used);
+                    let mut crit_used = ui
                         .ctx()
-                        .data(|d| d.get_temp::<f64>(crit_slider_id))
-                        .unwrap_or(draft.critical_threshold_pct);
+                        .data(|d| d.get_temp::<f64>(crit_used_id))
+                        .unwrap_or(saved_crit_used);
+
+                    let warn_u = warn_used.round() as u32;
                     Sides::new().shrink_left().show(
                         ui,
                         |ui| {
-                            ui.label("Warning when remaining ≤");
+                            ui.vertical(|ui| {
+                                ui.spacing_mut().item_spacing.y = 1.0;
+                                ui.label("Warning status color at");
+                                ui.label(
+                                    RichText::new(format!(
+                                        "Turns amber at {warn_u}% used ({}% left)",
+                                        100u32.saturating_sub(warn_u)
+                                    ))
+                                    .size(11.0)
+                                    .color(palette.fg_faint),
+                                );
+                            });
                         },
                         |ui| {
-                            let resp =
-                                ui.add(Slider::new(&mut warn_val, 5.0..=50.0).suffix("%"));
+                            let resp = ui.add(
+                                Slider::new(&mut warn_used, 50.0..=95.0)
+                                    .step_by(1.0)
+                                    .suffix("% used"),
+                            );
                             if resp.dragged() {
-                                ui.ctx().data_mut(|d| d.insert_temp(warn_slider_id, warn_val));
+                                ui.ctx().data_mut(|d| d.insert_temp(warn_used_id, warn_used));
                             } else if resp.drag_stopped() || resp.lost_focus() || resp.changed() {
-                                ui.ctx().data_mut(|d| d.remove::<f64>(warn_slider_id));
-                                if (warn_val - draft.warning_threshold_pct).abs() > 0.01 {
-                                    draft.warning_threshold_pct = warn_val;
+                                ui.ctx().data_mut(|d| d.remove::<f64>(warn_used_id));
+                                if (warn_used - saved_warn_used).abs() > 0.01 {
+                                    draft.warning_threshold_pct = (100.0 - warn_used).clamp(5.0, 50.0);
                                     if draft.critical_threshold_pct > draft.warning_threshold_pct {
                                         draft.critical_threshold_pct = draft.warning_threshold_pct;
                                     }
@@ -486,20 +588,35 @@ pub(crate) fn render_settings(
                             }
                         },
                     );
+                    let crit_u = crit_used.round() as u32;
                     Sides::new().shrink_left().show(
                         ui,
                         |ui| {
-                            ui.label("Critical when remaining ≤");
+                            ui.vertical(|ui| {
+                                ui.spacing_mut().item_spacing.y = 1.0;
+                                ui.label("Critical / exhausted color at");
+                                ui.label(
+                                    RichText::new(format!(
+                                        "Turns red at {crit_u}% used ({}% left)",
+                                        100u32.saturating_sub(crit_u)
+                                    ))
+                                    .size(11.0)
+                                    .color(palette.fg_faint),
+                                );
+                            });
                         },
                         |ui| {
-                            let resp =
-                                ui.add(Slider::new(&mut crit_val, 1.0..=30.0).suffix("%"));
+                            let resp = ui.add(
+                                Slider::new(&mut crit_used, 70.0..=99.0)
+                                    .step_by(1.0)
+                                    .suffix("% used"),
+                            );
                             if resp.dragged() {
-                                ui.ctx().data_mut(|d| d.insert_temp(crit_slider_id, crit_val));
+                                ui.ctx().data_mut(|d| d.insert_temp(crit_used_id, crit_used));
                             } else if resp.drag_stopped() || resp.lost_focus() || resp.changed() {
-                                ui.ctx().data_mut(|d| d.remove::<f64>(crit_slider_id));
-                                if (crit_val - draft.critical_threshold_pct).abs() > 0.01 {
-                                    draft.critical_threshold_pct = crit_val;
+                                ui.ctx().data_mut(|d| d.remove::<f64>(crit_used_id));
+                                if (crit_used - saved_crit_used).abs() > 0.01 {
+                                    draft.critical_threshold_pct = (100.0 - crit_used).clamp(1.0, 30.0);
                                     if draft.critical_threshold_pct > draft.warning_threshold_pct {
                                         draft.warning_threshold_pct = draft.critical_threshold_pct;
                                     }
@@ -610,7 +727,7 @@ pub(crate) fn render_settings(
                                 ui.add_space(4.0);
                                 ui.add(
                                     egui::Label::new(
-                                        RichText::new(body.chars().take(600).collect::<String>())
+                                        RichText::new(truncate_at_word(body, 600))
                                             .size(11.5)
                                             .color(palette.fg_soft),
                                     )
@@ -632,4 +749,45 @@ pub(crate) fn render_settings(
     }
 
     action
+}
+
+fn total_inherited_aws_requests(accounts: &[AccountView]) -> u32 {
+    let total: u32 = accounts
+        .iter()
+        .filter(|a| {
+            a.enabled
+                && a.provider == ProviderKind::Aws
+                && a.refresh_policy == RefreshPolicy::Inherit
+        })
+        .map(|a| {
+            let extra = a
+                .aws_categories
+                .iter()
+                .filter(|c| c.enabled && c.id != "all-aws")
+                .filter(|c| {
+                    !matches!(
+                        &c.filter,
+                        AwsCostFilter::Dimension { key, values }
+                            if key.eq_ignore_ascii_case("SERVICE") && !values.is_empty()
+                    )
+                })
+                .count() as u32;
+            1 + extra
+        })
+        .sum();
+    total.max(1)
+}
+
+fn truncate_at_word(text: &str, max_chars: usize) -> String {
+    let trimmed = text.trim();
+    if trimmed.chars().count() <= max_chars {
+        return trimmed.to_string();
+    }
+    let slice: String = trimmed.chars().take(max_chars).collect();
+    if let Some(idx) = slice.rfind(char::is_whitespace)
+        && idx > max_chars / 2
+    {
+        return format!("{}…", slice[..idx].trim_end());
+    }
+    format!("{}…", slice.trim_end())
 }

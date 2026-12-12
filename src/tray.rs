@@ -11,7 +11,7 @@ use chrono::Utc;
 use muda::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
-use crate::models::{SnapshotStatus, TraySummary, UsageSnapshot};
+use crate::models::{MenuBarDisplay, SnapshotStatus, TraySummary, UsageSnapshot};
 
 const MENU_TOGGLE_HUD: &str = "toggle-hud";
 const MENU_OPEN_DASHBOARD: &str = "open-dashboard";
@@ -157,6 +157,7 @@ impl TrayHandle {
 
     pub(crate) fn update_summary(&self, summary: &TraySummary) {
         let _ = self.tray.set_tooltip(Some(summary.label.as_str()));
+        self.tray.set_title(summary.menubar_title.as_deref());
     }
 
     pub(crate) fn anchor(&self) -> Option<TrayClickAnchor> {
@@ -196,26 +197,36 @@ pub(crate) fn load_window_icon() -> Option<egui::IconData> {
     })
 }
 
+#[cfg(test)]
 pub(crate) fn summarize(snapshots: &[UsageSnapshot]) -> TraySummary {
-    let critical_count = snapshots
+    summarize_with_display(snapshots, MenuBarDisplay::StatusBadge)
+}
+
+pub(crate) fn summarize_with_display(
+    snapshots: &[UsageSnapshot],
+    display: MenuBarDisplay,
+) -> TraySummary {
+    let error_count = snapshots
         .iter()
-        .filter(|snapshot| {
-            matches!(
-                snapshot.status,
-                SnapshotStatus::Exhausted | SnapshotStatus::Error
-            )
-        })
+        .filter(|s| s.status == SnapshotStatus::Error)
         .count();
+    let exhausted_count = snapshots
+        .iter()
+        .filter(|s| s.status == SnapshotStatus::Exhausted)
+        .count();
+    let critical_count = error_count + exhausted_count;
     let warning_count = snapshots
         .iter()
-        .filter(|snapshot| snapshot.status == SnapshotStatus::Warning)
+        .filter(|s| s.status == SnapshotStatus::Warning)
         .count();
     let stale_count = snapshots
         .iter()
-        .filter(|snapshot| snapshot.status == SnapshotStatus::Stale)
+        .filter(|s| s.status == SnapshotStatus::Stale)
         .count();
 
-    let status = if critical_count > 0 {
+    let status = if error_count > 0 {
+        SnapshotStatus::Error
+    } else if exhausted_count > 0 {
         SnapshotStatus::Exhausted
     } else if warning_count > 0 {
         SnapshotStatus::Warning
@@ -229,12 +240,49 @@ pub(crate) fn summarize(snapshots: &[UsageSnapshot]) -> TraySummary {
 
     let label = match status {
         SnapshotStatus::Healthy => "Burnrate: all quotas healthy".to_string(),
-        SnapshotStatus::Warning => format!("Burnrate: {warning_count} warning"),
-        SnapshotStatus::Exhausted => format!("Burnrate: {critical_count} critical"),
+        SnapshotStatus::Warning => format!("Burnrate: {warning_count} low quota"),
+        SnapshotStatus::Exhausted => format!("Burnrate: {exhausted_count} exhausted"),
+        SnapshotStatus::Error => format!("Burnrate: {error_count} auth/refresh error"),
+        SnapshotStatus::Stale => format!("Burnrate: {stale_count} stale reading"),
         SnapshotStatus::NotConfigured => "Burnrate: no enabled accounts".to_string(),
-        SnapshotStatus::Error => "Burnrate: refresh error".to_string(),
-        SnapshotStatus::Stale => "Burnrate: data is stale".to_string(),
         SnapshotStatus::ManualPending => "Burnrate: manual fetch pending".to_string(),
+    };
+
+    let menubar_title = match display {
+        MenuBarDisplay::IconOnly => None,
+        MenuBarDisplay::StatusBadge => {
+            if critical_count > 0 {
+                Some(format!("!{critical_count}"))
+            } else if warning_count > 0 {
+                Some(format!("⚠{warning_count}"))
+            } else if stale_count > 0 {
+                Some("~".to_string())
+            } else {
+                None
+            }
+        }
+        MenuBarDisplay::WorstQuota => {
+            if error_count > 0 {
+                Some(format!("!{error_count}"))
+            } else {
+                // Find the lowest remaining % across active percentage buckets
+                let worst_rem = snapshots
+                    .iter()
+                    .flat_map(|s| s.usage_buckets.iter())
+                    .filter(|b| b.unit == "%")
+                    .filter_map(|b| b.remaining.or_else(|| Some((100.0 - b.used).max(0.0))))
+                    .fold(f64::INFINITY, f64::min);
+                if worst_rem.is_finite() {
+                    Some(format!("{:.0}%", worst_rem.clamp(0.0, 100.0)))
+                } else if critical_count > 0 {
+                    Some(format!("!{critical_count}"))
+                } else if warning_count > 0 {
+                    Some(format!("⚠{warning_count}"))
+                } else {
+                    None
+                }
+            }
+        }
     };
 
     TraySummary {
@@ -242,6 +290,10 @@ pub(crate) fn summarize(snapshots: &[UsageSnapshot]) -> TraySummary {
         status,
         critical_count,
         warning_count,
+        error_count,
+        exhausted_count,
+        stale_count,
+        menubar_title,
         updated_at: Utc::now(),
     }
 }

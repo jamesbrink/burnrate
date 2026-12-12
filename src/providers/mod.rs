@@ -114,27 +114,32 @@ impl ProviderClient {
             None
         };
 
-        // Enforce the hard monthly AWS Cost Explorer request cap BEFORE making any AWS API call.
+        // Enforce the hard monthly AWS Cost Explorer request cap BEFORE making any AWS API call
+        // and pass the exact remaining allowance into `aws::fetch_with_budget` so paginated
+        // responses can never overshoot the displayed maximum.
+        let mut aws_remaining_budget: Option<u32> = None;
         if account.provider == ProviderKind::Aws && settings.aws_monthly_request_cap > 0 {
             let month_key = storage::current_month_key();
             if let Ok(stats) =
                 store.aws_api_usage_for_month(&month_key, settings.aws_monthly_request_cap)
-                && stats.cap_reached()
             {
-                let msg = format!(
-                    "Monthly AWS Cost Explorer request cap reached ({}/{} requests = ${:.2} in {}). Raise the cap in Settings → Cost Safety to fetch again.",
-                    stats.requests_used,
-                    stats.monthly_cap,
-                    stats.estimated_cost_usd(),
-                    stats.month_key
-                );
-                if let Ok(Some(persisted)) = store.load_cached_snapshot(&account.id) {
-                    let mut stale = persisted.snapshot;
-                    stale.status = SnapshotStatus::Stale;
-                    stale.message = Some(msg);
-                    return apply_thresholds(stale, settings);
+                if stats.cap_reached() {
+                    let msg = format!(
+                        "Monthly AWS Cost Explorer request cap reached ({}/{} requests = ${:.2} in {}). Raise the cap in Settings → Cost Safety to fetch again.",
+                        stats.requests_used,
+                        stats.monthly_cap,
+                        stats.estimated_cost_usd(),
+                        stats.month_key
+                    );
+                    if let Ok(Some(persisted)) = store.load_cached_snapshot(&account.id) {
+                        let mut stale = persisted.snapshot;
+                        stale.status = SnapshotStatus::Stale;
+                        stale.message = Some(msg);
+                        return apply_thresholds(stale, settings);
+                    }
+                    return error_snapshot(account, anyhow!(msg));
                 }
-                return error_snapshot(account, anyhow!(msg));
+                aws_remaining_budget = Some(stats.monthly_cap.saturating_sub(stats.requests_used));
             }
         }
 
@@ -152,17 +157,19 @@ impl ProviderClient {
             ProviderKind::DeepSeek => deepseek::fetch(&self.http, account).await,
             ProviderKind::AnthropicApi => anthropic_api::fetch(&self.http, account).await,
             ProviderKind::OpenAiApi => openai_api::fetch(&self.http, account).await,
-            ProviderKind::Aws => match aws::fetch(account).await {
-                Ok(outcome) => {
-                    aws_billable_requests_made = outcome.billable_requests;
-                    Ok(outcome.snapshot)
+            ProviderKind::Aws => {
+                match aws::fetch_with_budget(account, aws_remaining_budget).await {
+                    Ok(outcome) => {
+                        aws_billable_requests_made = outcome.billable_requests;
+                        Ok(outcome.snapshot)
+                    }
+                    Err(error) => {
+                        let (error, requests) = error.into_parts();
+                        aws_billable_requests_made = requests;
+                        Err(error)
+                    }
                 }
-                Err(error) => {
-                    let (error, requests) = error.into_parts();
-                    aws_billable_requests_made = requests;
-                    Err(error)
-                }
-            },
+            }
             ProviderKind::GeminiCli
             | ProviderKind::Pi
             | ProviderKind::Omp
@@ -234,6 +241,15 @@ impl ProviderClient {
             self.remember_entry(account, entry.snapshot.clone(), entry.last_fetched_at);
             Some(entry)
         });
+
+        // Global ManualAll strictly refreshes FREE providers only — billable AWS
+        // accounts are NEVER polled by global "Refresh" (even if scheduled TTL expired).
+        if mode == FetchMode::ManualAll && account.provider.is_billable() {
+            return Some(match cached {
+                Some(entry) => entry.snapshot,
+                None => manual_pending_snapshot(account),
+            });
+        }
 
         match policy {
             RefreshPolicy::ManualOnly => {

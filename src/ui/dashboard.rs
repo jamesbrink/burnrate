@@ -48,6 +48,7 @@ pub(crate) fn render_dashboard(
     fetching_accounts: &HashSet<String>,
     filter: &mut DashboardFilter,
     search: &mut String,
+    focus_search: bool,
 ) -> Option<DashboardAction> {
     let mut action = None;
 
@@ -97,31 +98,74 @@ pub(crate) fn render_dashboard(
 
     ui.add_space(14.0);
 
-    // KPI Summary Strip (equal-width responsive columns)
-    let critical = snapshots
+    // KPI Summary Strip (unified health verdict matching Tray & HUD + conditional 4th card)
+    let errors = snapshots
         .iter()
-        .filter(|s| matches!(s.status, SnapshotStatus::Exhausted | SnapshotStatus::Error))
+        .filter(|s| s.status == SnapshotStatus::Error)
+        .count();
+    let exhausted = snapshots
+        .iter()
+        .filter(|s| s.status == SnapshotStatus::Exhausted)
         .count();
     let warnings = snapshots
         .iter()
         .filter(|s| s.status == SnapshotStatus::Warning)
         .count();
-    let (health_val, health_sub, health_col) = if critical > 0 {
+    let stale = snapshots
+        .iter()
+        .filter(|s| s.status == SnapshotStatus::Stale)
+        .count();
+    let enabled_accounts = accounts.iter().filter(|a| a.enabled).count();
+
+    let (health_val, health_sub, health_col) = if errors > 0 {
         (
-            format!("{critical} Critical"),
-            format!("{warnings} warning · {} active", snapshots.len()),
+            format!("{errors} Auth Error{}", if errors == 1 { "" } else { "s" }),
+            format!(
+                "{exhausted} full · {warnings} low · {} active",
+                snapshots.len()
+            ),
+            palette.crit,
+        )
+    } else if exhausted > 0 {
+        (
+            format!("{exhausted} Exhausted"),
+            format!(
+                "{warnings} low · {stale} stale · {} active",
+                snapshots.len()
+            ),
             palette.crit,
         )
     } else if warnings > 0 {
         (
-            format!("{warnings} Warning"),
+            format!("{warnings} Low Quota"),
             format!("{} active accounts", snapshots.len()),
             palette.warn,
         )
-    } else if snapshots.is_empty() {
+    } else if stale > 0 {
+        (
+            format!("{stale} Stale"),
+            format!("Cached data · {} active", snapshots.len()),
+            palette.warn,
+        )
+    } else if snapshots.is_empty() && enabled_accounts > 0 {
+        (
+            if busy { "Checking…" } else { "Pending" }.to_string(),
+            format!(
+                "Fetching {enabled_accounts} enabled account{}",
+                if enabled_accounts == 1 { "" } else { "s" }
+            ),
+            palette.info,
+        )
+    } else if accounts.is_empty() {
         (
             "No Accounts".to_string(),
             "Click Detect Local or + Add Account".to_string(),
+            palette.fg_soft,
+        )
+    } else if enabled_accounts == 0 {
+        (
+            "All Disabled".to_string(),
+            format!("{} disabled in Accounts", accounts.len()),
             palette.fg_soft,
         )
     } else {
@@ -132,45 +176,89 @@ pub(crate) fn render_dashboard(
         )
     };
 
-    let (today_val, today_sub) = match local_usage.filter(|r| r.available) {
-        Some(r) => (
+    let active_local = if settings.local_insights {
+        local_usage.filter(|r| r.available)
+    } else {
+        None
+    };
+
+    let (today_val, today_sub) = if !settings.local_insights {
+        (
+            "Off".to_string(),
+            "Enable in Insights / Settings".to_string(),
+        )
+    } else if let Some(r) = active_local {
+        (
             format::format_usd(r.total_today_cost_usd),
             format!(
-                "{} session{} today",
+                "API-equiv · {} session{} today",
                 r.total_today_sessions,
                 if r.total_today_sessions == 1 { "" } else { "s" }
             ),
-        ),
-        None => ("—".to_string(), "Indexing local sessions…".to_string()),
+        )
+    } else {
+        ("—".to_string(), "Indexing local sessions…".to_string())
     };
 
-    let (mtd_val, mtd_sub) = match local_usage.filter(|r| r.available) {
-        Some(r) => (
+    let (mtd_val, mtd_sub) = if !settings.local_insights {
+        ("Off".to_string(), "Local Insights paused".to_string())
+    } else if let Some(r) = active_local {
+        (
             format::format_usd(r.total_month_cost_usd),
             r.total_projected_month_cost_usd
-                .map(|p| format!("Projected ~{}/mo", format::format_usd(p)))
-                .unwrap_or_else(|| "Across local harnesses".to_string()),
-        ),
-        None => ("—".to_string(), "claudex index".to_string()),
+                .map(|p| format!("API-equiv · ~{}/mo proj", format::format_usd(p)))
+                .unwrap_or_else(|| "API-equiv · local agents".to_string()),
+        )
+    } else {
+        ("—".to_string(), "Local session index".to_string())
     };
 
-    let aws_cap_str = if aws_usage.monthly_cap > 0 {
-        format!("{}/{}", aws_usage.requests_used, aws_usage.monthly_cap)
+    let has_aws_account = accounts
+        .iter()
+        .any(|a| a.provider == crate::models::ProviderKind::Aws);
+    let (fourth_title, fourth_val, fourth_sub, fourth_col) = if has_aws_account {
+        let cap_str = if aws_usage.monthly_cap > 0 {
+            format!("{}/{}", aws_usage.requests_used, aws_usage.monthly_cap)
+        } else {
+            format!("{} req", aws_usage.requests_used)
+        };
+        let half_cap = aws_usage.monthly_cap > 0
+            && aws_usage.requests_used.saturating_mul(2) >= aws_usage.monthly_cap;
+        let col = if aws_usage.cap_reached() {
+            palette.crit
+        } else if half_cap {
+            palette.warn
+        } else {
+            palette.ok
+        };
+        let sub = format!(
+            "{} est. in {}",
+            format::format_usd(aws_usage.estimated_cost_usd()),
+            aws_usage.month_key
+        );
+        ("AWS CE API Calls", cap_str, sub, col)
+    } else if !settings.local_insights {
+        (
+            "Local Burn 7d",
+            "Off".to_string(),
+            "Local Insights paused".to_string(),
+            palette.fg_soft,
+        )
+    } else if let Some(r) = active_local {
+        (
+            "Local Burn 7d",
+            format::format_usd(r.total_week_cost_usd),
+            "API-equiv · rolling 7 days".to_string(),
+            palette.info,
+        )
     } else {
-        format!("{} req", aws_usage.requests_used)
+        (
+            "Local Burn 7d",
+            "—".to_string(),
+            "Indexing local sessions…".to_string(),
+            palette.fg_soft,
+        )
     };
-    let aws_color = if aws_usage.cap_reached() {
-        palette.crit
-    } else if aws_usage.requests_used > 0 {
-        palette.warn
-    } else {
-        palette.ok
-    };
-    let aws_sub = format!(
-        "{} est. in {}",
-        format::format_usd(aws_usage.estimated_cost_usd()),
-        aws_usage.month_key
-    );
 
     if ui.available_width() >= 680.0 {
         ui.columns(4, |cols| {
@@ -185,7 +273,7 @@ pub(crate) fn render_dashboard(
             widgets::kpi_card(
                 &mut cols[1],
                 palette,
-                "Local Spend Today",
+                "Local Burn Today",
                 &today_val,
                 &today_sub,
                 palette.ember,
@@ -193,7 +281,7 @@ pub(crate) fn render_dashboard(
             widgets::kpi_card(
                 &mut cols[2],
                 palette,
-                "Local Spend MTD",
+                "Local Burn MTD",
                 &mtd_val,
                 &mtd_sub,
                 palette.accent,
@@ -201,10 +289,10 @@ pub(crate) fn render_dashboard(
             widgets::kpi_card(
                 &mut cols[3],
                 palette,
-                "AWS CE API Calls",
-                &aws_cap_str,
-                &aws_sub,
-                aws_color,
+                fourth_title,
+                &fourth_val,
+                &fourth_sub,
+                fourth_col,
             );
         });
     } else {
@@ -220,7 +308,7 @@ pub(crate) fn render_dashboard(
             widgets::kpi_card(
                 &mut cols[1],
                 palette,
-                "Local Spend Today",
+                "Local Burn Today",
                 &today_val,
                 &today_sub,
                 palette.ember,
@@ -231,7 +319,7 @@ pub(crate) fn render_dashboard(
             widgets::kpi_card(
                 &mut cols[0],
                 palette,
-                "Local Spend MTD",
+                "Local Burn MTD",
                 &mtd_val,
                 &mtd_sub,
                 palette.accent,
@@ -239,24 +327,60 @@ pub(crate) fn render_dashboard(
             widgets::kpi_card(
                 &mut cols[1],
                 palette,
-                "AWS CE API Calls",
-                &aws_cap_str,
-                &aws_sub,
-                aws_color,
+                fourth_title,
+                &fourth_val,
+                &fourth_sub,
+                fourth_col,
             );
         });
     }
 
     ui.add_space(14.0);
 
-    // Segmented filter control + clean search field (stacks vertically when narrow)
+    // Segmented filter control with counts + clean search field with clear button (⌘F)
+    let attention_n = snapshots
+        .iter()
+        .filter(|s| {
+            matches!(
+                s.status,
+                SnapshotStatus::Warning
+                    | SnapshotStatus::Exhausted
+                    | SnapshotStatus::Error
+                    | SnapshotStatus::Stale
+            )
+        })
+        .count();
+    let subs_n = snapshots
+        .iter()
+        .filter(|s| s.provider.category() == ProviderCategory::QuotaHarness)
+        .count();
+    let cloud_n = snapshots
+        .iter()
+        .filter(|s| s.provider.category() == ProviderCategory::CloudAndApi)
+        .count();
+    let local_n = snapshots
+        .iter()
+        .filter(|s| s.provider.category() == ProviderCategory::LocalHarness)
+        .count();
+
+    let lbl_all = format!("All ({})", snapshots.len());
+    let lbl_attn = if attention_n > 0 {
+        format!("Attention ({attention_n})")
+    } else {
+        "Attention".to_string()
+    };
+    let lbl_subs = format!("Subscriptions ({subs_n})");
+    let lbl_cloud = format!("Cloud & APIs ({cloud_n})");
+    let lbl_local = format!("Local ({local_n})");
+
     let filter_options = [
-        (DashboardFilter::All, "All"),
-        (DashboardFilter::Attention, "Attention"),
-        (DashboardFilter::QuotaHarnesses, "Harnesses"),
-        (DashboardFilter::CloudAndApis, "Cloud & APIs"),
-        (DashboardFilter::LocalHarnesses, "Local"),
+        (DashboardFilter::All, lbl_all.as_str()),
+        (DashboardFilter::Attention, lbl_attn.as_str()),
+        (DashboardFilter::QuotaHarnesses, lbl_subs.as_str()),
+        (DashboardFilter::CloudAndApis, lbl_cloud.as_str()),
+        (DashboardFilter::LocalHarnesses, lbl_local.as_str()),
     ];
+    let search_id = egui::Id::unique("burnrate_dashboard_search_input");
     let render_search = |ui: &mut Ui, search: &mut String, width: f32| {
         Frame::NONE
             .fill(palette.bg_card)
@@ -264,22 +388,44 @@ pub(crate) fn render_dashboard(
             .corner_radius(CornerRadius::same(8))
             .inner_margin(Margin::symmetric(8, 4))
             .show(ui, |ui| {
-                ui.add(
-                    egui::TextEdit::singleline(search)
-                        .frame(Frame::NONE)
-                        .hint_text("Search accounts…")
-                        .desired_width(width),
-                );
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    let clear_w = if search.is_empty() { 0.0 } else { 20.0 };
+                    let resp = ui.add(
+                        egui::TextEdit::singleline(search)
+                            .id(search_id)
+                            .frame(Frame::NONE)
+                            .hint_text("Search (⌘F)…")
+                            .desired_width((width - clear_w).max(80.0)),
+                    );
+                    if focus_search {
+                        resp.request_focus();
+                    }
+                    if !search.is_empty()
+                        && ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new("×").size(12.0).color(palette.fg_soft),
+                                )
+                                .fill(egui::Color32::TRANSPARENT)
+                                .stroke(Stroke::NONE),
+                            )
+                            .on_hover_text("Clear search")
+                            .clicked()
+                    {
+                        search.clear();
+                    }
+                });
             });
     };
-    if ui.available_width() >= 560.0 {
+    if ui.available_width() >= 660.0 {
         Sides::new().shrink_left().show(
             ui,
             |ui| {
                 widgets::segmented_control(ui, palette, filter, &filter_options, false);
             },
             |ui| {
-                render_search(ui, search, 165.0);
+                render_search(ui, search, 170.0);
             },
         );
     } else {
@@ -366,17 +512,41 @@ pub(crate) fn render_dashboard(
         if filtered.is_empty() {
             widgets::card_frame(palette).show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.label(
-                    RichText::new("No accounts match the active filter.")
+                if snapshots.is_empty() && enabled_accounts > 0 {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(
+                            RichText::new(format!(
+                                "Found {enabled_accounts} enabled account{} — fetching live usage…",
+                                if enabled_accounts == 1 { "" } else { "s" }
+                            ))
+                            .color(palette.fg_soft),
+                        );
+                    });
+                } else if snapshots.is_empty() && !accounts.is_empty() {
+                    ui.label(
+                        RichText::new(
+                            "All configured accounts are currently disabled. Enable one in Accounts to monitor it here.",
+                        )
                         .color(palette.fg_soft),
-                );
+                    );
+                } else {
+                    ui.label(
+                        RichText::new("No accounts match the active filter or search query.")
+                            .color(palette.fg_soft),
+                    );
+                }
             });
             return;
         }
 
+        let can_reorder = *filter == DashboardFilter::All && query.is_empty();
         let drag_state_id = egui::Id::unique("burnrate_dashboard_drag_id");
-        let mut dragging_id: Option<String> =
-            ui.ctx().data(|d| d.get_temp::<String>(drag_state_id));
+        let mut dragging_id: Option<String> = if can_reorder {
+            ui.ctx().data(|d| d.get_temp::<String>(drag_state_id))
+        } else {
+            None
+        };
         if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
             dragging_id = None;
         }
@@ -395,32 +565,18 @@ pub(crate) fn render_dashboard(
         let col_gap = 12.0;
 
         if cols == 2 {
-            // Balanced 2-column vertical masonry: eliminates awkward blank gaps
-            // when adjacent cards have different numbers of buckets.
-            let mut left_col: Vec<&UsageSnapshot> = Vec::new();
-            let mut right_col: Vec<&UsageSnapshot> = Vec::new();
-            let mut left_weight = 0usize;
-            let mut right_weight = 0usize;
-            for snap in filtered {
-                let weight = card_visual_weight(snap);
-                if left_weight <= right_weight {
-                    left_col.push(snap);
-                    left_weight += weight;
-                } else {
-                    right_col.push(snap);
-                    right_weight += weight;
-                }
-            }
+            // Deterministic row-major 2-column grid (left-to-right pairs) so dragging a
+            // card to a new slot preserves predictable positions without teleporting neighbors!
             let card_width = ((avail - col_gap) * 0.5).floor();
-            ui.horizontal_top(|ui| {
-                ui.spacing_mut().item_spacing.x = col_gap;
-                for column in [&left_col, &right_col] {
-                    ui.allocate_ui_with_layout(
-                        egui::vec2(card_width, 0.0),
-                        Layout::top_down(Align::Min),
-                        |ui| {
-                            ui.spacing_mut().item_spacing.y = 12.0;
-                            for snap in column {
+            ui.spacing_mut().item_spacing.y = 12.0;
+            for pair in filtered.chunks(2) {
+                ui.horizontal_top(|ui| {
+                    ui.spacing_mut().item_spacing.x = col_gap;
+                    for snap in pair {
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(card_width, 0.0),
+                            Layout::top_down(Align::Min),
+                            |ui| {
                                 let account_meta =
                                     accounts.iter().find(|a| a.id == snap.account_id);
                                 let is_fetching = fetching_accounts.contains(&snap.account_id);
@@ -434,6 +590,7 @@ pub(crate) fn render_dashboard(
                                     settings,
                                     is_fetching,
                                     is_dragging,
+                                    can_reorder,
                                 );
                                 card_slots.push((snap.account_id.clone(), card_rect));
                                 if drag_started {
@@ -442,11 +599,11 @@ pub(crate) fn render_dashboard(
                                 if let Some(a) = card_action {
                                     action = Some(a);
                                 }
-                            }
-                        },
-                    );
-                }
-            });
+                            },
+                        );
+                    }
+                });
+            }
         } else {
             ui.spacing_mut().item_spacing.y = 12.0;
             for snap in filtered {
@@ -461,6 +618,7 @@ pub(crate) fn render_dashboard(
                     settings,
                     is_fetching,
                     is_dragging,
+                    can_reorder,
                 );
                 card_slots.push((snap.account_id.clone(), card_rect));
                 if drag_started {
@@ -579,11 +737,7 @@ fn reorder_relative_to_target(
     if next == ids { None } else { Some(next) }
 }
 
-fn card_visual_weight(snap: &UsageSnapshot) -> usize {
-    let buckets = format::display_buckets(snap).len();
-    if buckets == 0 { 3 } else { 1 + buckets }
-}
-
+#[allow(clippy::too_many_arguments)]
 fn render_dashboard_card(
     ui: &mut Ui,
     palette: Palette,
@@ -592,15 +746,26 @@ fn render_dashboard_card(
     settings: &AppSettings,
     is_fetching: bool,
     is_dragging: bool,
+    can_reorder: bool,
 ) -> (egui::Rect, bool, Option<DashboardAction>) {
     let mut action = None;
     let mut drag_started = false;
+
+    let card_hover_id =
+        ui.make_persistent_id(("dashboard_card_hover", snapshot.account_id.as_str()));
+    let was_hovered = ui
+        .ctx()
+        .data(|d| d.get_temp::<bool>(card_hover_id).unwrap_or(false));
 
     let mut frame = widgets::card_frame(palette);
     if is_dragging {
         frame = frame
             .fill(palette.bg_card_hover)
             .stroke(Stroke::new(1.5, palette.accent));
+    } else if was_hovered {
+        frame = frame
+            .fill(palette.bg_card_hover)
+            .stroke(Stroke::new(1.0, palette.border_strong));
     }
 
     let card_resp = frame.show(ui, |ui| {
@@ -614,14 +779,16 @@ fn render_dashboard_card(
                 |ui| {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 8.0;
-                        let grip_resp = widgets::drag_grip_handle(
-                            ui,
-                            palette,
-                            is_dragging,
-                            ("dashboard_drag_grip", snapshot.account_id.as_str()),
-                        );
-                        if grip_resp.drag_started() {
-                            drag_started = true;
+                        if can_reorder {
+                            let grip_resp = widgets::drag_grip_handle(
+                                ui,
+                                palette,
+                                is_dragging,
+                                ("dashboard_drag_grip", snapshot.account_id.as_str()),
+                            );
+                            if grip_resp.drag_started() {
+                                drag_started = true;
+                            }
                         }
                         let ident_resp = ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 8.0;
@@ -890,6 +1057,9 @@ fn render_dashboard_card(
         });
     });
 
+    let hovered_now = ui.rect_contains_pointer(card_resp.response.rect);
+    ui.ctx()
+        .data_mut(|d| d.insert_temp(card_hover_id, hovered_now));
     (card_resp.response.rect, drag_started, action)
 }
 

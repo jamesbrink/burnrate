@@ -25,7 +25,7 @@ use super::{
     widgets,
 };
 
-pub(crate) const HUD_WIDTH: f32 = 420.0;
+pub(crate) const HUD_WIDTH: f32 = 456.0;
 const ROW_HEIGHT: f32 = 37.5;
 
 pub(crate) enum HudAction {
@@ -33,9 +33,10 @@ pub(crate) enum HudAction {
     RefreshSingleAccount(String),
     EditAccount(String),
     ReauthAccount(String),
+    OpenDetail(String),
     OpenDashboard,
+    OpenAccounts,
     OpenSettings,
-    CloseHud,
 }
 
 /// Computes the ideal HUD viewport height so all accounts fit tightly with zero
@@ -138,7 +139,7 @@ pub(crate) fn render_hud(
                                 .strong()
                                 .color(palette.fg),
                         );
-                        hud_health_chip(ui, palette, snapshots);
+                        hud_health_chip(ui, palette, accounts, snapshots, busy);
                         if let Some(ts) = newest_fetched_at(snapshots) {
                             ui.label(
                                 RichText::new(format::format_ago(ts))
@@ -163,25 +164,25 @@ pub(crate) fn render_hud(
                 },
                 |ui| {
                     // Sides lays out the right slot right-to-left, so add rightmost button first
-                    // to render visually left-to-right as: [Refresh] [Open] [×].
+                    // to render visually left-to-right as: [Refresh] [Open] [⚙].
                     let mut right = None;
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 4.0;
-                        if compact_header_btn(ui, palette, "×", true)
-                            .on_hover_text("Close HUD (Esc)")
+                        if compact_header_btn(ui, palette, "⚙", true)
+                            .on_hover_text("Open Settings")
                             .clicked()
                         {
-                            right = Some(HudAction::CloseHud);
+                            right = Some(HudAction::OpenSettings);
                         }
                         if compact_header_btn(ui, palette, "Open", true)
-                            .on_hover_text("Open full Dashboard & Settings")
+                            .on_hover_text("Open Burnrate Dashboard")
                             .clicked()
                         {
                             right = Some(HudAction::OpenDashboard);
                         }
                         let refresh_label = if busy { "…" } else { "Refresh" };
                         if compact_header_btn(ui, palette, refresh_label, !busy)
-                            .on_hover_text("Refresh non-billable providers (AWS stays safe)")
+                            .on_hover_text("Refresh free providers (⌘R · AWS stays safe)")
                             .clicked()
                         {
                             right = Some(HudAction::RefreshAllFree);
@@ -207,7 +208,7 @@ pub(crate) fn render_hud(
                     .total_month_input_tokens
                     .saturating_add(report.total_month_output_tokens);
                 let tooltip = format!(
-                    "Local AI spend across installed harnesses\n{} session{} today · {} tokens this month",
+                    "Local AI burn (API-equivalent estimate across installed harnesses)\n{} session{} today · {} tokens this month",
                     report.total_today_sessions,
                     if report.total_today_sessions == 1 { "" } else { "s" },
                     format::format_tokens(total_tokens),
@@ -282,17 +283,44 @@ pub(crate) fn render_hud(
                 .auto_shrink([false, true])
                 .show(ui, |ui| {
                     if snapshots.is_empty() {
+                        let enabled_count = accounts.iter().filter(|a| a.enabled).count();
                         widgets::compact_card_frame(palette).show(ui, |ui| {
                             ui.set_width(ui.available_width());
                             ui.vertical_centered(|ui| {
                                 ui.add_space(8.0);
-                                ui.label(
-                                    RichText::new("No active accounts yet.").color(palette.fg_soft),
-                                );
-                                ui.add_space(6.0);
-                                if widgets::primary_button(ui, palette, "Open Dashboard").clicked()
-                                {
-                                    action = Some(HudAction::OpenDashboard);
+                                if enabled_count > 0 {
+                                    ui.horizontal(|ui| {
+                                        ui.spinner();
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "Checking usage for {enabled_count} account{}…",
+                                                if enabled_count == 1 { "" } else { "s" }
+                                            ))
+                                            .color(palette.fg_soft),
+                                        );
+                                    });
+                                } else if !accounts.is_empty() {
+                                    ui.label(
+                                        RichText::new("All configured accounts are disabled.")
+                                            .color(palette.fg_soft),
+                                    );
+                                    ui.add_space(6.0);
+                                    if widgets::primary_button(ui, palette, "Manage Accounts")
+                                        .clicked()
+                                    {
+                                        action = Some(HudAction::OpenAccounts);
+                                    }
+                                } else {
+                                    ui.label(
+                                        RichText::new("No accounts configured yet.")
+                                            .color(palette.fg_soft),
+                                    );
+                                    ui.add_space(6.0);
+                                    if widgets::primary_button(ui, palette, "Open Dashboard")
+                                        .clicked()
+                                    {
+                                        action = Some(HudAction::OpenDashboard);
+                                    }
                                 }
                                 ui.add_space(8.0);
                             });
@@ -363,7 +391,7 @@ pub(crate) fn render_hud(
                     },
                     |ui| {
                         if compact_header_btn(ui, palette, "Manage", true).clicked() {
-                            action = Some(HudAction::OpenDashboard);
+                            action = Some(HudAction::OpenAccounts);
                         }
                     },
                 );
@@ -391,10 +419,16 @@ fn render_compact_hud_row(
 
     let mut toggle_clicked = false;
     let mut fetch_btn_rect: Option<egui::Rect> = None;
-    // Compact 1-line summary row
+    let row_hover_id = ui.make_persistent_id(("hud_row_hover", snapshot.account_id.as_str()));
+    let was_hovered = ui
+        .ctx()
+        .data(|d| d.get_temp::<bool>(row_hover_id).unwrap_or(false));
+    // Compact 1-line summary row with subtle hover highlight
     let row_resp = Frame::NONE
         .fill(if is_expanded {
             palette.bg_elevated
+        } else if was_hovered {
+            palette.bg_card_hover
         } else {
             Color32::TRANSPARENT
         })
@@ -465,8 +499,24 @@ fn render_compact_hud_row(
                         status_dot(ui, palette, snapshot.status);
 
                         if snapshot.status == SnapshotStatus::ManualPending {
-                            let btn_label = if is_fetching { "…" } else { "Fetch" };
-                            let resp = compact_header_btn(ui, palette, btn_label, !is_fetching);
+                            let btn_label = if is_fetching {
+                                "…"
+                            } else if snapshot.provider.is_billable() {
+                                "Fetch ($0.01+)"
+                            } else {
+                                "Fetch"
+                            };
+                            let resp = compact_header_btn_colored(
+                                ui,
+                                palette,
+                                btn_label,
+                                if snapshot.provider.is_billable() {
+                                    palette.warn
+                                } else {
+                                    palette.fg
+                                },
+                                !is_fetching,
+                            );
                             fetch_btn_rect = Some(resp.rect);
                             if resp.clicked() {
                                 action = Some(HudAction::RefreshSingleAccount(
@@ -506,16 +556,29 @@ fn render_compact_hud_row(
                                 .on_hover_text(summary_tip);
                             }
 
+                            if let Some(reset) = format::format_reset_short(bucket.reset_at) {
+                                ui.label(
+                                    RichText::new(format!("· {reset}"))
+                                        .size(10.0)
+                                        .color(palette.fg_faint),
+                                );
+                            }
+
                             let val_color = match bucket.status {
                                 SnapshotStatus::Exhausted | SnapshotStatus::Error => palette.crit,
                                 SnapshotStatus::Warning => palette.warn,
                                 _ => palette.fg,
                             };
-                            let val_str = format::format_compact_bucket_value(bucket);
+                            let base_val = format::format_compact_bucket_value(bucket);
+                            let val_str = if let Some(tag) = format::short_bucket_tag(bucket) {
+                                format!("{tag} {base_val}")
+                            } else {
+                                base_val
+                            };
                             let val_resp = ui
                                 .add(
                                     egui::Label::new(
-                                        RichText::new(val_str).size(11.5).strong().color(val_color),
+                                        RichText::new(val_str).size(11.0).strong().color(val_color),
                                     )
                                     .sense(Sense::click()),
                                 )
@@ -526,7 +589,7 @@ fn render_compact_hud_row(
 
                             if let Some(frac) = format::bucket_bar_fraction(bucket) {
                                 let (bar_fg, _) = palette.status_colors(bucket.status);
-                                widgets::micro_progress_bar(ui, palette, frac, bar_fg, 48.0);
+                                widgets::micro_progress_bar(ui, palette, frac, bar_fg, 44.0);
                             }
                         } else {
                             ui.label(
@@ -544,7 +607,10 @@ fn render_compact_hud_row(
     // Allow clicking anywhere on the HUD row (outside the Manual Fetch button)
     // to expand/collapse cleanly without stealing tooltips from child widgets.
     let pointer_over_fetch = fetch_btn_rect.is_some_and(|r| ui.rect_contains_pointer(r));
-    if !pointer_over_fetch && ui.rect_contains_pointer(row_resp.response.rect) {
+    let is_hovered_now = !pointer_over_fetch && ui.rect_contains_pointer(row_resp.response.rect);
+    ui.ctx()
+        .data_mut(|d| d.insert_temp(row_hover_id, is_hovered_now));
+    if is_hovered_now {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         if !toggle_clicked && action.is_none() && ui.input(|i| i.pointer.primary_clicked()) {
             toggle_clicked = true;
@@ -693,15 +759,37 @@ fn render_compact_hud_row(
                             );
                         },
                         |ui| {
+                            // RTL right slot: add rightmost button first ->
+                            // visually left-to-right: [Re-auth] [Fetch] [Edit] [Details]
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = 5.0;
+                                if compact_header_btn(ui, palette, "Details", true).clicked() {
+                                    action =
+                                        Some(HudAction::OpenDetail(snapshot.account_id.clone()));
+                                }
                                 if compact_header_btn(ui, palette, "Edit", true).clicked() {
                                     action =
                                         Some(HudAction::EditAccount(snapshot.account_id.clone()));
                                 }
-                                let fetch_lbl = if is_fetching { "…" } else { "Fetch" };
-                                if compact_header_btn(ui, palette, fetch_lbl, !is_fetching)
-                                    .clicked()
+                                let fetch_lbl = if is_fetching {
+                                    "…"
+                                } else if snapshot.provider.is_billable() {
+                                    "Fetch ($0.01+)"
+                                } else {
+                                    "Fetch"
+                                };
+                                if compact_header_btn_colored(
+                                    ui,
+                                    palette,
+                                    fetch_lbl,
+                                    if snapshot.provider.is_billable() {
+                                        palette.warn
+                                    } else {
+                                        palette.fg
+                                    },
+                                    !is_fetching,
+                                )
+                                .clicked()
                                 {
                                     action = Some(HudAction::RefreshSingleAccount(
                                         snapshot.account_id.clone(),
@@ -801,20 +889,42 @@ fn status_dot(ui: &mut Ui, palette: Palette, status: SnapshotStatus) {
     resp.on_hover_text(status.long_label());
 }
 
-fn hud_health_chip(ui: &mut Ui, palette: Palette, snapshots: &[UsageSnapshot]) {
-    let critical = snapshots
+fn hud_health_chip(
+    ui: &mut Ui,
+    palette: Palette,
+    accounts: &[AccountView],
+    snapshots: &[UsageSnapshot],
+    busy: bool,
+) {
+    let errors = snapshots
         .iter()
-        .filter(|s| matches!(s.status, SnapshotStatus::Exhausted | SnapshotStatus::Error))
+        .filter(|s| s.status == SnapshotStatus::Error)
+        .count();
+    let exhausted = snapshots
+        .iter()
+        .filter(|s| s.status == SnapshotStatus::Exhausted)
         .count();
     let warnings = snapshots
         .iter()
         .filter(|s| s.status == SnapshotStatus::Warning)
         .count();
+    let stale = snapshots
+        .iter()
+        .filter(|s| s.status == SnapshotStatus::Stale)
+        .count();
+    let enabled_count = accounts.iter().filter(|a| a.enabled).count();
 
-    let (text, fg, bg) = if critical > 0 {
-        (format!("{critical} Crit"), palette.crit, palette.crit_bg)
+    let (text, fg, bg) = if errors > 0 {
+        (format!("{errors} Err"), palette.crit, palette.crit_bg)
+    } else if exhausted > 0 {
+        (format!("{exhausted} Full"), palette.crit, palette.crit_bg)
     } else if warnings > 0 {
         (format!("{warnings} Low"), palette.warn, palette.warn_bg)
+    } else if stale > 0 {
+        (format!("{stale} Stale"), palette.warn, palette.warn_bg)
+    } else if snapshots.is_empty() && enabled_count > 0 {
+        let lbl = if busy { "Checking…" } else { "Pending" };
+        (lbl.to_string(), palette.info, palette.info_bg)
     } else if snapshots.is_empty() {
         ("Empty".to_string(), palette.fg_soft, palette.bg_elevated)
     } else {
@@ -838,11 +948,21 @@ fn hud_health_chip(ui: &mut Ui, palette: Palette, snapshots: &[UsageSnapshot]) {
 }
 
 fn compact_header_btn(ui: &mut Ui, palette: Palette, text: &str, enabled: bool) -> egui::Response {
+    compact_header_btn_colored(ui, palette, text, palette.fg, enabled)
+}
+
+fn compact_header_btn_colored(
+    ui: &mut Ui,
+    palette: Palette,
+    text: &str,
+    fg: Color32,
+    enabled: bool,
+) -> egui::Response {
     ui.scope(|ui| {
         ui.spacing_mut().button_padding = Vec2::new(7.0, 2.5);
         ui.add_enabled(
             enabled,
-            egui::Button::new(RichText::new(text).size(11.0).color(palette.fg))
+            egui::Button::new(RichText::new(text).size(11.0).color(fg))
                 .fill(palette.bg_elevated)
                 .stroke(Stroke::new(1.0, palette.border))
                 .corner_radius(CornerRadius::same(6)),
@@ -860,5 +980,11 @@ fn hud_burn_metric(ui: &mut Ui, palette: Palette, label: &str, value: &str, colo
 }
 
 fn newest_fetched_at(snapshots: &[UsageSnapshot]) -> Option<chrono::DateTime<chrono::Utc>> {
-    snapshots.iter().map(|s| s.fetched_at).max()
+    // Ignore `ManualPending` placeholder timestamps so never-fetched AWS accounts
+    // don't falsely stamp the HUD header as "just now".
+    snapshots
+        .iter()
+        .filter(|s| s.status != SnapshotStatus::ManualPending)
+        .map(|s| s.fetched_at)
+        .max()
 }

@@ -400,6 +400,25 @@ pub enum SecretStorageMode {
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
+pub enum MenuBarDisplay {
+    IconOnly,
+    #[default]
+    StatusBadge,
+    WorstQuota,
+}
+
+impl MenuBarDisplay {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::IconOnly => "Icon only",
+            Self::StatusBadge => "Status alerts",
+            Self::WorstQuota => "Worst quota",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum UpdateChannel {
     #[default]
     Stable,
@@ -458,6 +477,9 @@ pub struct AppSettings {
     /// Global switch for notifying when an account session expires or errors. Default: true.
     #[serde(default = "default_true")]
     pub notify_on_errors: bool,
+    /// What to display next to the menu-bar icon (macOS). Default: StatusBadge.
+    #[serde(default)]
+    pub menubar_display: MenuBarDisplay,
 }
 
 impl Default for AppSettings {
@@ -478,6 +500,7 @@ impl Default for AppSettings {
             notifications_enabled: true,
             default_notification_threshold_pct: default_notification_threshold_pct(),
             notify_on_errors: true,
+            menubar_display: MenuBarDisplay::default(),
         }
     }
 }
@@ -931,6 +954,14 @@ pub struct TraySummary {
     pub status: SnapshotStatus,
     pub critical_count: usize,
     pub warning_count: usize,
+    #[serde(default)]
+    pub error_count: usize,
+    #[serde(default)]
+    pub exhausted_count: usize,
+    #[serde(default)]
+    pub stale_count: usize,
+    #[serde(default)]
+    pub menubar_title: Option<String>,
     pub updated_at: DateTime<Utc>,
 }
 

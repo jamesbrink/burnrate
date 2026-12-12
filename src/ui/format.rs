@@ -45,6 +45,16 @@ pub(crate) fn format_tokens(tokens: i64) -> String {
     }
 }
 
+/// Returns `true` when a `USD` bucket represents a remaining credit balance
+/// rather than cumulative spend (e.g. Nous subscription credits: `used = 0`,
+/// `remaining = Some(80)`, `limit = Some(100)`).
+pub(crate) fn is_remaining_usd_balance(bucket: &UsageBucketSnapshot) -> bool {
+    bucket.unit.eq_ignore_ascii_case("USD")
+        && bucket.used <= 0.0
+        && bucket.remaining.is_some()
+        && bucket.limit.is_some_and(|l| l > 0.0)
+}
+
 pub(crate) fn format_bucket_value(bucket: &UsageBucketSnapshot) -> String {
     let unit = bucket.unit.as_str();
     match unit {
@@ -56,8 +66,11 @@ pub(crate) fn format_bucket_value(bucket: &UsageBucketSnapshot) -> String {
             }
         }
         "USD" => match (bucket.limit, bucket.remaining) {
+            (Some(limit), Some(remaining)) if limit > 0.0 && bucket.used <= 0.0 => {
+                format!("{} / {} left", format_usd(remaining), format_usd(limit))
+            }
             (Some(limit), Some(_)) if limit > 0.0 => {
-                format!("{} / {}", format_usd(bucket.used), format_usd(limit))
+                format!("{} / {} spent", format_usd(bucket.used), format_usd(limit))
             }
             (None, Some(remaining)) if bucket.used <= 0.0 => format_usd(remaining),
             _ => format_usd(bucket.used),
@@ -68,8 +81,8 @@ pub(crate) fn format_bucket_value(bucket: &UsageBucketSnapshot) -> String {
             _ => format!("{:.0} req", bucket.used),
         },
         "credits" => match (bucket.limit, bucket.remaining) {
-            (Some(limit), Some(rem)) if limit > 0.0 => format!("{rem:.0} / {limit:.0} cr"),
-            (_, Some(rem)) => format!("{rem:.0} cr"),
+            (Some(limit), Some(rem)) if limit > 0.0 => format!("{rem:.0} / {limit:.0} cr left"),
+            (_, Some(rem)) => format!("{rem:.0} cr left"),
             _ => format!("{:.0} cr", bucket.used),
         },
         _ => match (bucket.limit, bucket.remaining) {
@@ -80,20 +93,63 @@ pub(crate) fn format_bucket_value(bucket: &UsageBucketSnapshot) -> String {
     }
 }
 
-/// Fill fraction (`0.0..=1.0`) for a quota bar. For percentage-remaining buckets
-/// this shows remaining headroom; for spend-vs-budget buckets it shows spend used.
+/// Unified fill fraction (`0.0..=1.0`) representing **usage consumed toward the
+/// limit** across ALL bounded providers so every progress bar moves in the same
+/// direction (`0% = fresh/unused` → `80% = alert` → `100% = exhausted`).
 pub(crate) fn bucket_bar_fraction(bucket: &UsageBucketSnapshot) -> Option<f32> {
     let limit = bucket.limit.filter(|l| *l > 0.0)?;
     if bucket.unit == "%" {
-        let rem = bucket
-            .remaining
-            .unwrap_or_else(|| (limit - bucket.used).max(0.0));
-        Some((rem / limit).clamp(0.0, 1.0) as f32)
-    } else if bucket.unit == "credits" {
+        let used = if bucket.used > 0.0 || bucket.remaining.is_none() {
+            bucket.used
+        } else {
+            (limit - bucket.remaining.unwrap_or(limit)).max(0.0)
+        };
+        Some((used / limit).clamp(0.0, 1.0) as f32)
+    } else if bucket.unit == "credits" || is_remaining_usd_balance(bucket) {
         let rem = bucket.remaining.unwrap_or(0.0);
-        Some((rem / limit).clamp(0.0, 1.0) as f32)
+        let used = (limit - rem).max(0.0);
+        Some((used / limit).clamp(0.0, 1.0) as f32)
     } else {
         Some((bucket.used / limit).clamp(0.0, 1.0) as f32)
+    }
+}
+
+/// Ultra-compact countdown string for dense HUD rows (`2h 14m`, `5d`, `18m`, `soon`).
+pub(crate) fn format_reset_short(reset_at: Option<DateTime<Utc>>) -> Option<String> {
+    let target = reset_at?;
+    let secs = target.signed_duration_since(Utc::now()).num_seconds();
+    if secs <= 0 {
+        return Some("soon".to_string());
+    }
+    let days = secs / 86_400;
+    let hours = (secs % 86_400) / 3_600;
+    let mins = (secs % 3_600) / 60;
+    if days > 0 {
+        Some(format!("{days}d {hours}h"))
+    } else if hours > 0 {
+        Some(format!("{hours}h {mins:02}m"))
+    } else {
+        Some(format!("{mins}m"))
+    }
+}
+
+/// Crisp short tag identifying which window/quota a collapsed HUD metric represents
+/// (e.g., `"5h"`, `"Wk"`, `"MTD"`, `"Cr"`).
+pub(crate) fn short_bucket_tag(bucket: &UsageBucketSnapshot) -> Option<&'static str> {
+    let id = bucket.id.to_ascii_lowercase();
+    let label = bucket.label.to_ascii_lowercase();
+    if id.contains("5h") || label.contains("5-hour") || label.contains("5h") {
+        Some("5h")
+    } else if id.contains("weekly") || label.contains("weekly") || id.contains("7d") {
+        Some("Wk")
+    } else if id.contains("mtd") || label.contains("month-to-date") {
+        Some("MTD")
+    } else if id.contains("credit") || label.contains("credit") {
+        Some("Cr")
+    } else if id.contains("premium") || label.contains("premium") {
+        Some("Req")
+    } else {
+        None
     }
 }
 
@@ -295,16 +351,22 @@ pub(crate) fn hud_error_badge(raw: &str) -> String {
     }
 }
 
-/// Ultra-compact single-line bucket value for dense HUD rows (`71%`, `$145/$145`, `$89.88`, `0 req`).
+/// Compact, unambiguous single-line bucket value for HUD & Accounts rows
+/// (`71% left`, `$80.00 left`, `$145.20/$145.00`, `$89.88`, `0 req`).
 pub(crate) fn format_compact_bucket_value(bucket: &UsageBucketSnapshot) -> String {
     let unit = bucket.unit.trim();
     if unit == "%" {
         let pct = bucket
             .remaining
             .unwrap_or_else(|| (100.0 - bucket.used).clamp(0.0, 100.0));
-        return format!("{:.0}%", pct.clamp(0.0, 100.0));
+        return format!("{:.0}% left", pct.clamp(0.0, 100.0));
     }
     if unit.eq_ignore_ascii_case("USD") {
+        if is_remaining_usd_balance(bucket)
+            && let Some(rem) = bucket.remaining
+        {
+            return format!("{} left", format_usd(rem));
+        }
         if let Some(limit) = bucket.limit {
             return format!("{}/{}", format_usd(bucket.used), format_usd(limit));
         }
@@ -361,7 +423,24 @@ mod tests {
             status: SnapshotStatus::Healthy,
         };
         assert_eq!(format_bucket_value(&pct), "75% left");
-        assert!((bucket_bar_fraction(&pct).unwrap() - 0.75).abs() < 0.001);
+        // Unified bar direction: 25% used -> 0.25 bar fraction
+        assert!((bucket_bar_fraction(&pct).unwrap() - 0.25).abs() < 0.001);
+
+        // Nous remaining-balance USD bucket (used=0, remaining=80, limit=100) -> 20% used, "$80.00 / $100.00 left"
+        let nous = UsageBucketSnapshot {
+            id: "subscription-credits".to_string(),
+            label: "Subscription credits".to_string(),
+            window: None,
+            used: 0.0,
+            limit: Some(100.0),
+            remaining: Some(80.0),
+            unit: "USD".to_string(),
+            reset_at: None,
+            status: SnapshotStatus::Healthy,
+        };
+        assert_eq!(format_bucket_value(&nous), "$80.00 / $100.00 left");
+        assert_eq!(format_compact_bucket_value(&nous), "$80.00 left");
+        assert!((bucket_bar_fraction(&nous).unwrap() - 0.20).abs() < 0.001);
     }
 
     #[test]

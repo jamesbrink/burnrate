@@ -728,6 +728,7 @@ fn dashboard_two_column_and_one_column_have_no_overlaps_or_overflow() {
                 &fetching,
                 &mut filter,
                 &mut search,
+                false,
             );
         });
 
@@ -773,6 +774,7 @@ fn dashboard_card_frames_are_disjoint_in_two_column_layout() {
             &fetching,
             &mut filter,
             &mut search,
+            false,
         );
     });
 
@@ -893,7 +895,7 @@ fn hud_collapsed_and_expanded_have_no_overlaps_or_overflow() {
             "[{tag}] raw OAuth JSON leaked on collapsed HUD"
         );
 
-        // Verify header button visual order left-to-right: Refresh < Open < ×
+        // Verify header button visual order left-to-right: Refresh < Open < ⚙
         let texts = collect_visible_text(&collapsed_out);
         let x_of = |label: &str| {
             texts
@@ -905,11 +907,15 @@ fn hud_collapsed_and_expanded_have_no_overlaps_or_overflow() {
                 .x
         };
         assert!(
-            x_of("Refresh") < x_of("Open") && x_of("Open") < x_of("×"),
-            "[{tag}] header buttons must read left-to-right: Refresh ({:.1}) < Open ({:.1}) < × ({:.1})",
+            x_of("Refresh") < x_of("Open") && x_of("Open") < x_of("⚙"),
+            "[{tag}] header buttons must read left-to-right: Refresh ({:.1}) < Open ({:.1}) < ⚙ ({:.1})",
             x_of("Refresh"),
             x_of("Open"),
-            x_of("×")
+            x_of("⚙")
+        );
+        assert!(
+            collapsed_text.contains("71% left"),
+            "[{tag}] expected explicit '71% left' label on collapsed HUD row, got:\n{collapsed_text}"
         );
 
         // 2. Expanded HUD on errored Claude card: shows full raw error + Copy error.
@@ -970,7 +976,7 @@ fn accounts_view_and_editor_modal_have_no_overlaps_and_show_full_error() {
     // Verify inline usage values and concise error badges appear cleanly in Accounts!
     let list_text = all_visible_text_joined(&list_out);
     assert!(
-        list_text.contains("71%") && list_text.contains("Session expired"),
+        list_text.contains("71% left") && list_text.contains("Session expired"),
         "expected inline usage value and concise error badge on Accounts rows, got:\n{list_text}"
     );
 
@@ -1014,6 +1020,25 @@ fn accounts_view_and_editor_modal_have_no_overlaps_and_show_full_error() {
             && editor_text.contains("5-hour")
             && editor_text.contains("Weekly"),
         "expected full error details & per-quota notification sliders inside Account Edit dialog, got:\n{editor_text}"
+    );
+
+    // Verify Apple HIG footer button order: Remove Account (left) < Cancel < Save Account (right)
+    let etexts = collect_visible_text(&editor_out);
+    let ex = |label: &str| {
+        etexts
+            .iter()
+            .find(|t| t.text == label)
+            .unwrap_or_else(|| panic!("missing editor footer button {label:?}"))
+            .rect
+            .center()
+            .x
+    };
+    assert!(
+        ex("Remove Account") < ex("Cancel") && ex("Cancel") < ex("Save Account"),
+        "Edit Account footer must follow Apple HIG: Remove Account ({:.1}) < Cancel ({:.1}) < Save Account ({:.1})",
+        ex("Remove Account"),
+        ex("Cancel"),
+        ex("Save Account")
     );
 }
 
@@ -1099,6 +1124,7 @@ fn account_detail_view_has_no_overlaps_or_overflow() {
                 Some(claude_snap),
                 Some(&local_usage),
                 &settings,
+                "Dashboard",
                 true,
                 false,
             );
@@ -1127,6 +1153,7 @@ fn account_detail_view_has_no_overlaps_or_overflow() {
                 Some(agy_snap),
                 Some(&local_usage),
                 &settings,
+                "Dashboard",
                 false,
                 false,
             );
@@ -1145,6 +1172,7 @@ fn insights_and_settings_views_have_no_overlaps_or_overflow() {
     assert_no_overlapping_text(&insights_out, "insights-view");
     assert_no_horizontal_overflow(&insights_out, 1040.0, "insights-view");
 
+    let (accounts, _) = sample_accounts_and_snapshots();
     let settings = AppSettings::default();
     let aws_usage = AwsApiUsageStats {
         month_key: "2026-12".to_string(),
@@ -1152,15 +1180,26 @@ fn insights_and_settings_views_have_no_overlaps_or_overflow() {
         monthly_cap: 60,
     };
     let update_state = UpdateUiState::default();
-    let settings_out = render_settled(1040.0, 1400.0, true, |ui, palette| {
-        let _ = settings_view::render_settings(ui, palette, &settings, &aws_usage, &update_state);
+    let settings_out = render_settled(1040.0, 1600.0, true, |ui, palette| {
+        let _ = settings_view::render_settings(
+            ui,
+            palette,
+            &accounts,
+            &settings,
+            &aws_usage,
+            &update_state,
+            false,
+            None,
+        );
     });
     assert_no_overlapping_text(&settings_out, "settings-view");
     assert_no_horizontal_overflow(&settings_out, 1040.0, "settings-view");
     let settings_txt = all_visible_text_joined(&settings_out);
     assert!(
-        settings_txt.contains("Desktop Notifications") && settings_txt.contains("Send Test"),
-        "Settings must render Desktop Notifications card with Send Test button, got:\n{settings_txt}"
+        settings_txt.contains("Alerts & Desktop Notifications")
+            && settings_txt.contains("Send Test")
+            && settings_txt.contains("Menu bar indicator"),
+        "Settings must render unified Alerts & Desktop Notifications card and Menu bar indicator, got:\n{settings_txt}"
     );
 
     // Verify visual left-to-right order of segmented controls inside Sides (never reversed by RTL)
@@ -1260,6 +1299,7 @@ fn long_account_labels_and_emails_never_overlap_or_overflow() {
             &fetching,
             &mut filter,
             &mut search,
+            false,
         );
     });
     assert_no_overlapping_text(&dash_out, "long-label-dashboard");
@@ -1323,5 +1363,87 @@ fn overlap_detector_catches_intentional_text_collision() {
     assert!(
         inter.width() > 2.0 && inter.height() > 2.0,
         "detector must detect overlapping painted text rects"
+    );
+}
+
+#[test]
+fn stale_and_loading_states_never_falsely_report_healthy() {
+    let (accounts, mut snapshots) = sample_accounts_and_snapshots();
+    let settings = AppSettings::default();
+    let aws_usage = AwsApiUsageStats {
+        month_key: "2026-12".to_string(),
+        requests_used: 0,
+        monthly_cap: 60,
+    };
+    let fetching = HashSet::new();
+
+    // 1. Single stale snapshot must surface "1 Stale" (never "All OK" or "All Healthy")
+    snapshots.truncate(1);
+    snapshots[0].status = SnapshotStatus::Stale;
+    let one_acc = vec![accounts[0].clone()];
+    let mut expanded = None;
+    let hud_stale = render_settled_raw(hud::HUD_WIDTH, 260.0, true, |ui, palette| {
+        let _ = hud::render_hud(
+            ui,
+            palette,
+            None,
+            &one_acc,
+            &snapshots,
+            None,
+            None,
+            false,
+            &fetching,
+            &mut expanded,
+        );
+    });
+    let hud_stale_txt = all_visible_text_joined(&hud_stale);
+    assert!(
+        hud_stale_txt.contains("1 Stale") && !hud_stale_txt.contains("All OK"),
+        "HUD must show '1 Stale' instead of 'All OK' for stale snapshot, got:\n{hud_stale_txt}"
+    );
+
+    let mut filter = DashboardFilter::All;
+    let mut search = String::new();
+    let dash_stale = render_settled(1040.0, 600.0, true, |ui, palette| {
+        let _ = dashboard::render_dashboard(
+            ui,
+            palette,
+            &one_acc,
+            &snapshots,
+            &settings,
+            None,
+            &aws_usage,
+            false,
+            &fetching,
+            &mut filter,
+            &mut search,
+            false,
+        );
+    });
+    let dash_stale_txt = all_visible_text_joined(&dash_stale);
+    assert!(
+        dash_stale_txt.contains("1 Stale") && !dash_stale_txt.contains("All Healthy"),
+        "Dashboard must show '1 Stale' instead of 'All Healthy', got:\n{dash_stale_txt}"
+    );
+
+    // 2. Accounts configured with empty snapshots while refreshing -> "Checking…"
+    let hud_loading = render_settled_raw(hud::HUD_WIDTH, 260.0, true, |ui, palette| {
+        let _ = hud::render_hud(
+            ui,
+            palette,
+            None,
+            &one_acc,
+            &[],
+            None,
+            None,
+            true,
+            &fetching,
+            &mut expanded,
+        );
+    });
+    let hud_loading_txt = all_visible_text_joined(&hud_loading);
+    assert!(
+        hud_loading_txt.contains("Checking") && !hud_loading_txt.contains("All OK"),
+        "HUD must show loading state when snapshots are not yet loaded, got:\n{hud_loading_txt}"
     );
 }

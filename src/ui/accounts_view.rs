@@ -9,8 +9,8 @@ use crate::{
     models::{
         AWS_COST_PER_REQUEST_USD, AWS_MIN_REFRESH_INTERVAL_SECS, AccountInput,
         AccountNotificationConfig, AccountView, AppSettings, AwsCategoryConfig, AwsCostFilter,
-        BucketNotificationRule, CopilotPlan, LoginMethod, ProviderKind, RefreshPolicy,
-        SecretStorageMode, SnapshotStatus, UsageSnapshot, estimate_aws_monthly_cost,
+        BucketNotificationRule, CopilotPlan, LoginMethod, ProviderCategory, ProviderKind,
+        RefreshPolicy, SecretStorageMode, SnapshotStatus, UsageSnapshot, estimate_aws_monthly_cost,
         format_duration_short,
     },
     providers::aws,
@@ -31,11 +31,15 @@ pub(crate) enum AccountsAction {
     OpenDetail(String),
     OpenAddAccount,
     EditAccount(String),
+    OpenSettings,
     StartLogin {
         provider: ProviderKind,
         method: LoginMethod,
         label: String,
         reauth_id: Option<String>,
+        draft_refresh_policy: Option<RefreshPolicy>,
+        draft_notifications: Option<AccountNotificationConfig>,
+        draft_monthly_budget_usd: Option<f64>,
     },
     SubmitLoginCode {
         id: String,
@@ -53,6 +57,7 @@ pub(crate) struct AccountEditorState {
     pub endpoint_override: String,
     pub secret_storage: SecretStorageMode,
     pub secret_input: String,
+    pub reveal_secret: bool,
     pub aws_profile: String,
     pub aws_region: String,
     pub monthly_budget_str: String,
@@ -87,6 +92,7 @@ impl AccountEditorState {
             endpoint_override: String::new(),
             secret_storage: SecretStorageMode::Keyring,
             secret_input: String::new(),
+            reveal_secret: false,
             aws_profile: String::new(),
             aws_region: "us-east-1".to_string(),
             monthly_budget_str: String::new(),
@@ -133,6 +139,7 @@ impl AccountEditorState {
             endpoint_override: acc.endpoint_override.clone().unwrap_or_default(),
             secret_storage: acc.secret_storage,
             secret_input: String::new(),
+            reveal_secret: false,
             aws_profile: acc.aws_profile.clone().unwrap_or_default(),
             aws_region: acc
                 .aws_region
@@ -314,11 +321,23 @@ pub(crate) fn render_accounts(
         for (idx, account) in accounts.iter().enumerate() {
             let is_being_dragged = dragging_from_idx == Some(idx);
             let snap = snapshots.iter().find(|s| s.account_id == account.id);
+            let row_hover_id = ui.make_persistent_id(("account_row_hover", account.id.as_str()));
+            let was_hovered = ui
+                .ctx()
+                .data(|d| d.get_temp::<bool>(row_hover_id).unwrap_or(false));
             let mut frame = widgets::card_frame(palette);
             if is_being_dragged {
                 frame = frame
                     .fill(palette.bg_card_hover)
                     .stroke(Stroke::new(1.5, palette.accent));
+            } else if was_hovered {
+                frame = frame
+                    .fill(palette.bg_card_hover)
+                    .stroke(Stroke::new(1.0, palette.border_strong));
+            } else if !account.enabled {
+                frame = frame
+                    .fill(palette.bg_sidebar)
+                    .stroke(Stroke::new(1.0, palette.border_subtle));
             }
 
             let mut left_open_clicked = false;
@@ -442,21 +461,42 @@ pub(crate) fn render_accounts(
                             ui.spacing_mut().item_spacing.x = 5.0;
                             if confirm_delete_id.as_deref() == Some(account.id.as_str()) {
                                 // RTL right slot: add rightmost button first -> renders [Keep] [Confirm Remove]
+                                let is_managed_logout = account.config_dir.is_some()
+                                    && account.provider.supports_browser_login();
                                 if ui
-                                    .button(
-                                        RichText::new("Confirm Remove").color(palette.crit).small(),
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new("Confirm Remove")
+                                                .size(12.0)
+                                                .strong()
+                                                .color(palette.crit),
+                                        )
+                                        .fill(palette.crit_bg)
+                                        .stroke(Stroke::new(1.0, palette.crit))
+                                        .corner_radius(CornerRadius::same(7)),
                                     )
                                     .clicked()
                                 {
                                     *confirm_delete_id = None;
-                                    action = Some(AccountsAction::RemoveAccount(account.id.clone()));
+                                    action = Some(if is_managed_logout {
+                                        AccountsAction::LogoutAccount(account.id.clone())
+                                    } else {
+                                        AccountsAction::RemoveAccount(account.id.clone())
+                                    });
                                 }
                                 if widgets::subtle_button(ui, palette, "Keep", true).clicked() {
                                     *confirm_delete_id = None;
                                 }
                             } else {
                                 if ui
-                                    .small_button(RichText::new("Remove").color(palette.crit))
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new("Remove").size(12.0).color(palette.crit),
+                                        )
+                                        .fill(palette.bg_elevated)
+                                        .stroke(Stroke::new(1.0, palette.border))
+                                        .corner_radius(CornerRadius::same(7)),
+                                    )
                                     .clicked()
                                 {
                                     *confirm_delete_id = Some(account.id.clone());
@@ -474,12 +514,18 @@ pub(crate) fn render_accounts(
                                         method: LoginMethod::Browser,
                                         label: account.label.clone(),
                                         reauth_id: Some(account.id.clone()),
+                                        draft_refresh_policy: None,
+                                        draft_notifications: None,
+                                        draft_monthly_budget_usd: None,
                                     });
                                 }
                                 let mut enabled = account.enabled;
-                                if ui
-                                    .checkbox(&mut enabled, "")
-                                    .on_hover_text("Enable / Disable")
+                                if widgets::toggle_switch(ui, palette, &mut enabled)
+                                    .on_hover_text(if account.enabled {
+                                        "Enabled — click to pause monitoring"
+                                    } else {
+                                        "Disabled — click to resume monitoring"
+                                    })
                                     .changed()
                                 {
                                     action = Some(AccountsAction::ToggleAccount {
@@ -498,6 +544,9 @@ pub(crate) fn render_accounts(
                     },
                 );
             });
+            let hovered_now = ui.rect_contains_pointer(card_resp.response.rect);
+            ui.ctx()
+                .data_mut(|d| d.insert_temp(row_hover_id, hovered_now));
             if left_open_clicked && action.is_none() {
                 action = Some(AccountsAction::OpenDetail(account.id.clone()));
             }
@@ -757,6 +806,7 @@ pub(crate) fn render_account_editor_window(
         is_existing && state.provider.supports_browser_login() && state.has_managed_cli_dir;
     let confirming = state.confirm_remove;
 
+    // Apple HIG dialog footer: destructive [Remove] far left, [Cancel] [Save Account] far right.
     egui::Panel::bottom("account_editor_footer")
         .frame(
             Frame::NONE
@@ -768,20 +818,7 @@ pub(crate) fn render_account_editor_window(
             Sides::new().shrink_left().show(
                 ui,
                 |ui| {
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 8.0;
-                        if widgets::primary_button(ui, palette, "Save Account").clicked() {
-                            save_clicked = true;
-                        }
-                        if widgets::subtle_button(ui, palette, "Cancel", true).clicked() {
-                            cancel_clicked = true;
-                        }
-                    });
-                },
-                |ui| {
                     if is_existing {
-                        // Sides right slot is RTL, so add rightmost button first to render
-                        // visually left-to-right as: [Keep] [Confirm Remove].
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 6.0;
                             if confirming {
@@ -827,31 +864,21 @@ pub(crate) fn render_account_editor_window(
                         });
                     }
                 },
+                |ui| {
+                    // Sides right slot is RTL, so add rightmost button first to render
+                    // native macOS order left-to-right: [Cancel] [Save Account].
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        if widgets::primary_button(ui, palette, "Save Account").clicked() {
+                            save_clicked = true;
+                        }
+                        if widgets::subtle_button(ui, palette, "Cancel", true).clicked() {
+                            cancel_clicked = true;
+                        }
+                    });
+                },
             );
         });
-
-    if save_clicked {
-        match state.to_input(settings.default_notification_threshold_pct) {
-            Ok(input) => {
-                action = Some(AccountsAction::SaveAccount(Box::new(input)));
-                close_window = true;
-            }
-            Err(err) => state.error = Some(err),
-        }
-    } else if cancel_clicked {
-        close_window = true;
-    } else if start_remove_clicked {
-        state.confirm_remove = true;
-    } else if keep_clicked {
-        state.confirm_remove = false;
-    } else if confirm_remove_clicked && let Some(ref edit_id) = state.editing_id {
-        action = Some(if is_managed_logout {
-            AccountsAction::LogoutAccount(edit_id.clone())
-        } else {
-            AccountsAction::RemoveAccount(edit_id.clone())
-        });
-        close_window = true;
-    }
 
     egui::CentralPanel::default()
         .frame(
@@ -869,6 +896,40 @@ pub(crate) fn render_account_editor_window(
                     }
                 });
         });
+
+    // Support pressing Return to save (when no popup is open and not confirming delete).
+    if !save_clicked
+        && !cancel_clicked
+        && !confirming
+        && !egui::Popup::is_any_open(ui.ctx())
+        && ui.input(|i| i.key_pressed(egui::Key::Enter))
+    {
+        save_clicked = true;
+    }
+
+    if save_clicked {
+        match state.to_input(settings.default_notification_threshold_pct) {
+            Ok(input) => {
+                // Keep editor open until `handle_save_account` succeeds so any keyring/storage
+                // error renders inline in `state.error` without losing the user's draft!
+                action = Some(AccountsAction::SaveAccount(Box::new(input)));
+            }
+            Err(err) => state.error = Some(err),
+        }
+    } else if cancel_clicked {
+        close_window = true;
+    } else if start_remove_clicked {
+        state.confirm_remove = true;
+    } else if keep_clicked {
+        state.confirm_remove = false;
+    } else if confirm_remove_clicked && let Some(ref edit_id) = state.editing_id {
+        action = Some(if is_managed_logout {
+            AccountsAction::LogoutAccount(edit_id.clone())
+        } else {
+            AccountsAction::RemoveAccount(edit_id.clone())
+        });
+        close_window = true;
+    }
 
     (action, close_window)
 }
@@ -907,7 +968,13 @@ pub(crate) fn render_login_window(
                             LoginMethod::Browser => "Authenticating via official provider CLI…",
                             LoginMethod::DeviceAuth => "Device token authorization in progress…",
                         };
-                        ui.label(RichText::new(method_note).size(12.0).color(palette.fg_soft));
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            if login.error.is_none() {
+                                ui.spinner();
+                            }
+                            ui.label(RichText::new(method_note).size(12.0).color(palette.fg_soft));
+                        });
                     });
                 });
 
@@ -950,8 +1017,13 @@ pub(crate) fn render_login_window(
                             .color(palette.fg),
                     );
                     ui.horizontal(|ui| {
-                        ui.text_edit_singleline(&mut login.code_input);
-                        if widgets::primary_button(ui, palette, "Submit Code").clicked() {
+                        let edit_resp = ui.text_edit_singleline(&mut login.code_input);
+                        let enter_submit =
+                            edit_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                        if (enter_submit
+                            || widgets::primary_button(ui, palette, "Submit Code").clicked())
+                            && !login.code_input.trim().is_empty()
+                        {
                             action = Some(AccountsAction::SubmitLoginCode {
                                 id: login.account_id.clone(),
                                 code: login.code_input.clone(),
@@ -961,20 +1033,28 @@ pub(crate) fn render_login_window(
                 }
 
                 if !login.log_lines.is_empty() {
-                    widgets::compact_card_frame(palette).show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ScrollArea::vertical().max_height(140.0).show(ui, |ui| {
-                            for line in &login.log_lines {
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(line)
-                                            .size(11.5)
-                                            .monospace()
-                                            .color(palette.fg_soft),
-                                    )
-                                    .wrap(),
-                                );
-                            }
+                    egui::CollapsingHeader::new(
+                        RichText::new("CLI Output")
+                            .size(12.0)
+                            .color(palette.fg_soft),
+                    )
+                    .default_open(login.error.is_some())
+                    .show(ui, |ui| {
+                        widgets::compact_card_frame(palette).show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ScrollArea::vertical().max_height(130.0).show(ui, |ui| {
+                                for line in &login.log_lines {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(line)
+                                                .size(11.0)
+                                                .monospace()
+                                                .color(palette.fg_soft),
+                                        )
+                                        .wrap(),
+                                    );
+                                }
+                            });
                         });
                     });
                 }
@@ -1046,51 +1126,83 @@ pub(super) fn render_editor_body(
         ui.add_space(8.0);
     }
 
-    // Provider selector (locked when editing an existing account)
-    ui.horizontal(|ui| {
-        ui.label("Provider:");
-        if state.editing_id.is_some() {
-            ui.label(RichText::new(state.provider.display_name()).strong());
-        } else {
-            let prev = state.provider;
-            ComboBox::from_id_salt("editor_provider_combo")
-                .selected_text(state.provider.display_name())
-                .width(240.0)
-                .show_ui(ui, |ui| {
-                    for &kind in ProviderKind::ALL {
-                        ui.selectable_value(&mut state.provider, kind, kind.display_name());
-                    }
+    // Aligned 2-column identity section (categorized 18-provider picker + Label + Enabled)
+    egui::Grid::new("account_editor_identity_grid")
+        .num_columns(2)
+        .spacing([12.0, 8.0])
+        .min_col_width(110.0)
+        .show(ui, |ui| {
+            ui.label(RichText::new("Provider").color(palette.fg_soft));
+            if state.editing_id.is_some() {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    widgets::provider_badge(ui, state.provider, true);
+                    ui.label(RichText::new(state.provider.display_name()).strong());
                 });
-            if state.provider != prev {
-                state.label = state.provider.display_name().to_string();
-                if state.provider == ProviderKind::Aws {
-                    state.refresh_policy = RefreshPolicy::ManualOnly;
-                } else {
-                    state.refresh_policy = RefreshPolicy::Inherit;
+            } else {
+                let prev = state.provider;
+                ComboBox::from_id_salt("editor_provider_combo")
+                    .selected_text(state.provider.display_name())
+                    .width(260.0)
+                    .show_ui(ui, |ui| {
+                        for &(cat, heading) in &[
+                            (
+                                ProviderCategory::QuotaHarness,
+                                "Subscriptions & Quota Harnesses",
+                            ),
+                            (ProviderCategory::CloudAndApi, "Cloud Billing & Direct APIs"),
+                            (ProviderCategory::LocalHarness, "Local Coding Agents"),
+                        ] {
+                            ui.label(
+                                RichText::new(heading)
+                                    .size(11.0)
+                                    .strong()
+                                    .color(palette.fg_faint),
+                            );
+                            for &kind in ProviderKind::ALL.iter().filter(|k| k.category() == cat) {
+                                ui.selectable_value(&mut state.provider, kind, kind.display_name());
+                            }
+                            ui.separator();
+                        }
+                    });
+                if state.provider != prev {
+                    state.label = state.provider.display_name().to_string();
+                    if state.provider == ProviderKind::Aws {
+                        state.refresh_policy = RefreshPolicy::ManualOnly;
+                    } else {
+                        state.refresh_policy = RefreshPolicy::Inherit;
+                    }
+                    state.notifications.bucket_rules.clear();
+                    seed_notification_buckets(
+                        &mut state.notifications,
+                        state.provider,
+                        None,
+                        settings.default_notification_threshold_pct,
+                    );
                 }
-                state.notifications.bucket_rules.clear();
-                seed_notification_buckets(
-                    &mut state.notifications,
-                    state.provider,
-                    None,
-                    settings.default_notification_threshold_pct,
-                );
             }
-        }
-    });
+            ui.end_row();
 
-    ui.horizontal(|ui| {
-        ui.label("Label:");
-        ui.text_edit_singleline(&mut state.label);
-        ui.checkbox(&mut state.enabled, "Enabled");
-    });
+            ui.label(RichText::new("Label").color(palette.fg_soft));
+            ui.horizontal(|ui| {
+                ui.add(egui::TextEdit::singleline(&mut state.label).desired_width(220.0));
+                widgets::toggle_switch(ui, palette, &mut state.enabled);
+                ui.label(
+                    RichText::new(if state.enabled { "Enabled" } else { "Disabled" })
+                        .size(12.0)
+                        .color(palette.fg_soft),
+                );
+            });
+            ui.end_row();
+        });
 
-    // Quick interactive sign-in options for new accounts (or browser/device login)
+    // Quick interactive sign-in options (preserves configured schedule/budget/notifications!)
     if state.editing_id.is_none()
         && (state.provider.supports_browser_login() || state.provider.supports_device_login())
     {
         ui.add_space(6.0);
         widgets::compact_card_frame(palette).show(ui, |ui| {
+            ui.set_width(ui.available_width());
             ui.label(
                 RichText::new("Interactive CLI Sign-In (Recommended for Multi-Account)")
                     .size(12.0)
@@ -1098,25 +1210,45 @@ pub(super) fn render_editor_body(
                     .color(palette.accent),
             );
             ui.add_space(4.0);
+            let draft_budget = parse_opt_f64(&state.monthly_budget_str, "Monthly budget")
+                .ok()
+                .flatten();
+            let draft_notifs = {
+                let mut n = state.notifications.clone();
+                n.bucket_rules.retain(|r| {
+                    !r.enabled
+                        || (r.threshold_used_pct - settings.default_notification_threshold_pct)
+                            .abs()
+                            > 0.01
+                });
+                n
+            };
             ui.horizontal_wrapped(|ui| {
                 if state.provider.supports_browser_login()
-                    && ui.button("Sign In via Browser").clicked()
+                    && widgets::primary_button(ui, palette, "Sign In via Browser").clicked()
                 {
                     quick_action = Some(AccountsAction::StartLogin {
                         provider: state.provider,
                         method: LoginMethod::Browser,
                         label: state.label.clone(),
                         reauth_id: None,
+                        draft_refresh_policy: Some(state.refresh_policy),
+                        draft_notifications: Some(draft_notifs.clone()),
+                        draft_monthly_budget_usd: draft_budget,
                     });
                 }
                 if state.provider.supports_device_login()
-                    && ui.button("Sign In via Device Token").clicked()
+                    && widgets::subtle_button(ui, palette, "Sign In via Device Token", true)
+                        .clicked()
                 {
                     quick_action = Some(AccountsAction::StartLogin {
                         provider: state.provider,
                         method: LoginMethod::DeviceAuth,
                         label: state.label.clone(),
                         reauth_id: None,
+                        draft_refresh_policy: Some(state.refresh_policy),
+                        draft_notifications: Some(draft_notifs),
+                        draft_monthly_budget_usd: draft_budget,
                     });
                 }
             });
@@ -1128,6 +1260,23 @@ pub(super) fn render_editor_body(
                     .size(11.0)
                     .color(palette.fg_faint),
                 );
+            }
+        });
+    } else if let Some(ref edit_id) = state.editing_id
+        && state.provider.supports_device_login()
+    {
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            if widgets::subtle_button(ui, palette, "Re-auth via Device Token", true).clicked() {
+                quick_action = Some(AccountsAction::StartLogin {
+                    provider: state.provider,
+                    method: LoginMethod::DeviceAuth,
+                    label: state.label.clone(),
+                    reauth_id: Some(edit_id.clone()),
+                    draft_refresh_policy: None,
+                    draft_notifications: None,
+                    draft_monthly_budget_usd: None,
+                });
             }
         });
     }
@@ -1155,7 +1304,7 @@ pub(super) fn render_editor_body(
         );
     } else {
         ui.horizontal(|ui| {
-            ui.label("Refresh policy:");
+            ui.label(RichText::new("Refresh policy:").color(palette.fg_soft));
             refresh_policy_combo(
                 ui,
                 "account_refresh_policy",
@@ -1165,7 +1314,7 @@ pub(super) fn render_editor_body(
         });
     }
 
-    // Secret / API Key / Long-lived Token section
+    // Secret / API Key / Long-lived Token section (with Show/Hide toggle)
     if state.provider.supports_manual_secret() {
         ui.add_space(6.0);
         ui.label(
@@ -1174,30 +1323,21 @@ pub(super) fn render_editor_body(
                 .color(palette.fg_soft),
         );
         ui.horizontal(|ui| {
-            ui.label("Secret:");
+            ui.label(RichText::new("Secret:").color(palette.fg_soft));
             ui.add(
                 egui::TextEdit::singleline(&mut state.secret_input)
-                    .password(true)
+                    .password(!state.reveal_secret)
                     .hint_text(if state.editing_id.is_some() {
                         "Leave blank to keep existing secret"
                     } else {
                         "Paste token or API key"
                     })
-                    .desired_width(290.0),
+                    .desired_width(250.0),
             );
-        });
-        ui.horizontal(|ui| {
-            ui.label("Secret storage:");
-            ui.radio_value(
-                &mut state.secret_storage,
-                SecretStorageMode::Keyring,
-                "OS Keyring (recommended)",
-            );
-            ui.radio_value(
-                &mut state.secret_storage,
-                SecretStorageMode::Plaintext,
-                "Plaintext in SQLite",
-            );
+            let toggle_txt = if state.reveal_secret { "Hide" } else { "Show" };
+            if widgets::subtle_button(ui, palette, toggle_txt, true).clicked() {
+                state.reveal_secret = !state.reveal_secret;
+            }
         });
     }
 
@@ -1344,29 +1484,59 @@ pub(super) fn render_editor_body(
         });
     }
 
-    // Endpoint override for HTTP providers
-    if !state.provider.is_local_harness()
+    // Collapsible Advanced section (Endpoint Override + Secret Storage mode)
+    let show_endpoint = !state.provider.is_local_harness()
         && state.provider != ProviderKind::Aws
-        && state.provider != ProviderKind::Antigravity
-    {
+        && state.provider != ProviderKind::Antigravity;
+    let show_storage = state.provider.supports_manual_secret();
+    if show_endpoint || show_storage {
         ui.add_space(6.0);
-        ui.horizontal(|ui| {
-            ui.label("Endpoint Override:");
-            ui.add(
-                egui::TextEdit::singleline(&mut state.endpoint_override)
-                    .hint_text("Optional HTTPS (or localhost) URL")
-                    .desired_width(270.0),
-            );
+        let default_open = !state.endpoint_override.is_empty()
+            || state.secret_storage == SecretStorageMode::Plaintext;
+        egui::CollapsingHeader::new(
+            RichText::new("Advanced (Endpoint & Secret Storage)")
+                .size(12.0)
+                .color(palette.fg_soft),
+        )
+        .default_open(default_open)
+        .show(ui, |ui| {
+            if show_storage {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Secret storage:").color(palette.fg_soft));
+                    ui.radio_value(
+                        &mut state.secret_storage,
+                        SecretStorageMode::Keyring,
+                        "OS Keyring (recommended)",
+                    );
+                    ui.radio_value(
+                        &mut state.secret_storage,
+                        SecretStorageMode::Plaintext,
+                        "Plaintext in SQLite",
+                    );
+                });
+            }
+            if show_endpoint {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Endpoint Override:").color(palette.fg_soft));
+                    ui.add(
+                        egui::TextEdit::singleline(&mut state.endpoint_override)
+                            .hint_text("Optional HTTPS (or localhost) URL")
+                            .desired_width(250.0),
+                    );
+                });
+            }
         });
     }
 
     // Per-account & per-quota-type Notification thresholds
     ui.add_space(8.0);
-    render_account_notifications_editor(ui, palette, state, settings);
+    if let Some(notif_action) = render_account_notifications_editor(ui, palette, state, settings) {
+        quick_action = Some(notif_action);
+    }
 
     if let Some(err) = &state.error {
         ui.add_space(6.0);
-        ui.label(RichText::new(err).color(palette.crit));
+        ui.add(egui::Label::new(RichText::new(err).color(palette.crit)).wrap());
     }
 
     quick_action
@@ -1436,8 +1606,13 @@ fn render_account_notifications_editor(
     palette: Palette,
     state: &mut AccountEditorState,
     settings: &AppSettings,
-) {
-    let mut reset_defaults = false;
+) -> Option<AccountsAction> {
+    let mut reset_thresholds = false;
+    let mut open_settings = false;
+    let global_pct = settings
+        .default_notification_threshold_pct
+        .clamp(50.0, 100.0);
+
     widgets::compact_card_frame(palette).show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.vertical(|ui| {
@@ -1453,17 +1628,30 @@ fn render_account_notifications_editor(
                     );
                 },
                 |ui| {
-                    if widgets::subtle_button(ui, palette, "Reset Defaults", true).clicked() {
-                        reset_defaults = true;
+                    if widgets::subtle_button(ui, palette, "Reset Thresholds", true)
+                        .on_hover_text("Reset alert percentages to Settings default without changing muted rules")
+                        .clicked()
+                    {
+                        reset_thresholds = true;
                     }
                 },
             );
 
             if !settings.notifications_enabled {
-                ui.label(
-                    RichText::new("Global notifications are currently turned off in Settings.")
-                        .size(11.5)
-                        .color(palette.warn),
+                Sides::new().shrink_left().show(
+                    ui,
+                    |ui| {
+                        ui.label(
+                            RichText::new("Global notifications are turned off in Settings.")
+                                .size(11.5)
+                                .color(palette.warn),
+                        );
+                    },
+                    |ui| {
+                        if widgets::subtle_button(ui, palette, "Open Settings", true).clicked() {
+                            open_settings = true;
+                        }
+                    },
                 );
             }
 
@@ -1481,16 +1669,32 @@ fn render_account_notifications_editor(
 
                 if !state.notifications.bucket_rules.is_empty() {
                     ui.label(
-                        RichText::new("Per-quota alert thresholds (notify at % used):")
-                            .size(11.5)
-                            .color(palette.fg_soft),
+                        RichText::new(format!(
+                            "Per-quota alert thresholds (global default: {:.0}% used):",
+                            global_pct
+                        ))
+                        .size(11.5)
+                        .color(palette.fg_soft),
                     );
                     for rule in &mut state.notifications.bucket_rules {
                         let rule_enabled = rule.enabled;
+                        let is_inherited =
+                            rule_enabled && (rule.threshold_used_pct - global_pct).abs() <= 0.01;
                         Sides::new().shrink_left().show(
                             ui,
                             |ui| {
-                                ui.checkbox(&mut rule.enabled, &rule.label);
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                    ui.checkbox(&mut rule.enabled, &rule.label);
+                                    let tag = if !rule_enabled {
+                                        ("Muted", palette.fg_faint)
+                                    } else if is_inherited {
+                                        ("Default", palette.fg_faint)
+                                    } else {
+                                        ("Custom", palette.accent)
+                                    };
+                                    ui.label(RichText::new(tag.0).size(10.5).color(tag.1));
+                                });
                             },
                             |ui| {
                                 ui.add_enabled(
@@ -1502,22 +1706,57 @@ fn render_account_notifications_editor(
                             },
                         );
                     }
+                } else {
+                    // Fallback account-level threshold slider for balance-only providers
+                    // (e.g. Runpod/DeepSeek) before any bounded limit bucket is seen.
+                    let mut val = state
+                        .notifications
+                        .default_threshold_used_pct
+                        .unwrap_or(global_pct);
+                    let tag = if state.notifications.default_threshold_used_pct.is_some() {
+                        "Account threshold (Custom)"
+                    } else {
+                        "Account threshold (Default)"
+                    };
+                    Sides::new().shrink_left().show(
+                        ui,
+                        |ui| {
+                            ui.label(RichText::new(tag).size(11.5).color(palette.fg_soft));
+                        },
+                        |ui| {
+                            if ui
+                                .add(
+                                    egui::Slider::new(&mut val, 50.0..=100.0)
+                                        .step_by(5.0)
+                                        .suffix("% used"),
+                                )
+                                .changed()
+                            {
+                                state.notifications.default_threshold_used_pct =
+                                    if (val - global_pct).abs() <= 0.01 {
+                                        None
+                                    } else {
+                                        Some(val)
+                                    };
+                            }
+                        },
+                    );
                 }
             });
         });
     });
 
-    if reset_defaults {
-        let default_pct = settings
-            .default_notification_threshold_pct
-            .clamp(50.0, 100.0);
-        state.notifications.enabled = true;
+    if reset_thresholds {
         state.notifications.default_threshold_used_pct = None;
-        state.notifications.notify_on_error = true;
         for rule in &mut state.notifications.bucket_rules {
-            rule.enabled = true;
-            rule.threshold_used_pct = default_pct;
+            rule.threshold_used_pct = global_pct;
         }
+    }
+
+    if open_settings {
+        Some(AccountsAction::OpenSettings)
+    } else {
+        None
     }
 }
 

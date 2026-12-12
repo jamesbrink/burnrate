@@ -98,6 +98,43 @@ pub(crate) fn drag_grip_handle(
     resp
 }
 
+/// Clean macOS-style pill toggle switch (clearer & more native than unlabeled checkboxes).
+pub(crate) fn toggle_switch(ui: &mut Ui, palette: Palette, on: &mut bool) -> Response {
+    let size = Vec2::new(34.0, 19.0);
+    let (rect, mut resp) = ui.allocate_exact_size(size, Sense::click());
+    if resp.clicked() {
+        *on = !*on;
+        resp.mark_changed();
+    }
+    resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    let how_on = ui.ctx().animate_bool_responsive(resp.id, *on);
+    let bg = if *on {
+        palette.accent_btn
+    } else {
+        palette.track
+    };
+    let radius = CornerRadius::same(10);
+    let painter = ui.painter();
+    painter.rect_filled(rect, radius, bg);
+    painter.rect_stroke(
+        rect,
+        radius,
+        Stroke::new(
+            1.0,
+            if *on {
+                palette.accent
+            } else {
+                palette.border_strong
+            },
+        ),
+        egui::StrokeKind::Inside,
+    );
+    let knob_r = 7.0;
+    let knob_x = egui::lerp((rect.left() + 9.5)..=(rect.right() - 9.5), how_on);
+    painter.circle_filled(Pos2::new(knob_x, rect.center().y), knob_r, Color32::WHITE);
+    resp
+}
+
 /// Compact inline rounded micro progress bar for dense HUD and Accounts rows.
 pub(crate) fn micro_progress_bar(
     ui: &mut Ui,
@@ -407,15 +444,49 @@ pub(crate) fn daily_bar_chart(
         return;
     }
 
-    let chart = Rect::from_min_max(
-        Pos2::new(rect.left() + 12.0, rect.top() + 12.0),
-        Pos2::new(rect.right() - 12.0, rect.bottom() - 24.0),
-    );
     let max_val = daily
         .iter()
         .map(|d| d.cost_usd)
         .fold(0.0_f64, f64::max)
         .max(0.01);
+
+    // Subtle Y-axis peak & baseline labels so scale is legible without hovering
+    let peak_label = format::format_usd(max_val);
+    let peak_galley =
+        painter.layout_no_wrap(peak_label, FontId::proportional(9.5), palette.fg_faint);
+    let y_axis_w = (peak_galley.size().x + 12.0).max(42.0);
+
+    let chart = Rect::from_min_max(
+        Pos2::new(rect.left() + y_axis_w, rect.top() + 12.0),
+        Pos2::new(rect.right() - 12.0, rect.bottom() - 24.0),
+    );
+    painter.galley(
+        Pos2::new(rect.left() + 8.0, chart.top() - 2.0),
+        peak_galley,
+        palette.fg_faint,
+    );
+    painter.text(
+        Pos2::new(rect.left() + 8.0, chart.bottom()),
+        Align2::LEFT_BOTTOM,
+        "$0",
+        FontId::proportional(9.5),
+        palette.fg_faint,
+    );
+    // Subtle top & mid horizontal gridlines
+    painter.line_segment(
+        [
+            Pos2::new(chart.left(), chart.top()),
+            Pos2::new(chart.right(), chart.top()),
+        ],
+        Stroke::new(1.0, palette.border_subtle),
+    );
+    painter.line_segment(
+        [
+            Pos2::new(chart.left(), chart.center().y),
+            Pos2::new(chart.right(), chart.center().y),
+        ],
+        Stroke::new(1.0, palette.border_subtle),
+    );
 
     let count = daily.len();
     let slot_w = chart.width() / count as f32;

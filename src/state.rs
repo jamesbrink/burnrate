@@ -22,9 +22,9 @@ use crate::{
     config::{self, AppConfig},
     insights, key_store,
     models::{
-        AccountConfig, AccountInput, AccountView, AppSettings, AwsApiUsageStats, DashboardState,
-        LocalUsageReport, LoginComplete, LoginFailed, LoginMethod, LoginProgress, ProviderKind,
-        RefreshPolicy, SecretStorageMode, UsageSnapshot,
+        AccountConfig, AccountInput, AccountNotificationConfig, AccountView, AppSettings,
+        AwsApiUsageStats, DashboardState, LocalUsageReport, LoginComplete, LoginFailed,
+        LoginMethod, LoginProgress, ProviderKind, RefreshPolicy, SecretStorageMode, UsageSnapshot,
     },
     notifications::{self, NotificationEvaluator},
     providers::{
@@ -44,9 +44,20 @@ pub(crate) enum BackendEvent {
         aws_api_usage: AwsApiUsageStats,
     },
     LocalUsageUpdated(LocalUsageReport),
+    LoginStarted {
+        view: AccountView,
+        provider: ProviderKind,
+        method: LoginMethod,
+        activate_app: bool,
+    },
     LoginProgress(LoginProgress),
     LoginComplete(LoginComplete),
     LoginFailed(LoginFailed),
+    SingleAccountError {
+        account_id: String,
+        error: String,
+    },
+    TestNotificationResult(Result<(), String>),
     UpdateChecked {
         manual: bool,
         result: Result<Option<crate::models::UpdateInfo>, String>,
@@ -85,6 +96,11 @@ impl AppState {
             notifier: Mutex::new(NotificationEvaluator::new()),
             notifications_dispatch_enabled: AtomicBool::new(false),
         }))
+    }
+
+    /// Returns `true` when Burnrate created a brand-new SQLite database on this launch.
+    pub(crate) fn is_first_run(&self) -> bool {
+        self.config_store.created_database()
     }
 
     /// Enables live desktop notification dispatch (called only by the GUI shell,
@@ -228,16 +244,18 @@ impl AppState {
         })
     }
 
-    pub(crate) fn detect_accounts(&self) -> Result<Vec<AccountView>> {
+    pub(crate) fn detect_accounts(&self) -> Result<(Vec<AccountView>, usize)> {
         let mut current = self.config.lock().expect("config lock");
+        let prev_len = current.accounts.len();
         let mut next = current.clone();
         if next.merge_detected(providers::detect_accounts()) {
+            let added = next.accounts.len().saturating_sub(prev_len);
             let views = next.views();
             self.config_store.save_config(&next)?;
             *current = next;
-            Ok(views)
+            Ok((views, added))
         } else {
-            Ok(current.views())
+            Ok((current.views(), 0))
         }
     }
 
@@ -358,8 +376,8 @@ impl AppState {
     pub(crate) async fn dashboard(&self, mode: FetchMode) -> DashboardState {
         let snapshots = self.snapshots(mode).await;
         let accounts = self.list_accounts();
-        let tray_summary = tray::summarize(&snapshots);
         let settings = self.settings();
+        let tray_summary = tray::summarize_with_display(&snapshots, settings.menubar_display);
         let aws_api_usage = self.aws_api_usage();
         DashboardState {
             accounts,
@@ -391,7 +409,7 @@ impl AppState {
             .lock()
             .expect("notifier lock")
             .seed_from_cached(&all_accounts, &snapshots, &settings);
-        let tray_summary = tray::summarize(&snapshots);
+        let tray_summary = tray::summarize_with_display(&snapshots, settings.menubar_display);
         DashboardState {
             accounts,
             snapshots,
@@ -434,12 +452,16 @@ impl AppState {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn start_account_login(
         self: &Arc<Self>,
         provider: ProviderKind,
         method: LoginMethod,
         label: String,
         reauth_id: Option<String>,
+        draft_refresh_policy: Option<RefreshPolicy>,
+        draft_notifications: Option<AccountNotificationConfig>,
+        draft_monthly_budget_usd: Option<f64>,
         event_tx: mpsc::UnboundedSender<BackendEvent>,
         wake_ui: Arc<dyn Fn() + Send + Sync>,
     ) -> Result<AccountView> {
@@ -477,7 +499,14 @@ impl AppState {
             None => {
                 let id = format!("{}-{}", provider.as_str(), uuid::Uuid::new_v4().simple());
                 self.login_manager.reserve(&id, false, input_tx.clone())?;
-                let view = match self.create_pending_login(provider, &id, label) {
+                let view = match self.create_pending_login(
+                    provider,
+                    &id,
+                    label,
+                    draft_refresh_policy.unwrap_or(RefreshPolicy::Inherit),
+                    draft_notifications.unwrap_or_default(),
+                    draft_monthly_budget_usd,
+                ) {
                     Ok(v) => v,
                     Err(err) => {
                         self.login_manager.finish(&id);
@@ -548,7 +577,18 @@ impl AppState {
         provider: ProviderKind,
         id: &str,
         label: String,
+        refresh_policy: RefreshPolicy,
+        notifications: AccountNotificationConfig,
+        monthly_budget_usd: Option<f64>,
     ) -> Result<AccountView> {
+        let label = {
+            let trimmed = label.trim();
+            if trimmed.is_empty() {
+                provider.display_name().to_string()
+            } else {
+                trimmed.to_string()
+            }
+        };
         let dir_string = if provider == ProviderKind::Antigravity {
             None
         } else {
@@ -578,9 +618,9 @@ impl AppState {
                 aws_categories: Vec::new(),
                 copilot_plan: None,
                 copilot_custom_limit: None,
-                refresh_policy: RefreshPolicy::Inherit,
-                monthly_budget_usd: None,
-                notifications: Default::default(),
+                refresh_policy,
+                monthly_budget_usd,
+                notifications,
                 order_index: None,
                 created_at: now,
                 updated_at: now,

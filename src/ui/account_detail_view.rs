@@ -36,22 +36,32 @@ pub(crate) fn render_account_detail(
     snapshot: Option<&UsageSnapshot>,
     local_usage: Option<&LocalUsageReport>,
     settings: &AppSettings,
+    back_label: &str,
     multi_account_provider: bool,
     is_fetching: bool,
 ) -> Option<DetailAction> {
     let mut action = None;
 
-    // 1. Top action bar (← Back on left, [Re-auth] [Fetch] [Edit] on right)
+    // 1. Top action bar (← Back breadcrumb on left, [Re-auth] [Fetch] [Edit] on right)
     let mut back_clicked = false;
+    let is_errored = snapshot.is_some_and(|s| s.status == SnapshotStatus::Error);
     Sides::new().shrink_left().show(
         ui,
         |ui| {
-            if widgets::subtle_button(ui, palette, "← Back", true)
-                .on_hover_text("Return to previous view (Esc)")
-                .clicked()
-            {
-                back_clicked = true;
-            }
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                if widgets::subtle_button(ui, palette, &format!("← {back_label}"), true)
+                    .on_hover_text("Return to previous view (Esc)")
+                    .clicked()
+                {
+                    back_clicked = true;
+                }
+                ui.label(
+                    RichText::new(format!("›  {}", account.label))
+                        .size(12.5)
+                        .color(palette.fg_soft),
+                );
+            });
         },
         |ui| {
             // Sides right slot is RTL, so add rightmost button first to render
@@ -68,17 +78,38 @@ pub(crate) fn render_account_detail(
                 } else {
                     "Fetch Now"
                 };
-                if widgets::subtle_button(ui, palette, fetch_label, !is_fetching && account.enabled)
-                    .clicked()
-                {
+                let fetch_btn = egui::Button::new(RichText::new(fetch_label).size(12.0).color(
+                    if account.provider.is_billable() {
+                        palette.warn
+                    } else {
+                        palette.fg
+                    },
+                ))
+                .fill(palette.bg_elevated)
+                .stroke(Stroke::new(1.0, palette.border))
+                .corner_radius(CornerRadius::same(7));
+                let fetch_resp = ui
+                    .add_enabled(!is_fetching && account.enabled, fetch_btn)
+                    .on_disabled_hover_text(if !account.enabled {
+                        "Enable this account in Accounts or Edit to fetch live usage"
+                    } else {
+                        "Fetch already in progress"
+                    });
+                if fetch_resp.clicked() {
                     action = Some(DetailAction::RefreshAccount(account.id.clone()));
                 }
-                if account.can_reauth()
-                    && widgets::primary_button(ui, palette, "Re-auth")
-                        .on_hover_text("Re-authenticate in place via provider CLI")
-                        .clicked()
-                {
-                    action = Some(DetailAction::ReauthAccount(account.id.clone()));
+                if account.can_reauth() {
+                    // Only emphasize Re-auth as a primary CTA when the account has an error;
+                    // keep it subtle on healthy accounts so it doesn't signal a problem.
+                    let reauth_resp = if is_errored {
+                        widgets::primary_button(ui, palette, "Re-auth")
+                    } else {
+                        widgets::subtle_button(ui, palette, "Re-auth", true)
+                    }
+                    .on_hover_text("Re-authenticate in place via provider CLI");
+                    if reauth_resp.clicked() {
+                        action = Some(DetailAction::ReauthAccount(account.id.clone()));
+                    }
                 }
             });
         },
@@ -312,10 +343,14 @@ pub(crate) fn render_account_detail(
                 });
             }
 
-            // 5. Local Usage Insights (claudex) for this provider
-            let provider_usage = local_usage
-                .filter(|r| r.available)
-                .and_then(|r| r.providers.iter().find(|p| p.provider == account.provider));
+            // 5. Local Usage Insights for this provider (strictly gated on `settings.local_insights`)
+            let provider_usage = if settings.local_insights {
+                local_usage
+                    .filter(|r| r.available)
+                    .and_then(|r| r.providers.iter().find(|p| p.provider == account.provider))
+            } else {
+                None
+            };
 
             if let Some(usage) = provider_usage {
                 render_provider_insights_section(ui, palette, usage, multi_account_provider);
@@ -331,9 +366,9 @@ pub(crate) fn render_account_detail(
                                 .color(palette.fg),
                         );
                         let msg = if !settings.local_insights {
-                            "Local insights are disabled in Settings.".to_string()
+                            "Local insights are turned off. Enable them in Settings → Appearance or the Local Insights tab.".to_string()
                         } else if local_usage.is_none() {
-                            "Indexing local session logs via claudex…".to_string()
+                            "Indexing local session logs…".to_string()
                         } else {
                             format!(
                                 "No local {} session activity recorded this month.",
@@ -381,11 +416,11 @@ fn render_provider_insights_section(
         |ui| {
             let note = if multi_account_provider {
                 format!(
-                    "claudex · spans all {} accounts on this machine",
+                    "API-equivalent · all {} accounts on this machine",
                     usage.provider.display_name()
                 )
             } else {
-                "claudex local session analytics".to_string()
+                "API-equivalent · local session logs on this machine".to_string()
             };
             ui.label(RichText::new(note).size(11.5).color(palette.fg_faint));
         },
@@ -711,27 +746,29 @@ fn render_config_summary_card(
                 "Off globally (Settings)".to_string()
             } else if !account.notifications.enabled {
                 "Disabled for this account".to_string()
-            } else if account.notifications.bucket_rules.is_empty() {
-                let thr = account
+            } else {
+                let default_thr = account
                     .notifications
                     .default_threshold_used_pct
                     .unwrap_or(settings.default_notification_threshold_pct)
                     .round() as u32;
-                format!("On · default ≥{thr}% used")
-            } else {
-                let parts: Vec<String> = account
-                    .notifications
-                    .bucket_rules
-                    .iter()
-                    .map(|r| {
-                        if r.enabled {
-                            format!("{} ≥{:.0}%", r.label, r.threshold_used_pct)
-                        } else {
-                            format!("{}: off", r.label)
-                        }
-                    })
-                    .collect();
-                format!("On · {}", parts.join(", "))
+                if account.notifications.bucket_rules.is_empty() {
+                    format!("On · inherits ≥{default_thr}% used")
+                } else {
+                    let parts: Vec<String> = account
+                        .notifications
+                        .bucket_rules
+                        .iter()
+                        .map(|r| {
+                            if r.enabled {
+                                format!("{} ≥{:.0}%", r.label, r.threshold_used_pct)
+                            } else {
+                                format!("{}: muted", r.label)
+                            }
+                        })
+                        .collect();
+                    format!("On · {} (others ≥{default_thr}%)", parts.join(", "))
+                }
             };
             kv_row(ui, palette, "Notifications", &notif_val);
 

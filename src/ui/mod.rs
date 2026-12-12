@@ -27,9 +27,11 @@ use egui::{
 use tokio::sync::mpsc;
 
 use crate::{
+    autostart,
     models::{
-        AccountInput, AccountView, AppSettings, AwsApiUsageStats, DashboardState, LocalUsageReport,
-        LoginMethod, ProviderKind, SnapshotStatus, UsageSnapshot,
+        AccountInput, AccountNotificationConfig, AccountView, AppSettings, AwsApiUsageStats,
+        DashboardState, LocalUsageReport, LoginMethod, ProviderKind, RefreshPolicy, SnapshotStatus,
+        UsageSnapshot,
     },
     providers::FetchMode,
     state::{AppState, BackendEvent},
@@ -84,6 +86,9 @@ pub(crate) struct BurnrateApp {
     aws_api_usage: AwsApiUsageStats,
     local_usage: Option<LocalUsageReport>,
     status_error: Option<String>,
+    status_notice: Option<String>,
+    open_at_login: bool,
+    test_notif_feedback: Option<Result<String, String>>,
 
     // Async busy flags
     busy_dashboard: bool,
@@ -107,8 +112,10 @@ pub(crate) struct BurnrateApp {
 
     // Sub-view state
     selected_account_id: Option<String>,
+    detail_return_tab: NavTab,
     dashboard_filter: DashboardFilter,
     dashboard_search: String,
+    focus_dashboard_search: bool,
     account_editor: Option<AccountEditorState>,
     editor_focus_frames: u8,
     editor_activate_app: bool,
@@ -135,6 +142,7 @@ impl BurnrateApp {
         runtime: Arc<tokio::runtime::Runtime>,
         requested_start_hidden: bool,
     ) -> Self {
+        theme::install_system_fonts(&cc.egui_ctx);
         let initial: DashboardState = state.initial_cached_dashboard();
         // Only enable OS desktop notifications in the GUI shell (after seeding
         // deduplication state from startup cache above).
@@ -190,6 +198,9 @@ impl BurnrateApp {
             aws_api_usage: initial.aws_api_usage,
             local_usage: None,
             status_error: None,
+            status_notice: None,
+            open_at_login: autostart::is_enabled(),
+            test_notif_feedback: None,
             busy_dashboard: false,
             pending_dashboard_refresh: None,
             busy_insights: false,
@@ -207,8 +218,10 @@ impl BurnrateApp {
             hud_expanded_id: None,
             pending_quit: false,
             selected_account_id: None,
+            detail_return_tab: NavTab::Dashboard,
             dashboard_filter: DashboardFilter::All,
             dashboard_search: String::new(),
+            focus_dashboard_search: false,
             account_editor: None,
             editor_focus_frames: 0,
             editor_activate_app: false,
@@ -273,7 +286,10 @@ impl BurnrateApp {
                     });
                 }
                 Err(err) => {
-                    let _ = tx.send(BackendEvent::StatusError(err.to_string()));
+                    let _ = tx.send(BackendEvent::SingleAccountError {
+                        account_id,
+                        error: err.to_string(),
+                    });
                 }
             }
             wake();
@@ -318,23 +334,49 @@ impl BurnrateApp {
 
     fn handle_detect_accounts(&mut self) {
         match self.state.detect_accounts() {
-            Ok(accounts) => {
+            Ok((accounts, added)) => {
                 self.accounts = accounts;
                 self.status_error = None;
+                self.status_notice = Some(if added == 0 {
+                    "Scan complete — all installed local harnesses are already configured."
+                        .to_string()
+                } else {
+                    format!(
+                        "Detected {added} new local account{}.",
+                        if added == 1 { "" } else { "s" }
+                    )
+                });
                 self.trigger_dashboard_refresh(FetchMode::Scheduled);
             }
             Err(err) => self.status_error = Some(err.to_string()),
         }
     }
 
-    fn handle_save_account(&mut self, input: AccountInput) {
+    fn handle_save_account(&mut self, input: AccountInput, ctx: &egui::Context) {
         match self.state.save_account(input) {
             Ok(accounts) => {
                 self.accounts = accounts;
                 self.status_error = None;
+                if self.account_editor.is_some() {
+                    self.account_editor = None;
+                    self.editor_focus_frames = 0;
+                    self.editor_activate_app = false;
+                    self.dialog_needs_close_pass = true;
+                    if !self.main_visible && self.login_ui.is_none() && self.settings.hide_from_dock
+                    {
+                        tray::apply_activation_policy(true);
+                    }
+                    ctx.request_repaint();
+                }
                 self.trigger_dashboard_refresh(FetchMode::Scheduled);
             }
-            Err(err) => self.status_error = Some(err.to_string()),
+            Err(err) => {
+                if let Some(editor) = self.account_editor.as_mut() {
+                    editor.error = Some(err.to_string());
+                } else {
+                    self.status_error = Some(err.to_string());
+                }
+            }
         }
     }
 
@@ -342,12 +384,22 @@ impl BurnrateApp {
         match self.state.save_settings(next) {
             Ok(saved) => {
                 let insights_turned_on = !self.settings.local_insights && saved.local_insights;
+                let insights_turned_off = self.settings.local_insights && !saved.local_insights;
                 self.settings = saved;
                 self.aws_api_usage = self.state.aws_api_usage();
+                if let Some(ref tray) = self.tray_handle {
+                    let summary = tray::summarize_with_display(
+                        &self.snapshots,
+                        self.settings.menubar_display,
+                    );
+                    tray.update_summary(&summary);
+                }
                 if !self.main_visible {
                     tray::apply_activation_policy(self.settings.hide_from_dock);
                 }
-                if insights_turned_on {
+                if insights_turned_off {
+                    self.local_usage = None;
+                } else if insights_turned_on {
                     self.trigger_insights_refresh();
                 }
                 self.trigger_dashboard_refresh(FetchMode::Scheduled);
@@ -356,39 +408,50 @@ impl BurnrateApp {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn handle_start_login(
         &mut self,
         provider: ProviderKind,
         method: LoginMethod,
         label: String,
         reauth_id: Option<String>,
+        draft_refresh_policy: Option<RefreshPolicy>,
+        draft_notifications: Option<AccountNotificationConfig>,
+        draft_monthly_budget_usd: Option<f64>,
+        activate_app: bool,
     ) {
         let state = Arc::clone(&self.state);
         let tx = self.event_tx.clone();
         let wake = Arc::clone(&self.wake_ui);
-        let result = self
-            .runtime
-            .block_on(state.start_account_login(provider, method, label, reauth_id, tx, wake));
-        match result {
-            Ok(view) => {
-                self.accounts = self.state.list_accounts();
-                self.login_ui = Some(ActiveLoginUi {
-                    account_id: view.id,
+        self.runtime.spawn(async move {
+            let result = state
+                .start_account_login(
                     provider,
                     method,
-                    url: None,
-                    device_code: None,
-                    needs_code: false,
-                    code_input: String::new(),
-                    log_lines: vec!["Starting provider CLI sign-in…".to_string()],
-                    error: None,
-                });
-                self.login_focus_frames = 3;
+                    label,
+                    reauth_id,
+                    draft_refresh_policy,
+                    draft_notifications,
+                    draft_monthly_budget_usd,
+                    tx.clone(),
+                    Arc::clone(&wake),
+                )
+                .await;
+            match result {
+                Ok(view) => {
+                    let _ = tx.send(BackendEvent::LoginStarted {
+                        view,
+                        provider,
+                        method,
+                        activate_app,
+                    });
+                }
+                Err(err) => {
+                    let _ = tx.send(BackendEvent::StatusError(err.to_string()));
+                }
             }
-            Err(err) => {
-                self.status_error = Some(err.to_string());
-            }
-        }
+            wake();
+        });
     }
 
     fn open_account_editor(&mut self, id: &str, activate_app: bool) {
@@ -412,11 +475,11 @@ impl BurnrateApp {
         self.editor_activate_app = false;
     }
 
-    fn handle_accounts_action(&mut self, action: AccountsAction) {
+    fn handle_accounts_action(&mut self, action: AccountsAction, ctx: &egui::Context) {
         match action {
             AccountsAction::DetectAccounts => self.handle_detect_accounts(),
             AccountsAction::SaveAccount(input) => {
-                self.handle_save_account(*input);
+                self.handle_save_account(*input, ctx);
             }
             AccountsAction::ToggleAccount { id, enabled } => {
                 match self.state.toggle_account(&id, enabled) {
@@ -471,6 +534,7 @@ impl BurnrateApp {
                 Err(err) => self.status_error = Some(err.to_string()),
             },
             AccountsAction::OpenDetail(id) => {
+                self.detail_return_tab = NavTab::Accounts;
                 self.selected_account_id = Some(id);
             }
             AccountsAction::OpenAddAccount => {
@@ -479,13 +543,28 @@ impl BurnrateApp {
             AccountsAction::EditAccount(id) => {
                 self.open_account_editor(&id, false);
             }
+            AccountsAction::OpenSettings => {
+                self.show_main_window(ctx, Some(NavTab::Settings));
+            }
             AccountsAction::StartLogin {
                 provider,
                 method,
                 label,
                 reauth_id,
+                draft_refresh_policy,
+                draft_notifications,
+                draft_monthly_budget_usd,
             } => {
-                self.handle_start_login(provider, method, label, reauth_id);
+                self.handle_start_login(
+                    provider,
+                    method,
+                    label,
+                    reauth_id,
+                    draft_refresh_policy,
+                    draft_notifications,
+                    draft_monthly_budget_usd,
+                    false,
+                );
             }
             AccountsAction::SubmitLoginCode { id, code } => {
                 if let Err(err) = self.state.submit_account_login_code(&id, code)
@@ -585,7 +664,7 @@ impl BurnrateApp {
                 ctx.request_repaint();
             }
             if let Some(action) = pending_action {
-                self.handle_accounts_action(action);
+                self.handle_accounts_action(action, ctx);
             }
         }
 
@@ -665,7 +744,7 @@ impl BurnrateApp {
                 ctx.request_repaint();
             }
             if let Some(action) = pending_action {
-                self.handle_accounts_action(action);
+                self.handle_accounts_action(action, ctx);
             }
         }
     }
@@ -821,14 +900,44 @@ impl BurnrateApp {
                         self.snapshots.push(snapshot);
                     }
                     self.accounts = self.state.list_accounts();
-                    let summary = tray::summarize(&self.snapshots);
+                    let summary = tray::summarize_with_display(
+                        &self.snapshots,
+                        self.settings.menubar_display,
+                    );
                     if let Some(ref tray) = self.tray_handle {
                         tray.update_summary(&summary);
                     }
                 }
                 BackendEvent::LocalUsageUpdated(report) => {
                     self.busy_insights = false;
-                    self.local_usage = Some(report);
+                    if self.settings.local_insights {
+                        self.local_usage = Some(report);
+                    } else {
+                        self.local_usage = None;
+                    }
+                }
+                BackendEvent::LoginStarted {
+                    view,
+                    provider,
+                    method,
+                    activate_app,
+                } => {
+                    self.accounts = self.state.list_accounts();
+                    self.login_ui = Some(ActiveLoginUi {
+                        account_id: view.id,
+                        provider,
+                        method,
+                        url: None,
+                        device_code: None,
+                        needs_code: false,
+                        code_input: String::new(),
+                        log_lines: vec!["Starting provider CLI sign-in…".to_string()],
+                        error: None,
+                    });
+                    self.login_focus_frames = 3;
+                    self.login_activate_app = activate_app;
+                    ctx.send_viewport_cmd(ViewportCommand::RequestPaintWhileHidden);
+                    ctx.request_repaint();
                 }
                 BackendEvent::LoginProgress(prog) => {
                     if let Some(login) = self.login_ui.as_mut()
@@ -904,6 +1013,14 @@ impl BurnrateApp {
                         }
                     }
                 }
+                BackendEvent::SingleAccountError { account_id, error } => {
+                    self.fetching_accounts.remove(&account_id);
+                    self.status_error = Some(error);
+                }
+                BackendEvent::TestNotificationResult(result) => {
+                    self.test_notif_feedback =
+                        Some(result.map(|()| "Test notification delivered.".to_string()));
+                }
                 BackendEvent::StatusError(err) => {
                     self.status_error = Some(err);
                     self.fetching_accounts.clear();
@@ -928,10 +1045,15 @@ impl BurnrateApp {
         if !self.hud_open {
             return;
         }
+        let visible_local_usage = if self.settings.local_insights {
+            self.local_usage.as_ref()
+        } else {
+            None
+        };
         let desired_height = hud::ideal_hud_height(
             &self.accounts,
             &self.snapshots,
-            self.local_usage.as_ref(),
+            visible_local_usage,
             self.hud_expanded_id.as_deref(),
             self.hud_max_height,
         );
@@ -977,18 +1099,23 @@ impl BurnrateApp {
             if ui.input(|i| i.viewport().close_requested()) {
                 dismissed_via_esc = true;
             }
-            pending_hud_action = hud::render_hud(
+            if ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::R)) {
+                pending_hud_action = Some(HudAction::RefreshAllFree);
+            }
+            if let Some(act) = hud::render_hud(
                 ui,
                 palette,
                 self.logo_texture.as_ref(),
                 &self.accounts,
                 &self.snapshots,
-                self.local_usage.as_ref(),
+                visible_local_usage,
                 self.update_state.available.as_ref(),
                 self.busy_dashboard,
                 &self.fetching_accounts,
                 &mut self.hud_expanded_id,
-            );
+            ) {
+                pending_hud_action = Some(act);
+            }
         });
 
         if !self.hud_window_configured {
@@ -1029,8 +1156,11 @@ impl BurnrateApp {
                             LoginMethod::Browser,
                             acc.label,
                             Some(acc.id),
+                            None,
+                            None,
+                            None,
+                            true,
                         );
-                        self.login_activate_app = true;
                         ctx.send_viewport_cmd(ViewportCommand::RequestPaintWhileHidden);
                         ctx.request_repaint();
                     }
@@ -1039,11 +1169,20 @@ impl BurnrateApp {
                     self.close_hud(ctx);
                     self.show_main_window(ctx, Some(NavTab::Dashboard));
                 }
+                HudAction::OpenAccounts => {
+                    self.close_hud(ctx);
+                    self.show_main_window(ctx, Some(NavTab::Accounts));
+                }
+                HudAction::OpenDetail(id) => {
+                    self.close_hud(ctx);
+                    self.detail_return_tab = NavTab::Dashboard;
+                    self.selected_account_id = Some(id);
+                    self.show_main_window(ctx, None);
+                }
                 HudAction::OpenSettings => {
                     self.close_hud(ctx);
                     self.show_main_window(ctx, Some(NavTab::Settings));
                 }
-                HudAction::CloseHud => self.close_hud(ctx),
             }
         }
     }
@@ -1096,8 +1235,12 @@ impl eframe::App for BurnrateApp {
         }
 
         // Intercept close button and Cmd/Ctrl+Q / Cmd/Ctrl+W on the main window →
-        // hide to tray instead of quitting! Only "Quit Burnrate" in the tray menu exits.
-        if !self.pending_quit && ui.input(|i| i.viewport().close_requested()) {
+        // hide to tray instead of quitting when a system tray icon is available.
+        // If no tray icon exists, let the window close cleanly so the user is never trapped.
+        if !self.pending_quit
+            && self.tray_handle.is_some()
+            && ui.input(|i| i.viewport().close_requested())
+        {
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
             self.hide_main_window(&ctx);
         }
@@ -1113,6 +1256,7 @@ impl eframe::App for BurnrateApp {
 
         // Keyboard shortcuts in main window
         if !self.pending_quit
+            && self.tray_handle.is_some()
             && (ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Q))
                 || ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::W)))
         {
@@ -1122,16 +1266,47 @@ impl eframe::App for BurnrateApp {
         if self.selected_account_id.is_some()
             && self.account_editor.is_none()
             && self.login_ui.is_none()
+            && !ui.ctx().egui_wants_keyboard_input()
             && ui.input(|i| i.key_pressed(Key::Escape))
         {
             self.selected_account_id = None;
         }
         if ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::R)) {
-            self.trigger_dashboard_refresh(FetchMode::ManualAll);
+            if self.active_tab == NavTab::Insights && self.selected_account_id.is_none() {
+                if self.settings.local_insights {
+                    self.trigger_insights_refresh();
+                }
+            } else {
+                self.trigger_dashboard_refresh(FetchMode::ManualAll);
+            }
         }
         if ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Comma)) {
             self.active_tab = NavTab::Settings;
             self.selected_account_id = None;
+        }
+        if ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Num1)) {
+            self.active_tab = NavTab::Dashboard;
+            self.selected_account_id = None;
+        }
+        if ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Num2)) {
+            self.active_tab = NavTab::Insights;
+            self.selected_account_id = None;
+        }
+        if ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Num3)) {
+            self.active_tab = NavTab::Accounts;
+            self.selected_account_id = None;
+        }
+        if ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Num4)) {
+            self.active_tab = NavTab::Settings;
+            self.selected_account_id = None;
+        }
+        if ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::N)) {
+            self.open_new_account_editor();
+        }
+        if ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::F)) {
+            self.active_tab = NavTab::Dashboard;
+            self.selected_account_id = None;
+            self.focus_dashboard_search = true;
         }
 
         // Left navigation sidebar (modern macOS sidebar aesthetic)
@@ -1141,15 +1316,12 @@ impl eframe::App for BurnrateApp {
             .filter(|s| matches!(s.status, SnapshotStatus::Exhausted | SnapshotStatus::Error))
             .count();
 
-        let mut quick_theme_change: Option<crate::models::ThemePreference> = None;
-
-        egui::Panel::left("burnrate_sidebar")
+        let sidebar_resp = egui::Panel::left("burnrate_sidebar")
             .resizable(false)
             .exact_size(214.0)
             .frame(
                 Frame::NONE
                     .fill(palette.bg_sidebar)
-                    .stroke(Stroke::new(1.0, palette.border))
                     .inner_margin(Margin::symmetric(14, 16)),
             )
             .show(ui, |ui| {
@@ -1191,69 +1363,22 @@ impl eframe::App for BurnrateApp {
                     NavTab::Accounts,
                     NavTab::Settings,
                 ] {
-                    let selected = self.active_tab == tab;
-                    let fill = if selected {
-                        palette.accent_soft
-                    } else {
-                        egui::Color32::TRANSPARENT
+                    let selected = self.active_tab == tab && self.selected_account_id.is_none();
+                    let badge = match tab {
+                        NavTab::Dashboard | NavTab::Accounts if critical_count > 0 => {
+                            Some(critical_count)
+                        }
+                        _ => None,
                     };
-                    let text_color = if selected {
-                        palette.accent
-                    } else {
-                        palette.fg_soft
-                    };
-                    let mut label = RichText::new(tab.label()).size(13.0).color(text_color);
-                    if selected {
-                        label = label.strong();
-                    }
-                    let btn = egui::Button::new(label)
-                        .fill(fill)
-                        .stroke(Stroke::NONE)
-                        .corner_radius(CornerRadius::same(8))
-                        .min_size(Vec2::new(ui.available_width(), 32.0));
-                    if ui.add(btn).clicked() {
+                    if render_sidebar_nav_item(ui, palette, tab, selected, badge).clicked() {
                         self.active_tab = tab;
                         self.selected_account_id = None;
                     }
-                    ui.add_space(2.0);
+                    ui.add_space(3.0);
                 }
 
                 ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
                     ui.spacing_mut().item_spacing.y = 8.0;
-
-                    if ui
-                        .add(
-                            egui::Button::new(
-                                RichText::new("Toggle Quick HUD")
-                                    .size(12.0)
-                                    .color(palette.fg),
-                            )
-                            .fill(palette.bg_card)
-                            .stroke(Stroke::new(1.0, palette.border))
-                            .corner_radius(CornerRadius::same(8))
-                            .min_size(Vec2::new(ui.available_width(), 30.0)),
-                        )
-                        .on_hover_text("Open/close the compact menu-bar HUD popover")
-                        .clicked()
-                    {
-                        self.toggle_hud(&ctx, None);
-                    }
-
-                    // One-click macOS Appearance segmented switcher right in sidebar
-                    let mut theme_draft = self.settings.theme;
-                    if widgets::segmented_control(
-                        ui,
-                        palette,
-                        &mut theme_draft,
-                        &[
-                            (crate::models::ThemePreference::System, "Auto"),
-                            (crate::models::ThemePreference::Light, "Light"),
-                            (crate::models::ThemePreference::Dark, "Dark"),
-                        ],
-                        true,
-                    ) {
-                        quick_theme_change = Some(theme_draft);
-                    }
 
                     if let Some(upd) = &self.update_state.available
                         && ui
@@ -1261,25 +1386,30 @@ impl eframe::App for BurnrateApp {
                                 egui::Button::new(
                                     RichText::new(format!("Update v{} available", upd.version))
                                         .size(11.5)
-                                        .color(palette.ember),
+                                        .color(palette.warn),
                                 )
                                 .fill(palette.warn_bg)
                                 .stroke(Stroke::NONE)
                                 .corner_radius(CornerRadius::same(7))
-                                .min_size(Vec2::new(ui.available_width(), 26.0)),
+                                .min_size(Vec2::new(ui.available_width(), 28.0)),
                             )
                             .clicked()
                     {
                         self.active_tab = NavTab::Settings;
+                        self.selected_account_id = None;
                     }
 
+                    let enabled_count = self.accounts.iter().filter(|a| a.enabled).count();
                     let summary_txt = if critical_count > 0 {
                         format!(
                             "{critical_count} critical alert{}",
                             if critical_count == 1 { "" } else { "s" }
                         )
                     } else {
-                        format!("{} enabled accounts", self.snapshots.len())
+                        format!(
+                            "{enabled_count} enabled account{}",
+                            if enabled_count == 1 { "" } else { "s" }
+                        )
                     };
                     ui.label(
                         RichText::new(summary_txt)
@@ -1293,11 +1423,15 @@ impl eframe::App for BurnrateApp {
                 });
             });
 
-        if let Some(next_theme) = quick_theme_change {
-            let mut next = self.settings.clone();
-            next.theme = next_theme;
-            self.handle_save_settings(next);
-        }
+        // Clean single right-edge divider (Apple sidebar style instead of 4-sided box stroke).
+        let srect = sidebar_resp.response.rect;
+        ui.painter().line_segment(
+            [
+                Pos2::new(srect.right() - 0.5, srect.top()),
+                Pos2::new(srect.right() - 0.5, srect.bottom()),
+            ],
+            Stroke::new(1.0, palette.border),
+        );
 
         // Main content area
         egui::CentralPanel::default()
@@ -1329,6 +1463,28 @@ impl eframe::App for BurnrateApp {
                     ui.add_space(10.0);
                 }
 
+                if let Some(notice) = self.status_notice.clone() {
+                    Frame::NONE
+                        .fill(palette.info_bg)
+                        .stroke(Stroke::new(1.0, palette.info))
+                        .corner_radius(CornerRadius::same(8))
+                        .inner_margin(Margin::symmetric(10, 7))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new(&notice).size(12.5).color(palette.info));
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if ui.small_button("Dismiss").clicked() {
+                                            self.status_notice = None;
+                                        }
+                                    },
+                                );
+                            });
+                        });
+                    ui.add_space(10.0);
+                }
+
                 let detail_account = self
                     .selected_account_id
                     .as_deref()
@@ -1336,6 +1492,12 @@ impl eframe::App for BurnrateApp {
                 if self.selected_account_id.is_some() && detail_account.is_none() {
                     self.selected_account_id = None;
                 }
+
+                let visible_local_usage = if self.settings.local_insights {
+                    self.local_usage.as_ref()
+                } else {
+                    None
+                };
 
                 if let Some(account) = detail_account {
                     let snapshot = self
@@ -1355,8 +1517,9 @@ impl eframe::App for BurnrateApp {
                         palette,
                         &account,
                         snapshot.as_ref(),
-                        self.local_usage.as_ref(),
+                        visible_local_usage,
                         &self.settings,
+                        self.detail_return_tab.label(),
                         multi_account_provider,
                         is_fetching,
                     ) {
@@ -1379,6 +1542,10 @@ impl eframe::App for BurnrateApp {
                                         LoginMethod::Browser,
                                         acc.label,
                                         Some(acc.id),
+                                        None,
+                                        None,
+                                        None,
+                                        false,
                                     );
                                 }
                             }
@@ -1387,18 +1554,20 @@ impl eframe::App for BurnrateApp {
                 } else {
                     match self.active_tab {
                         NavTab::Dashboard => {
+                            let focus_search = std::mem::take(&mut self.focus_dashboard_search);
                             if let Some(action) = dashboard::render_dashboard(
                                 ui,
                                 palette,
                                 &self.accounts,
                                 &self.snapshots,
                                 &self.settings,
-                                self.local_usage.as_ref(),
+                                visible_local_usage,
                                 &self.aws_api_usage,
                                 self.busy_dashboard,
                                 &self.fetching_accounts,
                                 &mut self.dashboard_filter,
                                 &mut self.dashboard_search,
+                                focus_search,
                             ) {
                                 match action {
                                     DashboardAction::RefreshAllFree => {
@@ -1425,15 +1594,21 @@ impl eframe::App for BurnrateApp {
                                                 LoginMethod::Browser,
                                                 acc.label,
                                                 Some(acc.id),
+                                                None,
+                                                None,
+                                                None,
+                                                false,
                                             );
                                         }
                                     }
                                     DashboardAction::ReorderAccounts(ids) => {
                                         self.handle_accounts_action(
                                             AccountsAction::ReorderAccounts(ids),
+                                            &ctx,
                                         );
                                     }
                                     DashboardAction::OpenDetail(id) => {
+                                        self.detail_return_tab = NavTab::Dashboard;
                                         self.selected_account_id = Some(id);
                                     }
                                 }
@@ -1444,7 +1619,7 @@ impl eframe::App for BurnrateApp {
                                 ui,
                                 palette,
                                 self.settings.local_insights,
-                                self.local_usage.as_ref(),
+                                visible_local_usage,
                                 self.busy_insights,
                             ) {
                                 match action {
@@ -1469,26 +1644,53 @@ impl eframe::App for BurnrateApp {
                                 &mut self.confirm_delete_id,
                                 self.busy_dashboard,
                             ) {
-                                self.handle_accounts_action(action);
+                                self.handle_accounts_action(action, &ctx);
                             }
                         }
                         NavTab::Settings => {
                             if let Some(action) = settings_view::render_settings(
                                 ui,
                                 palette,
+                                &self.accounts,
                                 &self.settings,
                                 &self.aws_api_usage,
                                 &self.update_state,
+                                self.open_at_login,
+                                self.test_notif_feedback.as_ref(),
                             ) {
                                 match action {
                                     SettingsAction::SaveSettings(next) => {
                                         self.handle_save_settings(next);
                                     }
+                                    SettingsAction::ToggleOpenAtLogin(enabled) => {
+                                        match autostart::set_enabled(enabled) {
+                                            Ok(()) => {
+                                                self.open_at_login = autostart::is_enabled();
+                                                self.status_error = None;
+                                            }
+                                            Err(err) => {
+                                                self.status_error = Some(err.to_string());
+                                            }
+                                        }
+                                    }
                                     SettingsAction::CheckForUpdates => {
                                         self.trigger_update_check(true);
                                     }
                                     SettingsAction::SendTestNotification => {
-                                        crate::notifications::send_test_notification();
+                                        self.test_notif_feedback = None;
+                                        let tx = self.event_tx.clone();
+                                        let wake = Arc::clone(&self.wake_ui);
+                                        self.runtime.spawn(async move {
+                                            let res = tokio::task::spawn_blocking(
+                                                crate::notifications::send_test_notification_blocking,
+                                            )
+                                            .await
+                                            .unwrap_or_else(|e| {
+                                                Err(format!("Notification task failed: {e}"))
+                                            });
+                                            let _ = tx.send(BackendEvent::TestNotificationResult(res));
+                                            wake();
+                                        });
                                     }
                                 }
                             }
@@ -1496,6 +1698,144 @@ impl eframe::App for BurnrateApp {
                     }
                 }
             });
+    }
+}
+
+fn render_sidebar_nav_item(
+    ui: &mut egui::Ui,
+    palette: Palette,
+    tab: NavTab,
+    selected: bool,
+    badge_count: Option<usize>,
+) -> egui::Response {
+    let desired = Vec2::new(ui.available_width(), 32.0);
+    let (rect, resp) = ui.allocate_exact_size(desired, egui::Sense::click());
+    if ui.is_rect_visible(rect) {
+        let fill = if selected {
+            palette.accent_soft
+        } else if resp.hovered() {
+            palette.bg_card_hover
+        } else {
+            egui::Color32::TRANSPARENT
+        };
+        if fill != egui::Color32::TRANSPARENT {
+            ui.painter().rect_filled(rect, CornerRadius::same(8), fill);
+        }
+        let fg = if selected {
+            palette.accent
+        } else if resp.hovered() {
+            palette.fg
+        } else {
+            palette.fg_soft
+        };
+
+        // Crisp 14x14 monochrome vector icon on the left
+        let icon_rect = egui::Rect::from_center_size(
+            Pos2::new(rect.left() + 18.0, rect.center().y),
+            Vec2::splat(14.0),
+        );
+        paint_nav_icon(ui.painter(), icon_rect, tab, fg);
+
+        // Label
+        let font = egui::FontId::proportional(13.0);
+        ui.painter().text(
+            Pos2::new(rect.left() + 33.0, rect.center().y),
+            egui::Align2::LEFT_CENTER,
+            tab.label(),
+            font,
+            fg,
+        );
+
+        // Optional critical alert count badge on the right
+        if let Some(count) = badge_count {
+            let txt = if count > 99 {
+                "99+".to_string()
+            } else {
+                count.to_string()
+            };
+            let badge_w = (txt.len() as f32 * 6.5 + 10.0).max(20.0);
+            let badge_rect = egui::Rect::from_center_size(
+                Pos2::new(rect.right() - 10.0 - badge_w * 0.5, rect.center().y),
+                Vec2::new(badge_w, 17.0),
+            );
+            ui.painter()
+                .rect_filled(badge_rect, CornerRadius::same(9), palette.crit_bg);
+            ui.painter().text(
+                badge_rect.center(),
+                egui::Align2::CENTER_CENTER,
+                txt,
+                egui::FontId::proportional(10.5),
+                palette.crit,
+            );
+        }
+    }
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+fn paint_nav_icon(painter: &egui::Painter, rect: egui::Rect, tab: NavTab, color: egui::Color32) {
+    let stroke = Stroke::new(1.4, color);
+    match tab {
+        NavTab::Dashboard => {
+            // 2x2 rounded grid
+            let gap = 2.0;
+            let cell = (rect.width() - gap) * 0.5;
+            for (cx, cy) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+                let r = egui::Rect::from_min_size(
+                    Pos2::new(
+                        rect.left() + cx as f32 * (cell + gap),
+                        rect.top() + cy as f32 * (cell + gap),
+                    ),
+                    Vec2::splat(cell),
+                );
+                painter.rect_stroke(r, CornerRadius::same(2), stroke, egui::StrokeKind::Inside);
+            }
+        }
+        NavTab::Insights => {
+            // 3 ascending bar chart columns
+            let w = 2.6;
+            let base = rect.bottom() - 1.0;
+            let heights = [
+                rect.height() * 0.40,
+                rect.height() * 0.68,
+                rect.height() * 0.92,
+            ];
+            for (i, h) in heights.iter().enumerate() {
+                let x = rect.left() + 1.0 + i as f32 * 4.7;
+                let r = egui::Rect::from_min_max(Pos2::new(x, base - h), Pos2::new(x + w, base));
+                painter.rect_filled(r, CornerRadius::same(1), color);
+            }
+        }
+        NavTab::Accounts => {
+            // Head + shoulders silhouette
+            let cx = rect.center().x;
+            painter.circle_stroke(Pos2::new(cx, rect.top() + 4.3), 2.7, stroke);
+            let pts: Vec<Pos2> = (0..=8)
+                .map(|i| {
+                    let t = i as f32 / 8.0;
+                    let angle = std::f32::consts::PI * (1.0 + t);
+                    Pos2::new(
+                        cx + angle.cos() * 5.2,
+                        rect.bottom() - 0.8 + angle.sin() * 4.2,
+                    )
+                })
+                .collect();
+            painter.add(egui::Shape::line(pts, stroke));
+        }
+        NavTab::Settings => {
+            // Two horizontal slider lines with knobs
+            let y1 = rect.top() + 4.0;
+            let y2 = rect.bottom() - 4.0;
+            painter.line_segment(
+                [Pos2::new(rect.left(), y1), Pos2::new(rect.right(), y1)],
+                stroke,
+            );
+            painter.line_segment(
+                [Pos2::new(rect.left(), y2), Pos2::new(rect.right(), y2)],
+                stroke,
+            );
+            painter.circle_filled(Pos2::new(rect.left() + 4.5, y1), 2.1, color);
+            painter.circle_filled(Pos2::new(rect.right() - 4.5, y2), 2.1, color);
+        }
     }
 }
 

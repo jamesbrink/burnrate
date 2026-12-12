@@ -272,40 +272,59 @@ pub(crate) fn dispatch_notifications(messages: Vec<NotificationMessage>) {
     }
     std::thread::spawn(move || {
         for msg in messages {
-            send_native_notification(&msg);
+            let _ = send_native_notification(&msg);
         }
     });
 }
 
-pub(crate) fn send_test_notification() {
-    dispatch_notifications(vec![NotificationMessage {
+/// Sends a test notification and returns `Ok(())` or an actionable error string
+/// so Settings → Send Test can surface real OS delivery feedback.
+pub(crate) fn send_test_notification_blocking() -> Result<(), String> {
+    send_native_notification(&NotificationMessage {
         title: "Burnrate".to_string(),
         subtitle: "Notifications enabled".to_string(),
         body: "You'll be alerted when an account reaches its configured usage threshold."
             .to_string(),
         is_critical: false,
-    }]);
+    })
 }
 
 #[cfg(target_os = "macos")]
-fn send_native_notification(msg: &NotificationMessage) {
+fn send_native_notification(msg: &NotificationMessage) -> Result<(), String> {
+    let sound_clause = if msg.is_critical {
+        " sound name \"Basso\""
+    } else {
+        " sound name \"default\""
+    };
     let script = format!(
-        "display notification \"{}\" with title \"{}\" subtitle \"{}\"",
+        "display notification \"{}\" with title \"{}\" subtitle \"{}\"{sound_clause}",
         escape_applescript(&msg.body),
         escape_applescript(&msg.title),
         escape_applescript(&msg.subtitle),
     );
-    let _ = Command::new("osascript")
+    let output = Command::new("osascript")
         .arg("-e")
         .arg(script)
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
+        .output()
+        .map_err(|e| format!("Failed to invoke macOS osascript: {e}"))?;
+    if output.status.success() {
+        Ok(())
+    } else {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        if stderr.is_empty() {
+            Err(
+                "macOS declined notification delivery. Check System Settings → Notifications."
+                    .to_string(),
+            )
+        } else {
+            Err(format!("Notification delivery failed: {stderr}"))
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]
-fn send_native_notification(msg: &NotificationMessage) {
+fn send_native_notification(msg: &NotificationMessage) -> Result<(), String> {
     let urgency = if msg.is_critical {
         "critical"
     } else {
@@ -316,7 +335,7 @@ fn send_native_notification(msg: &NotificationMessage) {
     } else {
         format!("{} — {}", msg.title, msg.subtitle)
     };
-    let _ = Command::new("notify-send")
+    let output = Command::new("notify-send")
         .args([
             "--app-name=Burnrate",
             "--urgency",
@@ -326,13 +345,24 @@ fn send_native_notification(msg: &NotificationMessage) {
             &msg.body,
         ])
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
+        .output()
+        .map_err(|e| format!("notify-send unavailable ({e}). Install libnotify-bin."))?;
+    if output.status.success() {
+        Ok(())
+    } else {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        Err(if stderr.is_empty() {
+            "notify-send returned a non-zero exit status.".to_string()
+        } else {
+            format!("notify-send failed: {stderr}")
+        })
+    }
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-fn send_native_notification(_msg: &NotificationMessage) {}
+fn send_native_notification(_msg: &NotificationMessage) -> Result<(), String> {
+    Err("Desktop notifications are not supported on this platform.".to_string())
+}
 
 #[cfg(any(target_os = "macos", test))]
 fn escape_applescript(input: &str) -> String {
