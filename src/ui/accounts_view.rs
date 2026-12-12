@@ -622,6 +622,7 @@ pub(super) fn render_editor_body(
                                 .monospace()
                                 .color(palette.fg),
                         )
+                        .selectable(true)
                         .wrap(),
                     );
                 });

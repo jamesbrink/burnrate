@@ -421,16 +421,18 @@ fn render_compact_hud_row(
                         let label_max_w = (ui.available_width() - plan_reserve).max(40.0);
                         ui.scope(|ui| {
                             ui.set_max_width(label_max_w);
-                            let resp = ui.add(
-                                egui::Label::new(
-                                    RichText::new(&snapshot.label)
-                                        .size(12.5)
-                                        .strong()
-                                        .color(palette.fg),
+                            let resp = ui
+                                .add(
+                                    egui::Label::new(
+                                        RichText::new(&snapshot.label)
+                                            .size(12.5)
+                                            .strong()
+                                            .color(palette.fg),
+                                    )
+                                    .truncate()
+                                    .sense(Sense::click()),
                                 )
-                                .truncate()
-                                .sense(Sense::click()),
-                            );
+                                .on_hover_cursor(egui::CursorIcon::PointingHand);
                             if resp.clicked() {
                                 clicked = true;
                             }
@@ -487,12 +489,14 @@ fn render_compact_hud_row(
                         } else if snapshot.status == SnapshotStatus::Error && buckets.is_empty() {
                             let raw = snapshot.message.as_deref().unwrap_or("Refresh error");
                             let badge = format::hud_error_badge(raw);
-                            let resp = ui.add(
-                                egui::Label::new(
-                                    RichText::new(&badge).size(11.0).color(palette.crit),
+                            let resp = ui
+                                .add(
+                                    egui::Label::new(
+                                        RichText::new(&badge).size(11.0).color(palette.crit),
+                                    )
+                                    .sense(Sense::click()),
                                 )
-                                .sense(Sense::click()),
-                            );
+                                .on_hover_cursor(egui::CursorIcon::PointingHand);
                             if resp.clicked() {
                                 clicked = true;
                             }
@@ -521,12 +525,14 @@ fn render_compact_hud_row(
                                 _ => palette.fg,
                             };
                             let val_str = format::format_compact_bucket_value(bucket);
-                            let val_resp = ui.add(
-                                egui::Label::new(
-                                    RichText::new(val_str).size(11.5).strong().color(val_color),
+                            let val_resp = ui
+                                .add(
+                                    egui::Label::new(
+                                        RichText::new(val_str).size(11.5).strong().color(val_color),
+                                    )
+                                    .sense(Sense::click()),
                                 )
-                                .sense(Sense::click()),
-                            );
+                                .on_hover_cursor(egui::CursorIcon::PointingHand);
                             if val_resp.clicked() {
                                 clicked = true;
                             }
@@ -664,6 +670,7 @@ fn render_compact_hud_row(
                                                 },
                                             ),
                                         )
+                                        .selectable(true)
                                         .wrap(),
                                     );
                                     if snapshot.status == SnapshotStatus::Error
@@ -713,7 +720,7 @@ fn render_compact_hud_row(
                                                     .strong()
                                                     .color(palette.accent_fg),
                                             )
-                                            .fill(palette.accent)
+                                            .fill(palette.accent_btn)
                                             .stroke(Stroke::NONE)
                                             .corner_radius(CornerRadius::same(6)),
                                         )

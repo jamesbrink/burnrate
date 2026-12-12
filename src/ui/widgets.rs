@@ -35,7 +35,7 @@ pub(crate) fn primary_button(ui: &mut Ui, palette: Palette, text: &str) -> Respo
                 .strong()
                 .color(palette.accent_fg),
         )
-        .fill(palette.accent)
+        .fill(palette.accent_btn)
         .stroke(Stroke::NONE)
         .corner_radius(CornerRadius::same(8)),
     )

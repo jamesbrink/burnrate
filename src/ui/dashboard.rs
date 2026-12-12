@@ -674,7 +674,7 @@ fn render_dashboard_card(
                                             .strong()
                                             .color(palette.accent_fg),
                                     )
-                                    .fill(palette.accent)
+                                    .fill(palette.accent_btn)
                                     .stroke(Stroke::NONE)
                                     .corner_radius(CornerRadius::same(6)),
                                 )
