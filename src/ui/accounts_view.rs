@@ -6,6 +6,7 @@ use crate::{
     models::{
         AWS_COST_PER_REQUEST_USD, AccountInput, AccountView, AwsCategoryConfig, AwsCostFilter,
         CopilotPlan, LoginMethod, ProviderKind, RefreshPolicy, SecretStorageMode,
+        estimate_aws_monthly_cost,
     },
     providers::aws,
 };
@@ -800,17 +801,7 @@ pub(super) fn render_editor_body(
         }
     });
     if state.provider.is_billable() {
-        let est = aws_req_est;
-        ui.label(
-            RichText::new(format!(
-                "AWS Cost Explorer charges $0.01/request. Estimated per fetch: {} request{} (~${:.2}). Manual-only is recommended.",
-                est,
-                if est == 1 { "" } else { "s" },
-                f64::from(est) * AWS_COST_PER_REQUEST_USD
-            ))
-            .size(11.5)
-            .color(palette.warn),
-        );
+        render_aws_schedule_cost_notice(ui, palette, state.refresh_policy, aws_req_est, None);
     }
 
     // Secret / API Key / Long-lived Token section
@@ -1048,8 +1039,8 @@ pub(crate) fn refresh_policy_combo(
 }
 
 /// Cost-aware refresh schedule picker exclusively for billable AWS Cost Explorer
-/// accounts. Omits expensive sub-6h intervals and shows estimated monthly API
-/// spend for each option (AWS Cost Explorer updates roughly once per day).
+/// accounts. Shows estimated monthly API spend and request count next to every
+/// option (scaled by `requests_per_fetch`), including optional 1h / 30m schedules.
 pub(crate) fn aws_refresh_policy_combo(
     ui: &mut Ui,
     id_salt: &str,
@@ -1058,16 +1049,17 @@ pub(crate) fn aws_refresh_policy_combo(
     requests_per_fetch: u32,
 ) -> bool {
     let before = *policy;
-    let reqs = f64::from(requests_per_fetch.max(1));
-    let est_mo = |secs: u64| -> String {
-        let fetches_per_month = (30.0 * 86_400.0) / (secs as f64);
-        let usd = fetches_per_month * reqs * AWS_COST_PER_REQUEST_USD;
-        format!("~${usd:.2}/mo")
+    let est_desc = |secs: u64| -> String {
+        let (reqs, usd) = estimate_aws_monthly_cost(
+            RefreshPolicy::Interval { seconds: secs },
+            requests_per_fetch,
+        );
+        format!("~${usd:.2}/mo · {reqs} req")
     };
 
     ComboBox::from_id_salt(id_salt)
         .selected_text(policy.label())
-        .width(240.0)
+        .width(260.0)
         .show_ui(ui, |ui| {
             if include_inherit {
                 ui.selectable_value(policy, RefreshPolicy::Inherit, "Default (AWS policy)");
@@ -1083,12 +1075,67 @@ pub(crate) fn aws_refresh_policy_combo(
                 (3 * 86_400, "Every 3 days", ""),
                 (7 * 86_400, "Weekly (every 7d)", ""),
                 (21_600, "Every 6h", ""),
+                (3_600, "Every 1h", " — Expensive"),
+                (1_800, "Every 30m", " — Very expensive"),
             ] {
-                let label = format!("{name} ({}){tag}", est_mo(secs));
+                let label = format!("{name} ({}){tag}", est_desc(secs));
                 ui.selectable_value(policy, RefreshPolicy::Interval { seconds: secs }, label);
             }
         });
     *policy != before
+}
+
+/// Live monthly AWS Cost Explorer spend readout displayed right below the AWS
+/// refresh policy picker whenever the user selects or adjusts a schedule.
+pub(crate) fn render_aws_schedule_cost_notice(
+    ui: &mut Ui,
+    palette: Palette,
+    policy: RefreshPolicy,
+    requests_per_fetch: u32,
+    monthly_cap: Option<u32>,
+) {
+    let per_fetch = requests_per_fetch.max(1);
+    let per_fetch_usd = f64::from(per_fetch) * AWS_COST_PER_REQUEST_USD;
+    let (text, color) = match policy {
+        RefreshPolicy::ManualOnly => (
+            format!(
+                "Estimated API cost: $0.00/mo automatically ({per_fetch} req / ~${per_fetch_usd:.2} only when you click Fetch)."
+            ),
+            palette.ok,
+        ),
+        RefreshPolicy::Inherit => (
+            format!(
+                "Follows the global AWS default policy in Settings ({per_fetch} req / ~${per_fetch_usd:.2} per fetch)."
+            ),
+            palette.fg_soft,
+        ),
+        RefreshPolicy::Interval { .. } => {
+            let (est_reqs, est_usd) = estimate_aws_monthly_cost(policy, per_fetch);
+            let cap_note = match monthly_cap {
+                Some(cap) if cap > 0 && est_reqs > cap => format!(
+                    " Exceeds your {cap} req/mo (${:.2}) cap — polling will pause once capped.",
+                    f64::from(cap) * AWS_COST_PER_REQUEST_USD
+                ),
+                _ => String::new(),
+            };
+            let color =
+                if est_usd >= 5.0 || monthly_cap.is_some_and(|cap| cap > 0 && est_reqs > cap) {
+                    palette.crit
+                } else if est_usd >= 1.0 {
+                    palette.warn
+                } else {
+                    palette.fg_soft
+                };
+            (
+                format!(
+                    "Estimated API cost: ~${est_usd:.2}/mo (~{est_reqs} req/mo @ {per_fetch} req/fetch · $0.01/req).{cap_note}"
+                ),
+                color,
+            )
+        }
+    };
+
+    ui.add(egui::Label::new(RichText::new(text).size(11.5).color(color)).wrap());
 }
 
 fn estimate_editor_aws_requests(categories: &[AwsCategoryConfig]) -> u32 {

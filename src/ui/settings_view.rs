@@ -8,7 +8,12 @@ use crate::models::{
     format_duration_short,
 };
 
-use super::{accounts_view::aws_refresh_policy_combo, format, theme::Palette, widgets};
+use super::{
+    accounts_view::{aws_refresh_policy_combo, render_aws_schedule_cost_notice},
+    format,
+    theme::Palette,
+    widgets,
+};
 
 pub(crate) enum SettingsAction {
     SaveSettings(AppSettings),
@@ -232,6 +237,13 @@ pub(crate) fn render_settings(
                                 changed = true;
                             }
                         },
+                    );
+                    render_aws_schedule_cost_notice(
+                        ui,
+                        palette,
+                        draft.aws_default_policy,
+                        1,
+                        Some(draft.aws_monthly_request_cap),
                     );
 
                     Sides::new().shrink_left().show(

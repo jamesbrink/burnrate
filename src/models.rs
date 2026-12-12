@@ -5,8 +5,24 @@ use serde::{Deserialize, Serialize};
 pub const AWS_COST_PER_REQUEST_USD: f64 = 0.01;
 
 /// Hard minimum automatic polling interval for billable AWS Cost Explorer accounts
-/// (6 hours), preventing accidental high-frequency billing even from hand-edited configs.
-pub const AWS_MIN_REFRESH_INTERVAL_SECS: u64 = 6 * 3_600;
+/// (30 minutes), preventing accidental sub-minute polling while allowing power users
+/// who explicitly opt in to 30m / 1h schedules with live monthly cost estimates.
+pub const AWS_MIN_REFRESH_INTERVAL_SECS: u64 = 1_800;
+
+/// Estimate monthly AWS Cost Explorer API requests and USD cost for a given
+/// refresh policy and per-fetch request count (assuming a 30-day month).
+pub fn estimate_aws_monthly_cost(policy: RefreshPolicy, requests_per_fetch: u32) -> (u32, f64) {
+    match policy {
+        RefreshPolicy::Interval { seconds } => {
+            let effective_secs = seconds.max(AWS_MIN_REFRESH_INTERVAL_SECS) as f64;
+            let fetches_per_month = (30.0 * 86_400.0) / effective_secs;
+            let reqs = (fetches_per_month * f64::from(requests_per_fetch.max(1))).round() as u32;
+            let usd = f64::from(reqs) * AWS_COST_PER_REQUEST_USD;
+            (reqs, usd)
+        }
+        RefreshPolicy::ManualOnly | RefreshPolicy::Inherit => (0, 0.0),
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -891,7 +907,7 @@ mod tests {
             ProviderKind::ClaudeCode.effective_refresh_policy(RefreshPolicy::Inherit, &settings),
             RefreshPolicy::Interval { seconds: 300 }
         );
-        // Sub-6h intervals for billable AWS accounts are clamped to the 6h safety floor.
+        // Sub-30m intervals for billable AWS accounts are clamped to the 30m floor.
         assert_eq!(
             ProviderKind::Aws
                 .effective_refresh_policy(RefreshPolicy::Interval { seconds: 300 }, &settings),
@@ -899,12 +915,25 @@ mod tests {
                 seconds: AWS_MIN_REFRESH_INTERVAL_SECS
             }
         );
-        // Daily (24h) passes through unchanged.
+        // 30m and Daily (24h) pass through unchanged with accurate monthly cost estimates.
+        assert_eq!(
+            ProviderKind::Aws
+                .effective_refresh_policy(RefreshPolicy::Interval { seconds: 1_800 }, &settings),
+            RefreshPolicy::Interval { seconds: 1_800 }
+        );
         assert_eq!(
             ProviderKind::Aws
                 .effective_refresh_policy(RefreshPolicy::Interval { seconds: 86_400 }, &settings),
             RefreshPolicy::Interval { seconds: 86_400 }
         );
+        let (reqs_30m, usd_30m) =
+            estimate_aws_monthly_cost(RefreshPolicy::Interval { seconds: 1_800 }, 1);
+        assert_eq!(reqs_30m, 1_440);
+        assert!((usd_30m - 14.40).abs() < 0.01);
+        let (reqs_daily, usd_daily) =
+            estimate_aws_monthly_cost(RefreshPolicy::Interval { seconds: 86_400 }, 1);
+        assert_eq!(reqs_daily, 30);
+        assert!((usd_daily - 0.30).abs() < 0.01);
     }
 
     #[test]
