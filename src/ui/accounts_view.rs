@@ -284,8 +284,12 @@ pub(crate) fn render_accounts(
                     |ui| {
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 10.0;
-                            let grip_resp =
-                                drag_grip_handle(ui, palette, is_being_dragged, &account.id);
+                            let grip_resp = widgets::drag_grip_handle(
+                                ui,
+                                palette,
+                                is_being_dragged,
+                                ("account_drag_grip", account.id.as_str()),
+                            );
                             if grip_resp.drag_started() {
                                 started_drag_id = Some(account.id.clone());
                             }
@@ -1060,53 +1064,6 @@ fn parse_opt_f64(raw: &str, field: &str) -> Result<Option<f64>, String> {
         return Err(format!("{field} must be greater than zero."));
     }
     Ok(Some(val))
-}
-
-/// Paints an intuitive 2×3 dot drag handle (`⋮⋮`) with Grab / Grabbing cursor feedback.
-fn drag_grip_handle(
-    ui: &mut Ui,
-    palette: Palette,
-    is_dragging: bool,
-    account_id: &str,
-) -> egui::Response {
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(18.0, 32.0), egui::Sense::hover());
-    let resp = ui
-        .interact(
-            rect,
-            ui.make_persistent_id(("account_drag_grip", account_id)),
-            egui::Sense::click_and_drag(),
-        )
-        .on_hover_cursor(if is_dragging {
-            egui::CursorIcon::Grabbing
-        } else {
-            egui::CursorIcon::Grab
-        })
-        .on_hover_text("Drag to reorder");
-
-    let dot_color = if is_dragging || resp.dragged() {
-        palette.accent
-    } else if resp.hovered() {
-        palette.fg
-    } else {
-        palette.fg_faint
-    };
-
-    let cx = rect.center().x;
-    let cy = rect.center().y;
-    let dx = 3.0;
-    let dy = 5.0;
-    let painter = ui.painter();
-    for row in [-1.0, 0.0, 1.0] {
-        for col in [-1.0, 1.0] {
-            painter.circle_filled(
-                egui::Pos2::new(cx + col * dx, cy + row * dy),
-                1.45,
-                dot_color,
-            );
-        }
-    }
-
-    resp
 }
 
 fn compute_drop_slot(row_rects: &[egui::Rect], pointer_y: f32) -> usize {

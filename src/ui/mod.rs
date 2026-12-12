@@ -1059,6 +1059,19 @@ impl eframe::App for BurnrateApp {
                                         );
                                     }
                                 }
+                                DashboardAction::ReorderAccounts(ids) => {
+                                    match self.state.reorder_accounts(&ids) {
+                                        Ok(accounts) => {
+                                            self.accounts = accounts;
+                                            self.snapshots.sort_by_key(|s| {
+                                                ids.iter()
+                                                    .position(|id| id == &s.account_id)
+                                                    .unwrap_or(usize::MAX)
+                                            });
+                                        }
+                                        Err(err) => self.status_error = Some(err.to_string()),
+                                    }
+                                }
                             }
                         }
                     }

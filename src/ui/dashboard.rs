@@ -31,6 +31,7 @@ pub(crate) enum DashboardAction {
     OpenAddAccount,
     EditAccount(String),
     ReauthAccount(String),
+    ReorderAccounts(Vec<String>),
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -371,6 +372,22 @@ pub(crate) fn render_dashboard(
             return;
         }
 
+        let drag_state_id = egui::Id::unique("burnrate_dashboard_drag_id");
+        let mut dragging_id: Option<String> =
+            ui.ctx().data(|d| d.get_temp::<String>(drag_state_id));
+        if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            dragging_id = None;
+        }
+        if dragging_id
+            .as_deref()
+            .is_some_and(|id| !filtered.iter().any(|s| s.account_id == id))
+        {
+            dragging_id = None;
+        }
+
+        let mut card_slots: Vec<(String, egui::Rect)> = Vec::with_capacity(filtered.len());
+        let mut started_drag_id: Option<String> = None;
+
         let avail = ui.available_width();
         let cols = if avail >= 740.0 { 2 } else { 1 };
         let col_gap = 12.0;
@@ -405,13 +422,21 @@ pub(crate) fn render_dashboard(
                                 let account_meta =
                                     accounts.iter().find(|a| a.id == snap.account_id);
                                 let is_fetching = fetching_accounts.contains(&snap.account_id);
-                                if let Some(a) = render_dashboard_card(
+                                let is_dragging =
+                                    dragging_id.as_deref() == Some(snap.account_id.as_str());
+                                let (card_rect, drag_started, card_action) = render_dashboard_card(
                                     ui,
                                     palette,
                                     snap,
                                     account_meta,
                                     is_fetching,
-                                ) {
+                                    is_dragging,
+                                );
+                                card_slots.push((snap.account_id.clone(), card_rect));
+                                if drag_started {
+                                    started_drag_id = Some(snap.account_id.clone());
+                                }
+                                if let Some(a) = card_action {
                                     action = Some(a);
                                 }
                             }
@@ -424,16 +449,130 @@ pub(crate) fn render_dashboard(
             for snap in filtered {
                 let account_meta = accounts.iter().find(|a| a.id == snap.account_id);
                 let is_fetching = fetching_accounts.contains(&snap.account_id);
-                if let Some(a) =
-                    render_dashboard_card(ui, palette, snap, account_meta, is_fetching)
-                {
+                let is_dragging = dragging_id.as_deref() == Some(snap.account_id.as_str());
+                let (card_rect, drag_started, card_action) = render_dashboard_card(
+                    ui,
+                    palette,
+                    snap,
+                    account_meta,
+                    is_fetching,
+                    is_dragging,
+                );
+                card_slots.push((snap.account_id.clone(), card_rect));
+                if drag_started {
+                    started_drag_id = Some(snap.account_id.clone());
+                }
+                if let Some(a) = card_action {
                     action = Some(a);
                 }
             }
         }
+
+        if let Some(new_drag) = started_drag_id {
+            dragging_id = Some(new_drag);
+        }
+
+        if let Some(from_id) = dragging_id.clone() {
+            let pointer_pos = ui.input(|i| i.pointer.interact_pos());
+            let pointer_down = ui.input(|i| i.pointer.primary_down());
+
+            let target = pointer_pos.and_then(|pos| find_card_drop_target(&card_slots, &from_id, pos));
+
+            if pointer_down {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+                if let Some((_target_id, target_rect, insert_after)) = target {
+                    let y = if insert_after {
+                        target_rect.bottom() + 6.0
+                    } else {
+                        target_rect.top() - 6.0
+                    };
+                    let left = target_rect.left() + 8.0;
+                    let right = target_rect.right() - 8.0;
+                    let painter = ui.painter();
+                    painter.line_segment(
+                        [egui::Pos2::new(left, y), egui::Pos2::new(right, y)],
+                        Stroke::new(2.5, palette.accent),
+                    );
+                    painter.circle_filled(egui::Pos2::new(left, y), 4.0, palette.accent);
+                    painter.circle_filled(egui::Pos2::new(right, y), 4.0, palette.accent);
+                }
+            } else {
+                if let Some((target_id, _rect, insert_after)) = target {
+                    let all_ids: Vec<String> = accounts.iter().map(|a| a.id.clone()).collect();
+                    if let Some(reordered) =
+                        reorder_relative_to_target(&all_ids, &from_id, &target_id, insert_after)
+                    {
+                        action = Some(DashboardAction::ReorderAccounts(reordered));
+                    }
+                }
+                dragging_id = None;
+            }
+        }
+
+        ui.ctx().data_mut(|d| {
+            if let Some(id) = dragging_id {
+                d.insert_temp(drag_state_id, id);
+            } else {
+                d.remove::<String>(drag_state_id);
+            }
+        });
     });
 
     action
+}
+
+fn find_card_drop_target(
+    slots: &[(String, egui::Rect)],
+    from_id: &str,
+    pointer: egui::Pos2,
+) -> Option<(String, egui::Rect, bool)> {
+    // Prefer the card directly under the pointer (with slight vertical padding for the gap).
+    for (id, rect) in slots {
+        let expanded = rect.expand2(egui::vec2(6.0, 7.0));
+        if expanded.contains(pointer) {
+            if id == from_id {
+                return None;
+            }
+            return Some((id.clone(), *rect, pointer.y >= rect.center().y));
+        }
+    }
+    // Otherwise pick the closest card in the same horizontal column.
+    let mut best: Option<(&str, egui::Rect, f32)> = None;
+    for (id, rect) in slots {
+        if pointer.x >= rect.left() - 12.0 && pointer.x <= rect.right() + 12.0 {
+            let dy = (pointer.y - rect.center().y).abs();
+            if best.is_none_or(|(_, _, d)| dy < d) {
+                best = Some((id.as_str(), *rect, dy));
+            }
+        }
+    }
+    let (id, rect, _) = best?;
+    if id == from_id {
+        return None;
+    }
+    Some((id.to_string(), rect, pointer.y >= rect.center().y))
+}
+
+fn reorder_relative_to_target(
+    ids: &[String],
+    from_id: &str,
+    target_id: &str,
+    insert_after: bool,
+) -> Option<Vec<String>> {
+    if from_id == target_id {
+        return None;
+    }
+    let from_idx = ids.iter().position(|id| id == from_id)?;
+    let mut next = ids.to_vec();
+    let item = next.remove(from_idx);
+    let target_idx = next.iter().position(|id| id == target_id)?;
+    let insert_at = if insert_after {
+        target_idx + 1
+    } else {
+        target_idx
+    };
+    next.insert(insert_at, item);
+    if next == ids { None } else { Some(next) }
 }
 
 fn card_visual_weight(snap: &UsageSnapshot) -> usize {
@@ -447,20 +586,38 @@ fn render_dashboard_card(
     snapshot: &UsageSnapshot,
     account: Option<&AccountView>,
     is_fetching: bool,
-) -> Option<DashboardAction> {
+    is_dragging: bool,
+) -> (egui::Rect, bool, Option<DashboardAction>) {
     let mut action = None;
+    let mut drag_started = false;
 
-    widgets::card_frame(palette).show(ui, |ui| {
+    let mut frame = widgets::card_frame(palette);
+    if is_dragging {
+        frame = frame
+            .fill(palette.bg_card_hover)
+            .stroke(Stroke::new(1.5, palette.accent));
+    }
+
+    let card_resp = frame.show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.vertical(|ui| {
             ui.spacing_mut().item_spacing.y = 10.0;
 
-            // 1. Header row (identity on left, status pill on right — never overlaps!)
+            // 1. Header row (grip + identity on left, status pill on right — never overlaps!)
             Sides::new().shrink_left().show(
                 ui,
                 |ui| {
                     ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 10.0;
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        let grip_resp = widgets::drag_grip_handle(
+                            ui,
+                            palette,
+                            is_dragging,
+                            ("dashboard_drag_grip", snapshot.account_id.as_str()),
+                        );
+                        if grip_resp.drag_started() {
+                            drag_started = true;
+                        }
                         widgets::provider_badge(ui, snapshot.provider, false);
                         ui.vertical(|ui| {
                             ui.spacing_mut().item_spacing.y = 1.5;
@@ -690,5 +847,34 @@ fn render_dashboard_card(
         });
     });
 
-    action
+    (card_resp.response.rect, drag_started, action)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dashboard_reorder_moves_card_before_and_after_target_preserving_other_accounts() {
+        let ids: Vec<String> = ["a", "b", "disabled", "c", "d"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+
+        // Move "d" before "b" -> ["a", "d", "b", "disabled", "c"]
+        assert_eq!(
+            reorder_relative_to_target(&ids, "d", "b", false).unwrap(),
+            vec!["a", "d", "b", "disabled", "c"]
+        );
+
+        // Move "a" after "c" -> ["b", "disabled", "c", "a", "d"]
+        assert_eq!(
+            reorder_relative_to_target(&ids, "a", "c", true).unwrap(),
+            vec!["b", "disabled", "c", "a", "d"]
+        );
+
+        // Moving onto self or to same effective slot is a no-op
+        assert_eq!(reorder_relative_to_target(&ids, "b", "b", false), None);
+        assert_eq!(reorder_relative_to_target(&ids, "a", "b", false), None);
+    }
 }
