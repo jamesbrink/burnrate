@@ -4,6 +4,7 @@
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
     flake-parts.url = "github:hercules-ci/flake-parts";
+    crane.url = "github:ipetkov/crane";
 
     devshell.url = "github:numtide/devshell";
     devshell.inputs.nixpkgs.follows = "nixpkgs";
@@ -116,43 +117,55 @@
             program = "${pkgs.writeShellScriptBin name command}/bin/${name}";
             meta.description = description;
           };
+          craneLib = inputs.crane.mkLib pkgs;
+
+          commonArgs = {
+            pname = cargoPackage.name;
+            inherit (cargoPackage) version;
+            src = source;
+            strictDeps = true;
+
+            nativeBuildInputs = lib.optionals pkgs.stdenv.isLinux [
+              pkgs.pkg-config
+              pkgs.makeWrapper
+            ];
+
+            buildInputs = linuxGuiInputs;
+          }
+          // lib.optionalAttrs pkgs.stdenv.isDarwin {
+            CARGO_TARGET_AARCH64_APPLE_DARWIN_LINKER = "${pkgs.stdenv.cc}/bin/cc";
+            CARGO_TARGET_X86_64_APPLE_DARWIN_LINKER = "${pkgs.stdenv.cc}/bin/cc";
+          };
+
+          # Cache all 300+ Cargo dependencies as a separate Nix derivation keyed
+          # only on Cargo.toml/Cargo.lock so `src/` edits skip dependency rebuilds.
+          cargoArtifacts = craneLib.buildDepsOnly commonArgs;
         in
         {
           _module.args.pkgs = pkgs;
 
           packages = rec {
-            burnrate = pkgs.rustPlatform.buildRustPackage {
-              pname = cargoPackage.name;
-              inherit (cargoPackage) version;
+            burnrate = craneLib.buildPackage (
+              commonArgs
+              // {
+                inherit cargoArtifacts;
+                # Full Rust test suites already run in CI `check`, `macos`, and `coverage`.
+                doCheck = false;
 
-              src = source;
-              cargoLock.lockFile = ./Cargo.lock;
+                postFixup = lib.optionalString pkgs.stdenv.isLinux ''
+                  wrapProgram "$out/bin/burnrate" \
+                    --prefix LD_LIBRARY_PATH : "${lib.makeLibraryPath linuxGuiInputs}"
+                '';
 
-              env = lib.optionalAttrs pkgs.stdenv.isDarwin {
-                CARGO_TARGET_AARCH64_APPLE_DARWIN_LINKER = "${pkgs.stdenv.cc}/bin/cc";
-                CARGO_TARGET_X86_64_APPLE_DARWIN_LINKER = "${pkgs.stdenv.cc}/bin/cc";
-              };
-
-              nativeBuildInputs = lib.optionals pkgs.stdenv.isLinux [
-                pkgs.pkg-config
-                pkgs.makeWrapper
-              ];
-
-              buildInputs = linuxGuiInputs;
-
-              postFixup = lib.optionalString pkgs.stdenv.isLinux ''
-                wrapProgram "$out/bin/burnrate" \
-                  --prefix LD_LIBRARY_PATH : "${lib.makeLibraryPath linuxGuiInputs}"
-              '';
-
-              meta = {
-                inherit (cargoPackage) description homepage;
-                changelog = "${cargoPackage.repository}/releases";
-                inherit license;
-                mainProgram = cargoPackage.name;
-                platforms = lib.platforms.linux ++ lib.platforms.darwin;
-              };
-            };
+                meta = {
+                  inherit (cargoPackage) description homepage;
+                  changelog = "${cargoPackage.repository}/releases";
+                  inherit license;
+                  mainProgram = cargoPackage.name;
+                  platforms = lib.platforms.linux ++ lib.platforms.darwin;
+                };
+              }
+            );
 
             default = burnrate;
           };

@@ -7,6 +7,10 @@ on:
     branches: [main]
   workflow_dispatch:
 
+concurrency:
+  group: nightly-macos
+  cancel-in-progress: true
+
 permissions:
   contents: write
 
@@ -17,12 +21,16 @@ jobs:
     env:
       TARGET_SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ env.TARGET_SHA }}
       - uses: dtolnay/rust-toolchain@stable
-      - name: Install universal macOS Rust targets
-        run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: universal-release
+          cache-on-failure: true
       - name: Import Developer ID certificate
         env:
           APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}

@@ -847,3 +847,154 @@ fn gc_orphaned_cli_dirs(config: &AppConfig) {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use tempfile::tempdir;
+
+    use super::*;
+    use crate::models::{SnapshotStatus, UsageBucketSnapshot};
+
+    fn test_state() -> (tempfile::TempDir, Arc<AppState>) {
+        let dir = tempdir().unwrap();
+        let store = ConfigStore::open_at(
+            dir.path().join("burnrate.sqlite"),
+            dir.path().join("accounts.json"),
+        )
+        .unwrap();
+        let config = store.load_config().unwrap();
+        let state = Arc::new(AppState {
+            config_store: Arc::new(store),
+            config: Mutex::new(config),
+            provider_client: ProviderClient::new(),
+            login_manager: LoginManager::new(),
+            local_usage: tokio::sync::Mutex::new(None),
+            notifier: Mutex::new(NotificationEvaluator::new()),
+            notifications_dispatch_enabled: AtomicBool::new(false),
+        });
+        (dir, state)
+    }
+
+    fn base_input(provider: ProviderKind, label: &str) -> AccountInput {
+        AccountInput {
+            id: None,
+            provider,
+            label: label.to_string(),
+            enabled: true,
+            endpoint_override: None,
+            secret_storage: SecretStorageMode::Plaintext,
+            secret: None,
+            aws_profile: None,
+            aws_region: None,
+            aws_monthly_budget_usd: None,
+            monthly_budget_usd: None,
+            aws_categories: Vec::new(),
+            copilot_plan: None,
+            copilot_custom_limit: None,
+            refresh_policy: RefreshPolicy::Inherit,
+            notifications: AccountNotificationConfig::default(),
+        }
+    }
+
+    #[test]
+    fn rejects_manual_secret_for_nous_accounts() {
+        let (_dir, state) = test_state();
+        let mut input = base_input(ProviderKind::Nous, "Nous");
+        input.secret = Some("secret-token".to_string());
+        let err = state.save_account(input).unwrap_err();
+        assert!(err.to_string().contains("Hermes"));
+    }
+
+    #[test]
+    fn account_crud_reorder_toggle_and_settings_persist() {
+        let (_dir, state) = test_state();
+        let mut aws1 = base_input(ProviderKind::Aws, "AWS Prod");
+        aws1.aws_profile = Some("prod".to_string());
+        let views = state.save_account(aws1).unwrap();
+        assert_eq!(views.len(), 1);
+        let id1 = views[0].id.clone();
+
+        let mut aws2 = base_input(ProviderKind::Aws, "AWS Dev");
+        aws2.aws_profile = Some("dev".to_string());
+        let views = state.save_account(aws2).unwrap();
+        assert_eq!(views.len(), 2);
+        let id2 = views[1].id.clone();
+
+        let reordered = state.reorder_accounts(&[id2.clone(), id1.clone()]).unwrap();
+        assert_eq!(reordered[0].id, id2);
+        assert_eq!(reordered[1].id, id1);
+
+        let toggled = state.toggle_account(&id1, false).unwrap();
+        assert!(!toggled.iter().find(|a| a.id == id1).unwrap().enabled);
+
+        let mut settings = state.settings();
+        settings.default_refresh_secs = 600;
+        let saved = state.save_settings(settings).unwrap();
+        assert_eq!(saved.default_refresh_secs, 600);
+        assert_eq!(state.settings().default_refresh_secs, 600);
+    }
+
+    #[test]
+    fn aws_budget_edit_patches_cached_snapshot_without_invalidating_while_profile_edit_invalidates()
+    {
+        let (_dir, state) = test_state();
+        let mut aws = base_input(ProviderKind::Aws, "AWS Prod");
+        aws.aws_profile = Some("prod".to_string());
+        aws.aws_region = Some("us-east-1".to_string());
+        aws.aws_monthly_budget_usd = Some(100.0);
+        let views = state.save_account(aws.clone()).unwrap();
+        let id = views[0].id.clone();
+
+        let snap = UsageSnapshot {
+            account_id: id.clone(),
+            provider: ProviderKind::Aws,
+            label: "AWS Prod".to_string(),
+            status: SnapshotStatus::Warning,
+            email: None,
+            subscription: None,
+            usage_buckets: vec![UsageBucketSnapshot {
+                id: "aws-mtd".to_string(),
+                label: "Month-to-date".to_string(),
+                window: Some("month-to-date".to_string()),
+                used: 85.0,
+                limit: Some(100.0),
+                remaining: Some(15.0),
+                unit: "USD".to_string(),
+                reset_at: None,
+                status: SnapshotStatus::Warning,
+            }],
+            quota: None,
+            message: None,
+            fetched_at: Utc::now(),
+        };
+        state
+            .config_store
+            .save_cached_snapshot(&id, &snap, 1_000, 1_000)
+            .unwrap();
+
+        // Editing budget & label patches cached snapshot in-place at $0.00 API cost.
+        aws.id = Some(id.clone());
+        aws.label = "AWS Production".to_string();
+        aws.aws_monthly_budget_usd = Some(250.0);
+        state.save_account(aws.clone()).unwrap();
+        let patched = state
+            .config_store
+            .load_cached_snapshot(&id)
+            .unwrap()
+            .expect("cache preserved on budget edit");
+        assert_eq!(patched.snapshot.label, "AWS Production");
+        assert_eq!(patched.snapshot.usage_buckets[0].limit, Some(250.0));
+        assert_eq!(patched.snapshot.usage_buckets[0].remaining, Some(165.0));
+
+        // Changing AWS profile invalidates the cached snapshot cleanly.
+        aws.aws_profile = Some("staging".to_string());
+        state.save_account(aws).unwrap();
+        assert!(
+            state
+                .config_store
+                .load_cached_snapshot(&id)
+                .unwrap()
+                .is_none()
+        );
+    }
+}

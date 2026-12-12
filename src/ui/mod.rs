@@ -4,8 +4,6 @@
 mod account_detail_view;
 mod accounts_view;
 mod dashboard;
-#[cfg(debug_assertions)]
-pub(crate) mod demo_capture;
 mod format;
 mod hud;
 mod insights_view;

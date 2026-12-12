@@ -16,14 +16,6 @@ pub(crate) fn run(args: &[String]) -> i32 {
         Some("snapshot") => snapshot(),
         Some("insights") => local_insights(),
         Some("aws-budget") => aws_budget(),
-        #[cfg(debug_assertions)]
-        Some("capture-demo") => {
-            let out_dir = args
-                .get(1)
-                .map(std::path::PathBuf::from)
-                .unwrap_or_else(|| std::path::PathBuf::from("website/public/screenshots"));
-            crate::ui::demo_capture::run(out_dir)
-        }
         _ => {
             eprintln!("usage: burnrate debug <env|detect|load|snapshot|insights|aws-budget>");
             eprintln!(
