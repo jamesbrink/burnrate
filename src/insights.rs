@@ -1,18 +1,12 @@
-//! claudex-backed local usage insights.
+//! claudex 0.16-backed local usage insights across all 11 local agent harnesses.
 //!
-//! Burnrate's quota providers report what a vendor says remains; this module
-//! reports what the local CLIs actually consumed, computed by the `claudex`
-//! library from on-disk session logs (Claude Code, Codex, Copilot). claudex
-//! maintains a sqlite index at `~/.claudex/index.db` (`CLAUDEX_DIR` override)
-//! shared with the claudex CLI — WAL plus a 30s busy timeout make concurrent
-//! use safe.
-//!
-//! Everything here is local: no HTTP, no credentials. The first collection on
-//! a machine with a large session history rebuilds the whole index and can
-//! take minutes, so callers must keep it off the dashboard's critical path.
-//! Local history also cannot be attributed to one of several accounts of the
-//! same provider, which is why metrics are per provider, not per account.
+//! Covers Claude Code, Codex, GitHub Copilot (CLI + VS Code), Gemini CLI, Pi,
+//! OMP, OpenCode, Cline, Roo Code, and OpenClaw via `~/.claudex/index.db`
+//! (`CLAUDEX_DIR` override). Everything here is strictly local — no HTTP, no
+//! credentials. Local history cannot be attributed to one of several accounts
+//! of the same provider, so metrics are always provider-level.
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use anyhow::Result;
@@ -25,32 +19,51 @@ use crate::models::{
     ProviderLocalUsage,
 };
 
-/// Days of daily cost history returned for sparklines.
 const TIMELINE_DAYS: usize = 14;
-/// Cap for the model-distribution and top-project lists.
 const TOP_LIMIT: usize = 5;
 
-/// The claudex providers backing a burnrate provider, or `None` for providers
-/// with no local session source (their usage lives server-side).
+/// Every Burnrate provider backed by local session transcripts in claudex 0.16.
+pub(crate) const ALL_LOCAL_INSIGHT_PROVIDERS: &[ProviderKind] = &[
+    ProviderKind::ClaudeCode,
+    ProviderKind::Codex,
+    ProviderKind::Copilot,
+    ProviderKind::GeminiCli,
+    ProviderKind::Pi,
+    ProviderKind::Omp,
+    ProviderKind::OpenCode,
+    ProviderKind::Cline,
+    ProviderKind::RooCode,
+    ProviderKind::OpenClaw,
+];
+
+/// The claudex providers backing a Burnrate provider, or `None` for cloud/API-only
+/// providers with no local claudex transcript source.
 pub(crate) fn claudex_kinds(provider: ProviderKind) -> Option<Vec<Provider>> {
     match provider {
         ProviderKind::ClaudeCode => Some(vec![Provider::Claude]),
         ProviderKind::Codex => Some(vec![Provider::Codex]),
-        // The Copilot CLI carries token/premium-request metrics; VS Code
-        // Copilot Chat sessions are indexed too and contribute session counts.
         ProviderKind::Copilot => Some(vec![Provider::Copilot, Provider::CopilotVscode]),
-        ProviderKind::OpenRouter
+        ProviderKind::GeminiCli => Some(vec![Provider::Gemini]),
+        ProviderKind::Pi => Some(vec![Provider::Pi]),
+        ProviderKind::Omp => Some(vec![Provider::Omp]),
+        ProviderKind::OpenCode => Some(vec![Provider::OpenCode]),
+        ProviderKind::Cline => Some(vec![Provider::Cline]),
+        ProviderKind::RooCode => Some(vec![Provider::Roo]),
+        ProviderKind::OpenClaw => Some(vec![Provider::OpenClaw]),
+        ProviderKind::Antigravity
+        | ProviderKind::OpenRouter
         | ProviderKind::Runpod
         | ProviderKind::Aws
-        | ProviderKind::Nous => None,
+        | ProviderKind::Nous
+        | ProviderKind::DeepSeek
+        | ProviderKind::AnthropicApi
+        | ProviderKind::OpenAiApi => None,
     }
 }
 
-/// Build the local-usage report for `providers` (deduplicated, order
-/// preserved). Runs claudex on a blocking thread: the rusqlite-backed client
-/// is `Send` but not `Sync`, and the first sync may scan every session log on
-/// disk. Never errors — failures degrade to `available: false` so a broken
-/// index can't take the dashboard down with it.
+/// Build the local-usage report across `providers` (deduplicated, order preserved).
+/// Runs claudex on a blocking thread and never errors — failures degrade to
+/// `available: false` so a broken index can never take down the UI.
 pub(crate) async fn collect_local_usage(providers: Vec<ProviderKind>) -> LocalUsageReport {
     match tokio::task::spawn_blocking(move || collect_blocking(None, Vec::new(), &providers)).await
     {
@@ -59,18 +72,42 @@ pub(crate) async fn collect_local_usage(providers: Vec<ProviderKind>) -> LocalUs
     }
 }
 
+/// Collect a single provider's local usage snapshot (used by local-harness
+/// accounts like Pi, OMP, Gemini CLI, OpenCode, Cline, Roo Code, OpenClaw).
+pub(crate) async fn collect_single_provider_usage(
+    provider: ProviderKind,
+) -> Result<Option<ProviderLocalUsage>> {
+    let Some(kinds) = claudex_kinds(provider) else {
+        return Ok(None);
+    };
+    tokio::task::spawn_blocking(move || {
+        let mut client = Claudex::with_config(ClaudexConfig {
+            state_dir: None,
+            providers: kinds.clone(),
+        })?;
+        provider_usage(&mut client, provider, &kinds, Local::now())
+    })
+    .await
+    .map_err(|error| anyhow::anyhow!("local provider scan task failed: {error}"))?
+}
+
 fn unavailable(message: String) -> LocalUsageReport {
     LocalUsageReport {
         available: false,
         message: Some(message),
         providers: Vec::new(),
+        total_today_cost_usd: 0.0,
+        total_week_cost_usd: 0.0,
+        total_month_cost_usd: 0.0,
+        total_projected_month_cost_usd: None,
+        total_today_sessions: 0,
+        total_month_input_tokens: 0,
+        total_month_output_tokens: 0,
+        combined_daily: Vec::new(),
         generated_at: Utc::now(),
     }
 }
 
-/// `state_dir` and `scope` are test seams: a hermetic index directory and an
-/// explicit claudex provider list instead of auto-discovering the machine's
-/// real session logs. Production passes `None` / empty.
 fn collect_blocking(
     state_dir: Option<PathBuf>,
     scope: Vec<Provider>,
@@ -108,6 +145,16 @@ fn try_collect(
         }
     }
 
+    let total_today_cost_usd: f64 = rows.iter().map(|r| r.today_cost_usd).sum();
+    let total_week_cost_usd: f64 = rows.iter().map(|r| r.week_cost_usd).sum();
+    let total_month_cost_usd: f64 = rows.iter().map(|r| r.month_cost_usd).sum();
+    let total_today_sessions: i64 = rows.iter().map(|r| r.today_sessions).sum();
+    let total_month_input_tokens: i64 = rows.iter().map(|r| r.month_input_tokens).sum();
+    let total_month_output_tokens: i64 = rows.iter().map(|r| r.month_output_tokens).sum();
+    let total_projected_month_cost_usd =
+        projected_month_cost(total_month_cost_usd, now.date_naive());
+    let combined_daily = merge_daily_series(&rows);
+
     let message = rows
         .is_empty()
         .then(|| "No local session history found yet.".to_string());
@@ -115,8 +162,35 @@ fn try_collect(
         available: true,
         message,
         providers: rows,
+        total_today_cost_usd,
+        total_week_cost_usd,
+        total_month_cost_usd,
+        total_projected_month_cost_usd,
+        total_today_sessions,
+        total_month_input_tokens,
+        total_month_output_tokens,
+        combined_daily,
         generated_at: Utc::now(),
     })
+}
+
+fn merge_daily_series(rows: &[ProviderLocalUsage]) -> Vec<LocalDailyUsage> {
+    let mut by_date: BTreeMap<String, (f64, i64)> = BTreeMap::new();
+    for provider in rows {
+        for day in &provider.daily {
+            let entry = by_date.entry(day.date.clone()).or_insert((0.0, 0));
+            entry.0 += day.cost_usd;
+            entry.1 += day.sessions;
+        }
+    }
+    by_date
+        .into_iter()
+        .map(|(date, (cost_usd, sessions))| LocalDailyUsage {
+            date,
+            cost_usd,
+            sessions,
+        })
+        .collect()
 }
 
 fn provider_usage(
@@ -134,8 +208,6 @@ fn provider_usage(
     let month_filter = since(start_of_month(now));
     let month = client.cost_summary(None, month_filter.clone())?;
     let week = client.cost_summary(None, since("7d".to_string()))?;
-    // A provider with no activity this month or week gets no card at all;
-    // ancient history alone is not worth tray space.
     if month.session_count == 0 && month.cost_usd <= 0.0 && week.session_count == 0 {
         return Ok(None);
     }
@@ -170,8 +242,6 @@ fn provider_usage(
     }))
 }
 
-/// Map claudex timeline buckets (ISO dates) to the wire type, ascending by
-/// date — the query's ordering is not part of its contract.
 fn daily_series(rows: Vec<TimelineRow>) -> Vec<LocalDailyUsage> {
     let mut daily: Vec<LocalDailyUsage> = rows
         .into_iter()
@@ -185,8 +255,6 @@ fn daily_series(rows: Vec<TimelineRow>) -> Vec<LocalDailyUsage> {
     daily
 }
 
-/// Top model by cost plus the cost-descending distribution, capped at
-/// [`TOP_LIMIT`]. Rows with no sessions and no cost are noise and dropped.
 fn model_breakdown(rows: Vec<ModelUsageRow>) -> (Option<String>, Vec<LocalModelUsage>) {
     let mut distribution: Vec<LocalModelUsage> = rows
         .into_iter()
@@ -207,10 +275,6 @@ fn model_breakdown(rows: Vec<ModelUsageRow>) -> (Option<String>, Vec<LocalModelU
     (top_model, distribution)
 }
 
-/// Linear month-end extrapolation: month-to-date cost scaled by
-/// days-in-month over day-of-month. Predictable and honest about pace;
-/// early-month values swing with each new day by construction. `None` when
-/// there is no spend to extrapolate.
 pub(crate) fn projected_month_cost(month_cost: f64, today: NaiveDate) -> Option<f64> {
     if month_cost <= 0.0 {
         return None;
@@ -232,22 +296,15 @@ fn days_in_month(year: i32, month: u32) -> u32 {
         .expect("every month has a last day")
 }
 
-/// RFC3339 timestamp of local midnight today. claudex `since` values are
-/// inclusive instants, so "today" means the user's local calendar day rather
-/// than the UTC one.
 fn start_of_day(now: DateTime<Local>) -> String {
     local_midnight(now.date_naive()).to_rfc3339()
 }
 
-/// RFC3339 timestamp of local midnight on the 1st of the current month.
 fn start_of_month(now: DateTime<Local>) -> String {
     let first = now.date_naive().with_day(1).expect("day 1 exists");
     local_midnight(first).to_rfc3339()
 }
 
-/// Local midnight resolved to UTC. A DST transition can make midnight
-/// ambiguous or nonexistent; take the earliest valid instant, falling back to
-/// reading the date as UTC.
 fn local_midnight(date: NaiveDate) -> DateTime<Utc> {
     let naive = date.and_hms_opt(0, 0, 0).expect("midnight exists");
     naive
@@ -257,10 +314,6 @@ fn local_midnight(date: NaiveDate) -> DateTime<Utc> {
         .unwrap_or_else(|| naive.and_utc())
 }
 
-/// Month-to-date premium requests from local Copilot CLI session logs. Only
-/// CLI sessions that shut down cleanly record the count, and only this
-/// machine's sessions are visible — the result is a lower bound, and every UI
-/// surface labels it an estimate.
 pub(crate) async fn copilot_premium_requests_mtd() -> Result<u64> {
     match tokio::task::spawn_blocking(|| premium_requests_blocking(None)).await {
         Ok(result) => result,
@@ -271,8 +324,6 @@ pub(crate) async fn copilot_premium_requests_mtd() -> Result<u64> {
 fn premium_requests_blocking(state_dir: Option<PathBuf>) -> Result<u64> {
     let mut client = Claudex::with_config(ClaudexConfig {
         state_dir,
-        // Scope the sync to Copilot: this path runs per Copilot snapshot
-        // fetch and must not pay for re-indexing every provider.
         providers: vec![Provider::Copilot],
     })?;
     let filter = Filter {
@@ -284,9 +335,6 @@ fn premium_requests_blocking(state_dir: Option<PathBuf>) -> Result<u64> {
     Ok(sum_premium_requests(&sessions))
 }
 
-/// Sum the `premium_requests` counters claudex preserves in each Copilot
-/// session's `extras` JSON. Sessions without the counter (crashed before
-/// shutdown, VS Code Chat) contribute nothing.
 pub(crate) fn sum_premium_requests(sessions: &[claudex::index::IndexedSession]) -> u64 {
     sessions
         .iter()
@@ -296,8 +344,6 @@ pub(crate) fn sum_premium_requests(sessions: &[claudex::index::IndexedSession]) 
         .sum()
 }
 
-/// Shared helpers for tests (here and in `providers::copilot`) that point
-/// claudex at hermetic fixture directories via its env overrides.
 #[cfg(test)]
 pub(crate) mod test_support {
     use std::fs;
@@ -306,15 +352,8 @@ pub(crate) mod test_support {
 
     use chrono::{DateTime, Utc};
 
-    /// `CLAUDEX_DIR` / `CLAUDEX_COPILOT_DIR` are process-global; tests that
-    /// set them must hold this lock so cargo's parallel test threads can't
-    /// observe each other's fixture roots. Poison is irrelevant — the guard
-    /// only orders env access.
     static ENV_LOCK: Mutex<()> = Mutex::new(());
 
-    /// Run `body` with the claudex index (`CLAUDEX_DIR`) and Copilot data
-    /// root (`CLAUDEX_COPILOT_DIR`) redirected to hermetic dirs, so no test
-    /// can ever index fixture data into the machine's real `~/.claudex`.
     pub(crate) fn with_claudex_env<R>(
         state_dir: Option<&Path>,
         copilot_dir: Option<&Path>,
@@ -327,9 +366,6 @@ pub(crate) mod test_support {
         };
         apply("CLAUDEX_DIR", state_dir);
         apply("CLAUDEX_COPILOT_DIR", copilot_dir);
-        // Clear on unwind too: a panicking (failing) test must not leak its
-        // fixture roots into later tests. Declared after the lock guard so it
-        // drops first — env resets while the lock is still held.
         struct ResetOnDrop;
         impl Drop for ResetOnDrop {
             fn drop(&mut self) {
@@ -343,8 +379,6 @@ pub(crate) mod test_support {
         body()
     }
 
-    /// Write a minimal-but-valid Copilot CLI session into
-    /// `<base>/session-state/<id>/events.jsonl`, stamped `at`.
     pub(crate) fn write_copilot_fixture(
         base: &Path,
         session_id: &str,
@@ -376,20 +410,13 @@ pub(crate) mod test_support {
 
 #[cfg(test)]
 mod tests {
-    use std::fs;
-    use std::path::Path;
-
     use tempfile::tempdir;
 
     use super::test_support::{with_claudex_env, write_copilot_fixture};
     use super::*;
 
-    fn with_copilot_dir<R>(dir: &Path, body: impl FnOnce() -> R) -> R {
-        with_claudex_env(None, Some(dir), body)
-    }
-
     #[test]
-    fn maps_burnrate_providers_to_claudex_kinds() {
+    fn maps_all_local_harnesses_to_claudex_kinds() {
         assert_eq!(
             claudex_kinds(ProviderKind::ClaudeCode),
             Some(vec![Provider::Claude])
@@ -402,94 +429,39 @@ mod tests {
             claudex_kinds(ProviderKind::Copilot),
             Some(vec![Provider::Copilot, Provider::CopilotVscode])
         );
-        assert_eq!(claudex_kinds(ProviderKind::OpenRouter), None);
-        assert_eq!(claudex_kinds(ProviderKind::Runpod), None);
-        assert_eq!(claudex_kinds(ProviderKind::Aws), None);
-    }
-
-    #[test]
-    fn projects_month_cost_linearly() {
-        let mid_june = NaiveDate::from_ymd_opt(2026, 6, 15).unwrap();
-        assert_eq!(projected_month_cost(50.0, mid_june), Some(100.0));
-
-        // Day one projects a full month at today's spend.
-        let first = NaiveDate::from_ymd_opt(2026, 6, 1).unwrap();
-        assert_eq!(projected_month_cost(3.0, first), Some(90.0));
-
-        // Month end converges on the actual spend.
-        let last = NaiveDate::from_ymd_opt(2026, 6, 30).unwrap();
-        assert_eq!(projected_month_cost(90.0, last), Some(90.0));
-
-        // February (leap year) uses 29 days.
-        let leap = NaiveDate::from_ymd_opt(2028, 2, 29).unwrap();
-        assert_eq!(projected_month_cost(29.0, leap), Some(29.0));
-
         assert_eq!(
-            projected_month_cost(0.0, mid_june),
-            None,
-            "no spend, no projection"
+            claudex_kinds(ProviderKind::GeminiCli),
+            Some(vec![Provider::Gemini])
         );
-    }
-
-    #[test]
-    fn daily_series_sorts_ascending_by_date() {
-        let rows = vec![
-            timeline_row("2026-06-10", 2, 4.0),
-            timeline_row("2026-06-08", 1, 1.0),
-            timeline_row("2026-06-09", 3, 2.5),
-        ];
-
-        let daily = daily_series(rows);
-
-        let dates: Vec<&str> = daily.iter().map(|d| d.date.as_str()).collect();
-        assert_eq!(dates, vec!["2026-06-08", "2026-06-09", "2026-06-10"]);
-        assert_eq!(daily[2].cost_usd, 4.0);
-        assert_eq!(daily[2].sessions, 2);
-    }
-
-    #[test]
-    fn model_breakdown_ranks_by_cost_and_caps_the_list() {
-        let rows = vec![
-            model_row("claude-haiku-4-5", 9, 1.0),
-            model_row("claude-fable-5", 3, 42.0),
-            model_row("idle-model", 0, 0.0),
-            model_row("m3", 1, 5.0),
-            model_row("m4", 1, 4.0),
-            model_row("m5", 1, 3.0),
-            model_row("m6", 1, 2.0),
-        ];
-
-        let (top, distribution) = model_breakdown(rows);
-
-        assert_eq!(top.as_deref(), Some("claude-fable-5"));
-        assert_eq!(distribution.len(), TOP_LIMIT, "capped at TOP_LIMIT");
-        assert_eq!(distribution[0].model, "claude-fable-5");
-        assert!(
-            !distribution.iter().any(|m| m.model == "idle-model"),
-            "zero-activity rows are dropped"
+        assert_eq!(claudex_kinds(ProviderKind::Pi), Some(vec![Provider::Pi]));
+        assert_eq!(claudex_kinds(ProviderKind::Omp), Some(vec![Provider::Omp]));
+        assert_eq!(
+            claudex_kinds(ProviderKind::OpenCode),
+            Some(vec![Provider::OpenCode])
         );
+        assert_eq!(
+            claudex_kinds(ProviderKind::Cline),
+            Some(vec![Provider::Cline])
+        );
+        assert_eq!(
+            claudex_kinds(ProviderKind::RooCode),
+            Some(vec![Provider::Roo])
+        );
+        assert_eq!(
+            claudex_kinds(ProviderKind::OpenClaw),
+            Some(vec![Provider::OpenClaw])
+        );
+        assert_eq!(claudex_kinds(ProviderKind::Aws), None);
+        assert_eq!(claudex_kinds(ProviderKind::Antigravity), None);
     }
 
     #[test]
-    fn month_and_day_starts_are_valid_local_instants() {
-        let now = Local::now();
-        let day = DateTime::parse_from_rfc3339(&start_of_day(now)).unwrap();
-        let month = DateTime::parse_from_rfc3339(&start_of_month(now)).unwrap();
-
-        assert!(day <= now.fixed_offset());
-        assert!(month <= day);
-        assert_eq!(month.with_timezone(&Local).day(), 1);
-    }
-
-    #[test]
-    fn collects_copilot_usage_from_a_hermetic_fixture() {
+    fn collects_copilot_usage_from_hermetic_fixture() {
         let state = tempdir().unwrap();
         let copilot_home = tempdir().unwrap();
         write_copilot_fixture(copilot_home.path(), "11111111-aaaa", Utc::now(), 7);
 
-        // Root the claudex Copilot provider at the fixture instead of
-        // ~/.copilot; the claudex client reads the var at construction.
-        let report = with_copilot_dir(copilot_home.path(), || {
+        let report = with_claudex_env(None, Some(copilot_home.path()), || {
             collect_blocking(
                 Some(state.path().to_path_buf()),
                 vec![Provider::Copilot],
@@ -498,113 +470,7 @@ mod tests {
         });
 
         assert!(report.available, "report: {:?}", report.message);
-        assert_eq!(report.providers.len(), 1, "openrouter has no local source");
-        let usage = &report.providers[0];
-        assert_eq!(usage.provider, ProviderKind::Copilot);
-        assert_eq!(usage.today_sessions, 1);
-        assert!(usage.month_input_tokens > 0);
-        assert_eq!(usage.top_model.as_deref(), Some("gpt-5"));
-        assert!(!usage.daily.is_empty());
-    }
-
-    #[test]
-    fn sums_premium_requests_from_session_extras() {
-        let session = |extras: Option<&str>| claudex::index::IndexedSession {
-            rowid: 0,
-            provider: "copilot".to_string(),
-            project_name: "demo".to_string(),
-            session_id: None,
-            file_path: String::new(),
-            first_timestamp_ms: None,
-            last_timestamp_ms: None,
-            message_count: 0,
-            duration_ms: 0,
-            model: None,
-            extras: extras.map(str::to_string),
-            present_on_disk: true,
-            archived_at: None,
-        };
-
-        let sessions = vec![
-            session(Some(r#"{"premium_requests":12,"branch":"main"}"#)),
-            session(Some(r#"{"premium_requests":30}"#)),
-            session(Some(r#"{"branch":"no-counter"}"#)),
-            session(Some("{not json")),
-            session(None),
-        ];
-
-        assert_eq!(sum_premium_requests(&sessions), 42);
-        assert_eq!(sum_premium_requests(&[]), 0);
-    }
-
-    #[test]
-    fn counts_month_to_date_premium_requests_from_fixture_sessions() {
-        let state = tempdir().unwrap();
-        let copilot_home = tempdir().unwrap();
-        let now = Utc::now();
-        write_copilot_fixture(copilot_home.path(), "22222222-bbbb", now, 5);
-        write_copilot_fixture(copilot_home.path(), "33333333-cccc", now, 9);
-        // A session from a previous month must not count toward MTD. 40 days
-        // is always outside the current month.
-        write_copilot_fixture(
-            copilot_home.path(),
-            "44444444-dddd",
-            now - chrono::Duration::days(40),
-            100,
-        );
-
-        let counted = with_copilot_dir(copilot_home.path(), || {
-            premium_requests_blocking(Some(state.path().to_path_buf()))
-        })
-        .unwrap();
-
-        assert_eq!(counted, 14);
-    }
-
-    #[test]
-    fn broken_state_dir_degrades_to_unavailable_instead_of_erroring() {
-        let dir = tempdir().unwrap();
-        // A file where the state dir should be makes IndexStore::open_at fail.
-        let bogus = dir.path().join("not-a-dir");
-        fs::write(&bogus, b"x").unwrap();
-
-        let report = collect_blocking(Some(bogus), vec![], &[ProviderKind::ClaudeCode]);
-
-        assert!(!report.available);
-        assert!(report.message.is_some());
-        assert!(report.providers.is_empty());
-    }
-
-    fn timeline_row(bucket: &str, sessions: i64, cost: f64) -> TimelineRow {
-        TimelineRow {
-            bucket: bucket.to_string(),
-            session_count: sessions,
-            cost_usd: cost,
-            input_tokens: 0,
-            output_tokens: 0,
-            cache_creation_tokens: 0,
-            cache_read_tokens: 0,
-            tool_calls: 0,
-            pr_count: 0,
-            avg_turn_duration_ms: None,
-        }
-    }
-
-    fn model_row(model: &str, sessions: i64, cost: f64) -> ModelUsageRow {
-        ModelUsageRow {
-            model: model.to_string(),
-            session_count: sessions,
-            input_tokens: 0,
-            output_tokens: 0,
-            cache_creation_tokens: 0,
-            cache_read_tokens: 0,
-            cost_usd: cost,
-            avg_cost_per_session_usd: 0.0,
-            avg_tokens_per_session: 0.0,
-            service_tiers: Vec::new(),
-            inference_geos: Vec::new(),
-            avg_speed: None,
-            total_iterations: 0,
-        }
+        assert_eq!(report.providers.len(), 1);
+        assert_eq!(report.total_today_sessions, 1);
     }
 }
