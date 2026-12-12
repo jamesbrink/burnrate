@@ -164,7 +164,10 @@ pub(crate) fn render_settings(
                         && ui
                             .checkbox(
                                 &mut draft.hide_from_dock,
-                                "Hide from Dock when Dashboard window is closed (menu-bar mode)",
+                                "Hide Dock icon (run in menu bar only)",
+                            )
+                            .on_hover_text(
+                                "Removes Burnrate from the macOS Dock and Cmd+Tab switcher while keeping the menu-bar icon active.",
                             )
                             .changed()
                     {

@@ -99,6 +99,7 @@ pub(crate) struct BurnrateApp {
     // Navigation & window state
     active_tab: NavTab,
     main_visible: bool,
+    main_focus_frames: u8,
     hud_open: bool,
     hud_had_focus: bool,
     hud_window_configured: bool,
@@ -182,17 +183,17 @@ impl BurnrateApp {
 
         // Only stay hidden at launch if the system tray icon actually installed.
         let start_hidden = requested_start_hidden && tray_handle.is_some();
+        let hide_dock = initial.settings.hide_from_dock && tray_handle.is_some();
+        tray::apply_activation_policy(hide_dock);
+        if !hide_dock {
+            tray::set_dock_icon_if_unbundled();
+        }
         if start_hidden {
-            tray::apply_activation_policy(initial.settings.hide_from_dock);
             cc.egui_ctx
                 .send_viewport_cmd(ViewportCommand::Visible(false));
-        } else {
-            tray::apply_activation_policy(false);
-            tray::set_dock_icon_if_unbundled();
-            if requested_start_hidden {
-                cc.egui_ctx
-                    .send_viewport_cmd(ViewportCommand::Visible(true));
-            }
+        } else if requested_start_hidden {
+            cc.egui_ctx
+                .send_viewport_cmd(ViewportCommand::Visible(true));
         }
 
         let mut app = Self {
@@ -218,6 +219,7 @@ impl BurnrateApp {
             fetching_accounts: HashSet::new(),
             active_tab: NavTab::Dashboard,
             main_visible: !start_hidden,
+            main_focus_frames: 0,
             hud_open: false,
             hud_had_focus: false,
             hud_window_configured: false,
@@ -375,10 +377,6 @@ impl BurnrateApp {
                     self.editor_focus_frames = 0;
                     self.editor_activate_app = false;
                     self.dialog_needs_close_pass = true;
-                    if !self.main_visible && self.login_ui.is_none() && self.settings.hide_from_dock
-                    {
-                        tray::apply_activation_policy(true);
-                    }
                     ctx.request_repaint();
                 }
                 self.trigger_dashboard_refresh(FetchMode::Scheduled);
@@ -407,8 +405,10 @@ impl BurnrateApp {
                     );
                     tray.update_summary(&summary);
                 }
-                if !self.main_visible {
-                    tray::apply_activation_policy(self.settings.hide_from_dock);
+                let hide_dock = self.settings.hide_from_dock && self.tray_handle.is_some();
+                tray::apply_activation_policy(hide_dock);
+                if !hide_dock {
+                    tray::set_dock_icon_if_unbundled();
                 }
                 if insights_turned_off {
                     self.local_usage = None;
@@ -672,9 +672,6 @@ impl BurnrateApp {
                 self.editor_focus_frames = 0;
                 self.editor_activate_app = false;
                 self.dialog_needs_close_pass = true;
-                if !self.main_visible && self.login_ui.is_none() && self.settings.hide_from_dock {
-                    tray::apply_activation_policy(true);
-                }
                 ctx.request_repaint();
             }
             if let Some(action) = pending_action {
@@ -750,12 +747,6 @@ impl BurnrateApp {
                 self.login_focus_frames = 0;
                 self.login_activate_app = false;
                 self.dialog_needs_close_pass = true;
-                if !self.main_visible
-                    && self.account_editor.is_none()
-                    && self.settings.hide_from_dock
-                {
-                    tray::apply_activation_policy(true);
-                }
                 ctx.request_repaint();
             }
             if let Some(action) = pending_action {
@@ -770,22 +761,24 @@ impl BurnrateApp {
             self.selected_account_id = None;
         }
         self.main_visible = true;
-        tray::apply_activation_policy(false);
-        tray::set_dock_icon_if_unbundled();
-        tray::activate_app();
+        self.main_focus_frames = 3;
+        let hide_dock = self.settings.hide_from_dock && self.tray_handle.is_some();
+        tray::apply_activation_policy(hide_dock);
+        if !hide_dock {
+            tray::set_dock_icon_if_unbundled();
+        }
         ctx.send_viewport_cmd(ViewportCommand::Visible(true));
         ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
         ctx.send_viewport_cmd(ViewportCommand::Focus);
+        tray::activate_app();
+        ctx.send_viewport_cmd(ViewportCommand::RequestPaintWhileHidden);
         ctx.request_repaint();
     }
 
     fn hide_main_window(&mut self, ctx: &egui::Context) {
         self.main_visible = false;
+        self.main_focus_frames = 0;
         ctx.send_viewport_cmd(ViewportCommand::Visible(false));
-        if self.settings.hide_from_dock && self.account_editor.is_none() && self.login_ui.is_none()
-        {
-            tray::apply_activation_policy(true);
-        }
     }
 
     fn toggle_hud(&mut self, ctx: &egui::Context, anchor: Option<TrayClickAnchor>) {
@@ -998,12 +991,6 @@ impl BurnrateApp {
                         self.login_focus_frames = 0;
                         self.login_activate_app = false;
                         self.dialog_needs_close_pass = true;
-                        if !self.main_visible
-                            && self.account_editor.is_none()
-                            && self.settings.hide_from_dock
-                        {
-                            tray::apply_activation_policy(true);
-                        }
                         ctx.send_viewport_cmd(ViewportCommand::RequestPaintWhileHidden);
                         ctx.request_repaint();
                     }
@@ -1206,16 +1193,12 @@ impl BurnrateApp {
                     // Activate the app and raise the Edit Account window directly WITHOUT
                     // calling `show_main_window` (which would steal focus in front of the
                     // Edit dialog!).
-                    tray::apply_activation_policy(false);
-                    tray::set_dock_icon_if_unbundled();
                     ctx.send_viewport_cmd(ViewportCommand::RequestPaintWhileHidden);
                     ctx.request_repaint();
                 }
                 HudAction::ReauthAccount(id) => {
                     self.close_hud(ctx);
                     if let Some(acc) = self.accounts.iter().find(|a| a.id == id).cloned() {
-                        tray::apply_activation_policy(false);
-                        tray::set_dock_icon_if_unbundled();
                         self.handle_start_login(
                             acc.provider,
                             LoginMethod::Browser,
@@ -1269,6 +1252,7 @@ impl eframe::App for BurnrateApp {
             || self.account_editor.is_some()
             || self.login_ui.is_some()
             || self.dialog_needs_close_pass
+            || self.main_focus_frames > 0
         {
             ctx.send_viewport_cmd(ViewportCommand::RequestPaintWhileHidden);
         }
@@ -1321,6 +1305,14 @@ impl eframe::App for BurnrateApp {
         // When main window is hidden (only painting for HUD/dialogs), skip main window layout.
         if !self.main_visible {
             return;
+        }
+
+        if self.main_focus_frames > 0 {
+            self.main_focus_frames -= 1;
+            tray::activate_app();
+            ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+            ctx.send_viewport_cmd(ViewportCommand::Focus);
+            ctx.request_repaint();
         }
 
         // Keyboard shortcuts in main window
