@@ -30,6 +30,7 @@ pub(crate) enum DashboardAction {
     DetectAccounts,
     OpenAddAccount,
     EditAccount(String),
+    ReauthAccount(String),
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -367,41 +368,71 @@ pub(crate) fn render_dashboard(
         let avail = ui.available_width();
         let cols = if avail >= 740.0 { 2 } else { 1 };
         let col_gap = 12.0;
-        let card_width = if cols == 2 {
-            ((avail - col_gap) * 0.5).floor()
-        } else {
-            avail
-        };
 
-        for chunk in filtered.chunks(cols) {
+        if cols == 2 {
+            // Balanced 2-column vertical masonry: eliminates awkward blank gaps
+            // when adjacent cards have different numbers of buckets.
+            let mut left_col: Vec<&UsageSnapshot> = Vec::new();
+            let mut right_col: Vec<&UsageSnapshot> = Vec::new();
+            let mut left_weight = 0usize;
+            let mut right_weight = 0usize;
+            for snap in filtered {
+                let weight = card_visual_weight(snap);
+                if left_weight <= right_weight {
+                    left_col.push(snap);
+                    left_weight += weight;
+                } else {
+                    right_col.push(snap);
+                    right_weight += weight;
+                }
+            }
+            let card_width = ((avail - col_gap) * 0.5).floor();
             ui.horizontal_top(|ui| {
                 ui.spacing_mut().item_spacing.x = col_gap;
-                for snap in chunk {
-                    let account_meta = accounts.iter().find(|a| a.id == snap.account_id);
-                    let is_fetching = fetching_accounts.contains(&snap.account_id);
-                    // CRITICAL: explicitly establish top-down vertical layout inside each column!
+                for column in [&left_col, &right_col] {
                     ui.allocate_ui_with_layout(
                         egui::vec2(card_width, 0.0),
                         Layout::top_down(Align::Min),
                         |ui| {
-                            if let Some(a) = render_dashboard_card(
-                                ui,
-                                palette,
-                                snap,
-                                account_meta,
-                                is_fetching,
-                            ) {
-                                action = Some(a);
+                            ui.spacing_mut().item_spacing.y = 12.0;
+                            for snap in column {
+                                let account_meta =
+                                    accounts.iter().find(|a| a.id == snap.account_id);
+                                let is_fetching = fetching_accounts.contains(&snap.account_id);
+                                if let Some(a) = render_dashboard_card(
+                                    ui,
+                                    palette,
+                                    snap,
+                                    account_meta,
+                                    is_fetching,
+                                ) {
+                                    action = Some(a);
+                                }
                             }
                         },
                     );
                 }
             });
-            ui.add_space(12.0);
+        } else {
+            ui.spacing_mut().item_spacing.y = 12.0;
+            for snap in filtered {
+                let account_meta = accounts.iter().find(|a| a.id == snap.account_id);
+                let is_fetching = fetching_accounts.contains(&snap.account_id);
+                if let Some(a) =
+                    render_dashboard_card(ui, palette, snap, account_meta, is_fetching)
+                {
+                    action = Some(a);
+                }
+            }
         }
     });
 
     action
+}
+
+fn card_visual_weight(snap: &UsageSnapshot) -> usize {
+    let buckets = format::display_buckets(snap).len();
+    if buckets == 0 { 3 } else { 1 + buckets }
 }
 
 fn render_dashboard_card(
@@ -538,6 +569,28 @@ fn render_dashboard_card(
                 |ui| {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 6.0;
+                        let show_reauth = snapshot.status == SnapshotStatus::Error
+                            && account.is_some_and(AccountView::can_reauth);
+                        if show_reauth
+                            && ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new("Re-auth")
+                                            .size(11.5)
+                                            .strong()
+                                            .color(palette.accent_fg),
+                                    )
+                                    .fill(palette.accent)
+                                    .stroke(Stroke::NONE)
+                                    .corner_radius(CornerRadius::same(6)),
+                                )
+                                .on_hover_text("Sign in again in place via the provider CLI")
+                                .clicked()
+                        {
+                            action =
+                                Some(DashboardAction::ReauthAccount(snapshot.account_id.clone()));
+                        }
+
                         let fetch_label = if is_fetching {
                             "Fetching…"
                         } else if snapshot.provider.is_billable() {

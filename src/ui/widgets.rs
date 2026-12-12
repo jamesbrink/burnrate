@@ -1,8 +1,8 @@
 //! Modern macOS-inspired reusable egui widgets with rock-solid non-overlapping layouts.
 
 use egui::{
-    Align, Align2, Color32, CornerRadius, FontId, Frame, Layout, Margin, Pos2, Rect, Response,
-    RichText, Sense, Stroke, Ui, Vec2, containers::Sides,
+    Align2, Color32, CornerRadius, FontId, Frame, Margin, Pos2, Rect, Response, RichText, Sense,
+    Stroke, Ui, Vec2, containers::Sides,
 };
 
 use crate::models::{LocalDailyUsage, ProviderKind, SnapshotStatus, UsageBucketSnapshot};
@@ -81,7 +81,8 @@ pub(crate) fn provider_badge(ui: &mut Ui, provider: ProviderKind, compact: bool)
     );
 }
 
-/// Always renders `• Status` left-to-right regardless of parent layout direction.
+/// Exact-sized status pill (`• Status`) painted directly so it NEVER expands
+/// to fill parent width inside `Sides` or reverses under `right_to_left` layouts.
 pub(crate) fn status_pill(ui: &mut Ui, palette: Palette, status: SnapshotStatus, short: bool) {
     let (fg, bg) = palette.status_colors(status);
     let text = if short {
@@ -89,22 +90,34 @@ pub(crate) fn status_pill(ui: &mut Ui, palette: Palette, status: SnapshotStatus,
     } else {
         status.long_label()
     };
-    Frame::NONE
-        .fill(bg)
-        .stroke(Stroke::new(
-            1.0,
-            Color32::from_rgba_unmultiplied(fg.r(), fg.g(), fg.b(), 65),
-        ))
-        .corner_radius(CornerRadius::same(99))
-        .inner_margin(Margin::symmetric(8, 3))
-        .show(ui, |ui| {
-            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                ui.spacing_mut().item_spacing.x = 5.0;
-                let (dot_rect, _) = ui.allocate_exact_size(Vec2::splat(6.0), Sense::hover());
-                ui.painter().circle_filled(dot_rect.center(), 3.0, fg);
-                ui.label(RichText::new(text).size(11.0).strong().color(fg));
-            });
-        });
+    let font = FontId::proportional(11.0);
+    let galley = ui.painter().layout_no_wrap(text.to_string(), font, fg);
+    let pad_x = 9.0;
+    let dot_d = 6.0;
+    let gap = 5.0;
+    let width = pad_x + dot_d + gap + galley.size().x + pad_x;
+    let height = 22.0;
+
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
+    let radius = CornerRadius::same(11);
+    let border = Color32::from_rgba_unmultiplied(fg.r(), fg.g(), fg.b(), 70);
+    let painter = ui.painter();
+    painter.rect_filled(rect, radius, bg);
+    painter.rect_stroke(
+        rect,
+        radius,
+        Stroke::new(1.0, border),
+        egui::StrokeKind::Inside,
+    );
+
+    let dot_center = Pos2::new(rect.left() + pad_x + dot_d * 0.5, rect.center().y);
+    painter.circle_filled(dot_center, dot_d * 0.5, fg);
+
+    let text_pos = Pos2::new(
+        rect.left() + pad_x + dot_d + gap,
+        rect.center().y - galley.size().y * 0.5,
+    );
+    painter.galley(text_pos, galley, fg);
 }
 
 /// Clean macOS-style segmented control pill group.

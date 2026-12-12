@@ -9,8 +9,6 @@ pub(crate) fn format_usd(amount: f64) -> String {
     let abs = amount.abs();
     let formatted = if abs >= 1_000.0 {
         format_with_commas(abs.round() as u64)
-    } else if abs >= 100.0 {
-        format!("{abs:.1}")
     } else {
         format!("{abs:.2}")
     };

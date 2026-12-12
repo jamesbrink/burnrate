@@ -881,6 +881,19 @@ impl eframe::App for BurnrateApp {
                                             Some(AccountEditorState::from_account(&acc));
                                     }
                                 }
+                                DashboardAction::ReauthAccount(id) => {
+                                    if let Some(acc) =
+                                        self.accounts.iter().find(|a| a.id == id).cloned()
+                                    {
+                                        self.active_tab = NavTab::Accounts;
+                                        self.handle_start_login(
+                                            acc.provider,
+                                            LoginMethod::Browser,
+                                            acc.label,
+                                            Some(acc.id),
+                                        );
+                                    }
+                                }
                             }
                         }
                     }
