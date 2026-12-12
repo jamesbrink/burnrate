@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.2](https://github.com/jamesbrink/burnrate/compare/v0.2.1...v0.2.2) - 2026-12-12
+
+### Fixed
+
+- *(ui)* native light/dark sliders, macOS titlebar chrome & HUD Dashboard button ([#66](https://github.com/jamesbrink/burnrate/pull/66))
+
 ## [0.2.0](https://github.com/jamesbrink/burnrate/compare/v0.1.17...v0.2.0) - 2026-12-11
 
 > **Upgrading from `v0.1.x`:** `v0.2.0` replaces Tauri 2 + WebView with a native pure-Rust `egui` binary. Existing `v0.1.x` macOS installs should download the `v0.2.0` `.dmg` once manually; your SQLite database, accounts, and Keychain credentials migrate automatically (schema v1–v5 → v6).
