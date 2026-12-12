@@ -4,6 +4,10 @@ use serde::{Deserialize, Serialize};
 /// Cost Explorer API price per paginated request (USD).
 pub const AWS_COST_PER_REQUEST_USD: f64 = 0.01;
 
+/// Hard minimum automatic polling interval for billable AWS Cost Explorer accounts
+/// (6 hours), preventing accidental high-frequency billing even from hand-edited configs.
+pub const AWS_MIN_REFRESH_INTERVAL_SECS: u64 = 6 * 3_600;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ProviderKind {
@@ -205,7 +209,7 @@ impl ProviderKind {
         account_policy: RefreshPolicy,
         settings: &AppSettings,
     ) -> RefreshPolicy {
-        match account_policy {
+        let resolved = match account_policy {
             RefreshPolicy::Inherit => {
                 if self.is_billable() {
                     match settings.aws_default_policy {
@@ -223,6 +227,16 @@ impl ProviderKind {
                 }
             }
             other => other,
+        };
+        if self.is_billable() {
+            match resolved {
+                RefreshPolicy::Interval { seconds } => RefreshPolicy::Interval {
+                    seconds: seconds.max(AWS_MIN_REFRESH_INTERVAL_SECS),
+                },
+                other => other,
+            }
+        } else {
+            resolved
         }
     }
 }
@@ -245,6 +259,8 @@ impl RefreshPolicy {
         match self {
             Self::Inherit => "Default".to_string(),
             Self::ManualOnly => "Manual only".to_string(),
+            Self::Interval { seconds: 86_400 } => "Daily (24h)".to_string(),
+            Self::Interval { seconds: 604_800 } => "Weekly (7d)".to_string(),
             Self::Interval { seconds } => format!("Every {}", format_duration_short(seconds)),
         }
     }
@@ -874,6 +890,20 @@ mod tests {
         assert_eq!(
             ProviderKind::ClaudeCode.effective_refresh_policy(RefreshPolicy::Inherit, &settings),
             RefreshPolicy::Interval { seconds: 300 }
+        );
+        // Sub-6h intervals for billable AWS accounts are clamped to the 6h safety floor.
+        assert_eq!(
+            ProviderKind::Aws
+                .effective_refresh_policy(RefreshPolicy::Interval { seconds: 300 }, &settings),
+            RefreshPolicy::Interval {
+                seconds: AWS_MIN_REFRESH_INTERVAL_SECS
+            }
+        );
+        // Daily (24h) passes through unchanged.
+        assert_eq!(
+            ProviderKind::Aws
+                .effective_refresh_policy(RefreshPolicy::Interval { seconds: 86_400 }, &settings),
+            RefreshPolicy::Interval { seconds: 86_400 }
         );
     }
 

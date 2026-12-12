@@ -773,19 +773,34 @@ pub(super) fn render_editor_body(
         });
     }
 
-    // Per-account refresh policy
+    // Per-account refresh policy (AWS gets cost-aware daily/12h/3d/weekly options)
     ui.add_space(6.0);
+    let aws_req_est = if state.provider.is_billable() {
+        estimate_editor_aws_requests(&state.aws_categories)
+    } else {
+        0
+    };
     ui.horizontal(|ui| {
         ui.label("Refresh policy:");
-        refresh_policy_combo(
-            ui,
-            "account_refresh_policy",
-            &mut state.refresh_policy,
-            true,
-        );
+        if state.provider.is_billable() {
+            aws_refresh_policy_combo(
+                ui,
+                "account_refresh_policy",
+                &mut state.refresh_policy,
+                true,
+                aws_req_est,
+            );
+        } else {
+            refresh_policy_combo(
+                ui,
+                "account_refresh_policy",
+                &mut state.refresh_policy,
+                true,
+            );
+        }
     });
     if state.provider.is_billable() {
-        let est = estimate_editor_aws_requests(&state.aws_categories);
+        let est = aws_req_est;
         ui.label(
             RichText::new(format!(
                 "AWS Cost Explorer charges $0.01/request. Estimated per fetch: {} request{} (~${:.2}). Manual-only is recommended.",
@@ -1023,9 +1038,53 @@ pub(crate) fn refresh_policy_combo(
                 (3_600, "Every 1h"),
                 (21_600, "Every 6h"),
                 (43_200, "Every 12h"),
-                (86_400, "Every 24h"),
-                (7 * 86_400, "Every 7d"),
+                (86_400, "Daily (24h)"),
+                (7 * 86_400, "Weekly (7d)"),
             ] {
+                ui.selectable_value(policy, RefreshPolicy::Interval { seconds: secs }, label);
+            }
+        });
+    *policy != before
+}
+
+/// Cost-aware refresh schedule picker exclusively for billable AWS Cost Explorer
+/// accounts. Omits expensive sub-6h intervals and shows estimated monthly API
+/// spend for each option (AWS Cost Explorer updates roughly once per day).
+pub(crate) fn aws_refresh_policy_combo(
+    ui: &mut Ui,
+    id_salt: &str,
+    policy: &mut RefreshPolicy,
+    include_inherit: bool,
+    requests_per_fetch: u32,
+) -> bool {
+    let before = *policy;
+    let reqs = f64::from(requests_per_fetch.max(1));
+    let est_mo = |secs: u64| -> String {
+        let fetches_per_month = (30.0 * 86_400.0) / (secs as f64);
+        let usd = fetches_per_month * reqs * AWS_COST_PER_REQUEST_USD;
+        format!("~${usd:.2}/mo")
+    };
+
+    ComboBox::from_id_salt(id_salt)
+        .selected_text(policy.label())
+        .width(240.0)
+        .show_ui(ui, |ui| {
+            if include_inherit {
+                ui.selectable_value(policy, RefreshPolicy::Inherit, "Default (AWS policy)");
+            }
+            ui.selectable_value(
+                policy,
+                RefreshPolicy::ManualOnly,
+                "Manual only — $0.00/mo (Safest)",
+            );
+            for &(secs, name, tag) in &[
+                (86_400, "Daily (every 24h)", " — Recommended"),
+                (43_200, "Every 12h", ""),
+                (3 * 86_400, "Every 3 days", ""),
+                (7 * 86_400, "Weekly (every 7d)", ""),
+                (21_600, "Every 6h", ""),
+            ] {
+                let label = format!("{name} ({}){tag}", est_mo(secs));
                 ui.selectable_value(policy, RefreshPolicy::Interval { seconds: secs }, label);
             }
         });

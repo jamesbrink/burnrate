@@ -8,7 +8,7 @@ use crate::models::{
     format_duration_short,
 };
 
-use super::{accounts_view::refresh_policy_combo, format, theme::Palette, widgets};
+use super::{accounts_view::aws_refresh_policy_combo, format, theme::Palette, widgets};
 
 pub(crate) enum SettingsAction {
     SaveSettings(AppSettings),
@@ -209,14 +209,25 @@ pub(crate) fn render_settings(
                     Sides::new().shrink_left().show(
                         ui,
                         |ui| {
-                            ui.label("AWS Cost Explorer default policy");
+                            ui.vertical(|ui| {
+                                ui.spacing_mut().item_spacing.y = 1.0;
+                                ui.label("AWS Cost Explorer default policy");
+                                ui.label(
+                                    RichText::new(
+                                        "AWS billing data updates ~once per day; Manual or Daily keeps API spend minimal.",
+                                    )
+                                    .size(11.0)
+                                    .color(palette.fg_faint),
+                                );
+                            });
                         },
                         |ui| {
-                            if refresh_policy_combo(
+                            if aws_refresh_policy_combo(
                                 ui,
                                 "aws_default_policy",
                                 &mut draft.aws_default_policy,
                                 false,
+                                1,
                             ) {
                                 changed = true;
                             }
