@@ -94,6 +94,7 @@ pub(crate) struct BurnrateApp {
     hud_open: bool,
     hud_had_focus: bool,
     hud_window_configured: bool,
+    hud_needs_close_pass: bool,
     hud_anchor: Option<Pos2>,
     hud_max_height: f32,
     hud_last_height: f32,
@@ -185,6 +186,7 @@ impl BurnrateApp {
             hud_open: false,
             hud_had_focus: false,
             hud_window_configured: false,
+            hud_needs_close_pass: false,
             hud_anchor: None,
             hud_max_height: 740.0,
             hud_last_height: 0.0,
@@ -375,6 +377,7 @@ impl BurnrateApp {
         ctx.send_viewport_cmd(ViewportCommand::Visible(true));
         ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
         ctx.send_viewport_cmd(ViewportCommand::Focus);
+        ctx.request_repaint();
     }
 
     fn hide_main_window(&mut self, ctx: &egui::Context) {
@@ -409,8 +412,10 @@ impl BurnrateApp {
         self.hud_last_height = 0.0;
         self.hud_had_focus = false;
         self.hud_window_configured = false;
+        self.hud_needs_close_pass = false;
         self.hud_open = true;
         tray::set_hud_open_flag(true);
+        ctx.send_viewport_cmd(ViewportCommand::RequestPaintWhileHidden);
         ctx.request_repaint();
     }
 
@@ -419,8 +424,10 @@ impl BurnrateApp {
             self.hud_open = false;
             self.hud_had_focus = false;
             self.hud_window_configured = false;
+            self.hud_needs_close_pass = true;
             tray::set_hud_open_flag(false);
             self.hud_last_closed_at = Some(Instant::now());
+            ctx.send_viewport_cmd(ViewportCommand::RequestPaintWhileHidden);
             ctx.request_repaint();
         }
     }
@@ -731,9 +738,11 @@ impl eframe::App for BurnrateApp {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.drain_events(ctx);
 
-        // If the HUD viewport is open while the main window is hidden, ask eframe
-        // to run `App::ui` so the HUD viewport continues painting & responding.
-        if self.hud_open && !self.main_visible {
+        // Always request a paint pass while the HUD is open OR closing — even when
+        // `main_visible == true` — because Alt-Tabbing away occludes the root Dashboard
+        // window on macOS, causing eframe to skip `App::ui` unless `RequestPaintWhileHidden`
+        // is requested!
+        if self.hud_open || self.hud_needs_close_pass {
             ctx.send_viewport_cmd(ViewportCommand::RequestPaintWhileHidden);
         }
 
@@ -746,6 +755,7 @@ impl eframe::App for BurnrateApp {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.hud_needs_close_pass = false;
         let ctx = ui.ctx().clone();
         if self.applied_theme_pref != Some(self.settings.theme) {
             theme::sync_window_theme(&ctx, self.settings.theme);
