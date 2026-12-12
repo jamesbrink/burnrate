@@ -835,9 +835,15 @@ fn hud_collapsed_and_expanded_have_no_overlaps_or_overflow() {
     let fetching = HashSet::new();
 
     for dark in [true, false] {
-        // 1. Collapsed HUD: concise errors, zero overlaps, fits within 380px.
+        // 1. Collapsed HUD: ALL 8 accounts fit without scrolling at ideal_hud_height,
+        //    buttons are ordered [Refresh] [Open] [×], concise errors, zero overlaps.
         let mut expanded: Option<String> = None;
-        let collapsed_out = render_settled_raw(380.0, 540.0, dark, |ui, palette| {
+        let ideal_h = hud::ideal_hud_height(&accounts, &snapshots, Some(&local_usage), None, 740.0);
+        assert!(
+            ideal_h <= 460.0,
+            "compact HUD with 8 accounts should stay super compact (<=460px), got {ideal_h:.1}px"
+        );
+        let collapsed_out = render_settled_raw(hud::HUD_WIDTH, ideal_h, dark, |ui, palette| {
             let _ = hud::render_hud(
                 ui,
                 palette,
@@ -852,9 +858,24 @@ fn hud_collapsed_and_expanded_have_no_overlaps_or_overflow() {
         });
         let tag = format!("hud-collapsed-dark={dark}");
         assert_no_overlapping_text(&collapsed_out, &tag);
-        assert_no_horizontal_overflow(&collapsed_out, 380.0, &tag);
+        assert_no_horizontal_overflow(&collapsed_out, hud::HUD_WIDTH, &tag);
 
         let collapsed_text = all_visible_text_joined(&collapsed_out);
+        for expected_label in [
+            "Codex",
+            "Claude",
+            "Claude Secondary",
+            "OpenRouter",
+            "Antigravity",
+            "Runpod",
+            "AWS Prod",
+            "Pi",
+        ] {
+            assert!(
+                collapsed_text.contains(expected_label),
+                "[{tag}] expected all accounts visible without scrolling; missing {expected_label:?}"
+            );
+        }
         assert!(
             collapsed_text.contains("Session expired"),
             "[{tag}] expected concise error on collapsed HUD"
@@ -864,9 +885,35 @@ fn hud_collapsed_and_expanded_have_no_overlaps_or_overflow() {
             "[{tag}] raw OAuth JSON leaked on collapsed HUD"
         );
 
+        // Verify header button visual order left-to-right: Refresh < Open < ×
+        let texts = collect_visible_text(&collapsed_out);
+        let x_of = |label: &str| {
+            texts
+                .iter()
+                .find(|t| t.text == label)
+                .unwrap_or_else(|| panic!("[{tag}] missing button {label:?}"))
+                .rect
+                .center()
+                .x
+        };
+        assert!(
+            x_of("Refresh") < x_of("Open") && x_of("Open") < x_of("×"),
+            "[{tag}] header buttons must read left-to-right: Refresh ({:.1}) < Open ({:.1}) < × ({:.1})",
+            x_of("Refresh"),
+            x_of("Open"),
+            x_of("×")
+        );
+
         // 2. Expanded HUD on errored Claude card: shows full raw error + Copy error.
         let mut expanded_err: Option<String> = Some("claude-1".to_string());
-        let expanded_out = render_settled_raw(380.0, 760.0, dark, |ui, palette| {
+        let exp_h = hud::ideal_hud_height(
+            &accounts,
+            &snapshots,
+            Some(&local_usage),
+            Some("claude-1"),
+            740.0,
+        );
+        let expanded_out = render_settled_raw(hud::HUD_WIDTH, exp_h, dark, |ui, palette| {
             let _ = hud::render_hud(
                 ui,
                 palette,
@@ -881,7 +928,7 @@ fn hud_collapsed_and_expanded_have_no_overlaps_or_overflow() {
         });
         let tag_exp = format!("hud-expanded-dark={dark}");
         assert_no_overlapping_text(&expanded_out, &tag_exp);
-        assert_no_horizontal_overflow(&expanded_out, 380.0, &tag_exp);
+        assert_no_horizontal_overflow(&expanded_out, hud::HUD_WIDTH, &tag_exp);
 
         let expanded_text = all_visible_text_joined(&expanded_out);
         assert!(
@@ -1025,9 +1072,9 @@ fn long_account_labels_and_emails_never_overlap_or_overflow() {
     assert_no_overlapping_text(&dash_out, "long-label-dashboard");
     assert_no_horizontal_overflow(&dash_out, 820.0, "long-label-dashboard");
 
-    // HUD at 380px width
+    // HUD at compact HUD_WIDTH
     let mut expanded = None;
-    let hud_out = render_settled_raw(380.0, 540.0, true, |ui, palette| {
+    let hud_out = render_settled_raw(hud::HUD_WIDTH, 260.0, true, |ui, palette| {
         let _ = hud::render_hud(
             ui,
             palette,
@@ -1041,7 +1088,7 @@ fn long_account_labels_and_emails_never_overlap_or_overflow() {
         );
     });
     assert_no_overlapping_text(&hud_out, "long-label-hud");
-    assert_no_horizontal_overflow(&hud_out, 380.0, "long-label-hud");
+    assert_no_horizontal_overflow(&hud_out, hud::HUD_WIDTH, "long-label-hud");
 
     // Accounts list view with long label
     let mut editor = None;

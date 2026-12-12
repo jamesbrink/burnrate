@@ -16,9 +16,17 @@ const MENU_REFRESH: &str = "refresh";
 const MENU_CHECK_UPDATES: &str = "check-updates";
 const MENU_QUIT: &str = "quit";
 
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct TrayClickAnchor {
+    pub icon_center_x_px: f64,
+    /// Used on non-macOS platforms; macOS derives the exact menu-bar bottom from `NSScreen::visibleFrame`.
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
+    pub icon_bottom_y_px: f64,
+}
+
 #[derive(Debug, Clone)]
 pub(crate) enum TrayAction {
-    ToggleHud { anchor: Option<(f64, f64)> },
+    ToggleHud { anchor: Option<TrayClickAnchor> },
     OpenDashboard,
     RefreshFree,
     CheckUpdates,
@@ -77,11 +85,24 @@ impl TrayHandle {
                         button: MouseButton::Left,
                         button_state: MouseButtonState::Up,
                         position,
+                        rect,
                         ..
                     } = event
                     {
+                        let anchor = if rect.size.width > 0 && rect.size.height > 0 {
+                            TrayClickAnchor {
+                                icon_center_x_px: rect.position.x
+                                    + f64::from(rect.size.width) * 0.5,
+                                icon_bottom_y_px: rect.position.y + f64::from(rect.size.height),
+                            }
+                        } else {
+                            TrayClickAnchor {
+                                icon_center_x_px: position.x,
+                                icon_bottom_y_px: position.y,
+                            }
+                        };
                         let _ = tx_click.send(TrayAction::ToggleHud {
-                            anchor: Some((position.x, position.y)),
+                            anchor: Some(anchor),
                         });
                         wake_click();
                     }
@@ -256,6 +277,102 @@ pub(crate) fn set_dock_icon_if_unbundled() {
 #[cfg(not(target_os = "macos"))]
 pub(crate) fn set_dock_icon_if_unbundled() {}
 
+/// Pure helper: compute top-left `(x, y)` in top-down logical coordinates for
+/// a HUD popover centered under `anchor_center_x`, tucked `4pt` below the
+/// screen's usable top edge (`visible_top`), and clamped inside `[vis_left + 8, vis_right - width - 8]`.
+/// Works cleanly across multi-monitor setups including monitors to the left
+/// (`vis_left < 0`) or above (`vis_top < 0`) the primary display.
+fn compute_clamped_hud_pos(
+    anchor_center_x: f32,
+    hud_width: f32,
+    vis_left: f32,
+    vis_right: f32,
+    vis_top: f32,
+) -> egui::Pos2 {
+    const EDGE_PAD: f32 = 8.0;
+    const MENU_BAR_GAP: f32 = 4.0;
+    let min_x = vis_left + EDGE_PAD;
+    let max_x = (vis_right - hud_width - EDGE_PAD).max(min_x);
+    let x = (anchor_center_x - hud_width * 0.5).clamp(min_x, max_x);
+    let y = vis_top + MENU_BAR_GAP;
+    egui::Pos2::new(x, y)
+}
+
+/// Computes the multi-monitor-aware logical `(top_left_pos, max_usable_height)`
+/// for the menu-bar HUD popover.
+#[cfg(target_os = "macos")]
+pub(crate) fn compute_hud_placement(
+    anchor: Option<TrayClickAnchor>,
+    hud_width: f32,
+    _fallback_ppp: f32,
+) -> (Option<egui::Pos2>, f32) {
+    use objc2::MainThreadMarker;
+    use objc2_app_kit::{NSEvent, NSScreen};
+
+    const DEFAULT_MAX_H: f32 = 740.0;
+
+    let Some(mtm) = MainThreadMarker::new() else {
+        return (None, DEFAULT_MAX_H);
+    };
+    let screens = NSScreen::screens(mtm);
+    let Some(primary) = screens.firstObject() else {
+        return (None, DEFAULT_MAX_H);
+    };
+    let primary_h = primary.frame().size.height;
+    let mouse = NSEvent::mouseLocation();
+
+    // Find the exact monitor containing the mouse cursor (works on any multi-monitor layout).
+    let target_screen = screens
+        .iter()
+        .find(|screen| {
+            let f = screen.frame();
+            mouse.x >= f.origin.x
+                && mouse.x <= f.origin.x + f.size.width
+                && mouse.y >= f.origin.y
+                && mouse.y <= f.origin.y + f.size.height
+        })
+        .or_else(|| NSScreen::mainScreen(mtm))
+        .unwrap_or(primary);
+
+    let full = target_screen.frame();
+    let vis = target_screen.visibleFrame();
+    let scale = target_screen.backingScaleFactor().max(1.0);
+
+    let vis_left = vis.origin.x as f32;
+    let vis_right = (vis.origin.x + vis.size.width) as f32;
+    // Cocoa Y increases upward from primary screen's bottom-left; convert the
+    // screen's usable top edge (right below that monitor's menu bar) to top-down coords.
+    let vis_top = (primary_h - (vis.origin.y + vis.size.height)) as f32;
+    let max_usable_h = ((vis.size.height as f32) - 16.0).clamp(240.0, DEFAULT_MAX_H);
+
+    // Prefer exact tray icon center X when it maps onto this screen, else logical mouse X.
+    let screen_left = full.origin.x as f32;
+    let screen_right = (full.origin.x + full.size.width) as f32;
+    let center_x = anchor
+        .map(|a| (a.icon_center_x_px / scale) as f32)
+        .filter(|&x| x >= screen_left - 8.0 && x <= screen_right + 8.0)
+        .unwrap_or(mouse.x as f32);
+
+    let pos = compute_clamped_hud_pos(center_x, hud_width, vis_left, vis_right, vis_top);
+    (Some(pos), max_usable_h)
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn compute_hud_placement(
+    anchor: Option<TrayClickAnchor>,
+    hud_width: f32,
+    fallback_ppp: f32,
+) -> (Option<egui::Pos2>, f32) {
+    const DEFAULT_MAX_H: f32 = 740.0;
+    let ppp = fallback_ppp.max(1.0);
+    let pos = anchor.map(|a| {
+        let lx = (a.icon_center_x_px as f32 / ppp) - hud_width * 0.5;
+        let ly = (a.icon_bottom_y_px as f32 / ppp) + 4.0;
+        egui::Pos2::new(lx, ly)
+    });
+    (pos, DEFAULT_MAX_H)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -288,5 +405,18 @@ mod tests {
         ]);
         assert_eq!(critical.status, SnapshotStatus::Exhausted);
         assert_eq!(critical.critical_count, 1);
+    }
+
+    #[test]
+    fn hud_placement_clamps_cleanly_across_primary_and_negative_secondary_monitors() {
+        // Primary notched MacBook Pro (1512x982, menu bar 38pt) — tray near right edge
+        let pos = compute_clamped_hud_pos(1480.0, 420.0, 0.0, 1512.0, 38.0);
+        assert_eq!(pos.x, 1512.0 - 420.0 - 8.0);
+        assert_eq!(pos.y, 42.0);
+
+        // External display to the left of primary (x in [-1920, 0], menu bar 24pt)
+        let left_pos = compute_clamped_hud_pos(-300.0, 420.0, -1920.0, 0.0, 24.0);
+        assert_eq!(left_pos.x, -510.0);
+        assert_eq!(left_pos.y, 28.0);
     }
 }

@@ -93,10 +93,17 @@ objc2 = "0.6"
 objc2-app-kit = { version = "0.3", features = [
   "NSAlert",
   "NSApplication",
+  "NSEvent",
   "NSImage",
   "NSRunningApplication",
+  "NSScreen",
 ] }
-objc2-foundation = { version = "0.3", features = ["NSData", "NSString"] }
+objc2-foundation = { version = "0.3", features = [
+  "NSArray",
+  "NSData",
+  "NSGeometry",
+  "NSString",
+] }
 
 [dev-dependencies]
 tempfile = "3"

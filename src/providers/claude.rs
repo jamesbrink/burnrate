@@ -174,7 +174,10 @@ pub(crate) fn detect() -> Option<AccountConfig> {
 
     #[cfg(target_os = "macos")]
     {
-        if base.exists() || env_present("CLAUDE_CODE_OAUTH_TOKEN") {
+        if base.exists()
+            || env_present("CLAUDE_CODE_OAUTH_TOKEN")
+            || has_macos_keychain_claude_credentials()
+        {
             return Some(default_auto_account(
                 "claude-code-local",
                 ProviderKind::ClaudeCode,
@@ -204,6 +207,20 @@ pub(crate) fn detect() -> Option<AccountConfig> {
             credential_path,
         ))
     }
+}
+
+/// Metadata-only check (no `-w`, so macOS Keychain never prompts for a password)
+/// to see whether the user has a system-default Claude Code OAuth entry in Keychain.
+#[cfg(target_os = "macos")]
+fn has_macos_keychain_claude_credentials() -> bool {
+    let service_name = keychain_service_name_for(None, oauth_file_suffix());
+    Command::new("security")
+        .args(["find-generic-password", "-s", &service_name])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
 }
 
 pub(crate) async fn fetch(http: &Client, account: &AccountConfig) -> Result<UsageSnapshot> {

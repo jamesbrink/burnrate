@@ -31,7 +31,7 @@ use crate::{
     },
     providers::FetchMode,
     state::{AppState, BackendEvent},
-    tray::{self, TrayAction, TrayHandle},
+    tray::{self, TrayAction, TrayClickAnchor, TrayHandle},
     updater,
 };
 
@@ -44,8 +44,6 @@ use self::{
     theme::Palette,
 };
 
-const HUD_WIDTH: f32 = 380.0;
-const HUD_HEIGHT: f32 = 540.0;
 const HUD_REOPEN_GUARD: Duration = Duration::from_millis(250);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -94,6 +92,8 @@ pub(crate) struct BurnrateApp {
     main_visible: bool,
     hud_open: bool,
     hud_anchor: Option<Pos2>,
+    hud_max_height: f32,
+    hud_last_height: f32,
     hud_last_closed_at: Option<Instant>,
     hud_expanded_id: Option<String>,
     pending_quit: bool,
@@ -173,6 +173,8 @@ impl BurnrateApp {
             main_visible: !start_hidden,
             hud_open: false,
             hud_anchor: None,
+            hud_max_height: 740.0,
+            hud_last_height: 0.0,
             hud_last_closed_at: None,
             hud_expanded_id: None,
             pending_quit: false,
@@ -368,7 +370,7 @@ impl BurnrateApp {
         }
     }
 
-    fn toggle_hud(&mut self, ctx: &egui::Context, anchor: Option<(f64, f64)>) {
+    fn toggle_hud(&mut self, ctx: &egui::Context, anchor: Option<TrayClickAnchor>) {
         if self.hud_open {
             self.close_hud();
             return;
@@ -379,12 +381,11 @@ impl BurnrateApp {
         {
             return;
         }
-        if let Some((px, py)) = anchor {
-            let ppp = ctx.pixels_per_point().max(1.0);
-            let lx = (px as f32 / ppp) - HUD_WIDTH * 0.5;
-            let ly = (py as f32 / ppp) + 12.0;
-            self.hud_anchor = Some(Pos2::new(lx.max(8.0), ly.max(28.0)));
-        }
+        let (pos, max_h) =
+            tray::compute_hud_placement(anchor, hud::HUD_WIDTH, ctx.pixels_per_point());
+        self.hud_anchor = pos;
+        self.hud_max_height = max_h;
+        self.hud_last_height = 0.0;
         self.hud_open = true;
         tray::activate_app();
         ctx.request_repaint();
@@ -542,9 +543,17 @@ impl BurnrateApp {
         if !self.hud_open {
             return;
         }
+        let desired_height = hud::ideal_hud_height(
+            &self.accounts,
+            &self.snapshots,
+            self.local_usage.as_ref(),
+            self.hud_expanded_id.as_deref(),
+            self.hud_max_height,
+        );
+        let hud_id = ViewportId::from_hash_of("burnrate_tray_hud");
         let mut builder = ViewportBuilder::default()
             .with_title("Burnrate HUD")
-            .with_inner_size([HUD_WIDTH, HUD_HEIGHT])
+            .with_inner_size([hud::HUD_WIDTH, desired_height])
             .with_decorations(false)
             .with_transparent(true)
             .with_always_on_top()
@@ -554,32 +563,36 @@ impl BurnrateApp {
             builder = builder.with_position(pos);
         }
 
+        if (self.hud_last_height - desired_height).abs() > 1.0 && self.hud_last_height > 0.0 {
+            ctx.send_viewport_cmd_to(
+                hud_id,
+                ViewportCommand::InnerSize(Vec2::new(hud::HUD_WIDTH, desired_height)),
+            );
+        }
+        self.hud_last_height = desired_height;
+
         let mut pending_hud_action: Option<HudAction> = None;
         let mut dismissed_via_esc = false;
 
-        ctx.show_viewport_immediate(
-            ViewportId::from_hash_of("burnrate_tray_hud"),
-            builder,
-            |ui, _| {
-                if ui.input(|i| i.key_pressed(Key::Escape)) {
-                    dismissed_via_esc = true;
-                }
-                if ui.input(|i| i.viewport().close_requested()) {
-                    dismissed_via_esc = true;
-                }
-                pending_hud_action = hud::render_hud(
-                    ui,
-                    palette,
-                    &self.accounts,
-                    &self.snapshots,
-                    self.local_usage.as_ref(),
-                    self.update_state.available.as_ref(),
-                    self.busy_dashboard,
-                    &self.fetching_accounts,
-                    &mut self.hud_expanded_id,
-                );
-            },
-        );
+        ctx.show_viewport_immediate(hud_id, builder, |ui, _| {
+            if ui.input(|i| i.key_pressed(Key::Escape)) {
+                dismissed_via_esc = true;
+            }
+            if ui.input(|i| i.viewport().close_requested()) {
+                dismissed_via_esc = true;
+            }
+            pending_hud_action = hud::render_hud(
+                ui,
+                palette,
+                &self.accounts,
+                &self.snapshots,
+                self.local_usage.as_ref(),
+                self.update_state.available.as_ref(),
+                self.busy_dashboard,
+                &self.fetching_accounts,
+                &mut self.hud_expanded_id,
+            );
+        });
 
         if dismissed_via_esc {
             self.close_hud();
@@ -588,6 +601,31 @@ impl BurnrateApp {
             match action {
                 HudAction::RefreshAllFree => self.trigger_dashboard_refresh(FetchMode::ManualAll),
                 HudAction::RefreshSingleAccount(id) => self.trigger_single_account_refresh(id),
+                HudAction::EditAccount(id) => {
+                    self.close_hud();
+                    if let Some(acc) = self.accounts.iter().find(|a| a.id == id).cloned() {
+                        let snap_err = self
+                            .snapshots
+                            .iter()
+                            .find(|s| s.account_id == id && s.status == SnapshotStatus::Error)
+                            .and_then(|s| s.message.clone());
+                        self.account_editor =
+                            Some(AccountEditorState::from_account(&acc, snap_err));
+                        self.show_main_window(ctx, Some(NavTab::Accounts));
+                    }
+                }
+                HudAction::ReauthAccount(id) => {
+                    self.close_hud();
+                    if let Some(acc) = self.accounts.iter().find(|a| a.id == id).cloned() {
+                        self.show_main_window(ctx, Some(NavTab::Accounts));
+                        self.handle_start_login(
+                            acc.provider,
+                            LoginMethod::Browser,
+                            acc.label,
+                            Some(acc.id),
+                        );
+                    }
+                }
                 HudAction::OpenDashboard => {
                     self.close_hud();
                     self.show_main_window(ctx, Some(NavTab::Dashboard));

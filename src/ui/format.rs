@@ -211,6 +211,99 @@ pub(crate) fn concise_error_message(raw: &str) -> String {
     }
 }
 
+/// Ultra-terse error label for single-line menu-bar HUD rows.
+pub(crate) fn hud_error_badge(raw: &str) -> String {
+    let lower = raw.trim().to_ascii_lowercase();
+    if lower.contains("invalid_grant")
+        || lower.contains("refresh token expired")
+        || lower.contains("token is expired")
+        || lower.contains("token expired")
+        || lower.contains("401 unauthorized")
+        || lower.contains("rejected the access token")
+        || lower.contains("not signed in")
+    {
+        return "Session expired".to_string();
+    }
+    if lower.contains("monthly aws cost explorer request cap reached") {
+        return "AWS cap reached".to_string();
+    }
+    if lower.contains("accessdenied")
+        || lower.contains("403 forbidden")
+        || lower.contains("lack required read-only permissions")
+        || lower.contains("denied access")
+    {
+        return "Access denied".to_string();
+    }
+    if lower.contains("429") || lower.contains("too many requests") || lower.contains("rate limit")
+    {
+        return "Rate limited".to_string();
+    }
+    if lower.contains("timed out") || lower.contains("timeout") {
+        return "Timed out".to_string();
+    }
+    if lower.contains("missing ") && lower.contains("api key")
+        || lower.contains("no credential found")
+        || lower.contains("credentials not found")
+    {
+        return "Missing creds".to_string();
+    }
+    if lower.contains("failed to launch") || lower.contains("no such file or directory") {
+        return "CLI missing".to_string();
+    }
+    if lower.contains("keyring access was denied") {
+        return "Keychain denied".to_string();
+    }
+    if lower.contains("error sending request")
+        || lower.contains("dns error")
+        || lower.contains("connection refused")
+    {
+        return "Network error".to_string();
+    }
+    let concise = concise_error_message(raw);
+    if concise.chars().count() > 22 {
+        let mut s: String = concise.chars().take(21).collect();
+        s.push('…');
+        s
+    } else {
+        concise
+    }
+}
+
+/// Ultra-compact single-line bucket value for dense HUD rows (`71%`, `$145/$145`, `$89.88`, `0 req`).
+pub(crate) fn format_compact_bucket_value(bucket: &UsageBucketSnapshot) -> String {
+    let unit = bucket.unit.trim();
+    if unit == "%" {
+        let pct = bucket
+            .remaining
+            .unwrap_or_else(|| (100.0 - bucket.used).clamp(0.0, 100.0));
+        return format!("{:.0}%", pct.clamp(0.0, 100.0));
+    }
+    if unit.eq_ignore_ascii_case("USD") {
+        if let Some(limit) = bucket.limit {
+            return format!("{}/{}", format_usd(bucket.used), format_usd(limit));
+        }
+        if let Some(rem) = bucket.remaining {
+            return format_usd(rem);
+        }
+        return format_usd(bucket.used);
+    }
+    if unit.eq_ignore_ascii_case("USD/hr") {
+        return format!("${:.2}/hr", bucket.used);
+    }
+    if let Some(limit) = bucket.limit {
+        format!("{:.0}/{:.0} {}", bucket.used, limit, short_unit(unit))
+    } else {
+        format!("{:.0} {}", bucket.used, short_unit(unit))
+    }
+}
+
+fn short_unit(unit: &str) -> &str {
+    match unit.to_ascii_lowercase().as_str() {
+        "requests" | "request" => "req",
+        _ => unit,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

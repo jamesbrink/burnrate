@@ -1,14 +1,22 @@
-//! Compact menu-bar HUD popover rendered inside its own borderless egui viewport.
+//! Ultra-compact, scannable macOS-style menu-bar HUD popover rendered inside
+//! its own borderless egui viewport.
+//!
+//! Designed so all active accounts are visible at a glance with zero scrolling:
+//! each account renders as a crisp ~33px row (micro badge + name + inline
+//! micro-progress bar + primary metric + status dot + expand chevron). Clicking
+//! a row expands inline details (all buckets, reset timers, local sparkline,
+//! full raw error + copy button, and Re-auth / Fetch / Edit controls).
 
 use std::collections::{HashMap, HashSet};
 
 use egui::{
-    CornerRadius, Frame, Margin, RichText, ScrollArea, Stroke, Ui, Vec2, containers::Sides,
+    Align2, Color32, CornerRadius, FontId, Frame, Margin, Pos2, Rect, RichText, ScrollArea, Sense,
+    Stroke, Ui, Vec2, containers::Sides,
 };
 
 use crate::models::{
     AccountView, LocalUsageReport, ProviderKind, ProviderLocalUsage, SnapshotStatus, UpdateInfo,
-    UsageSnapshot,
+    UsageBucketSnapshot, UsageSnapshot,
 };
 
 use super::{
@@ -17,12 +25,54 @@ use super::{
     widgets,
 };
 
+pub(crate) const HUD_WIDTH: f32 = 420.0;
+const ROW_HEIGHT: f32 = 34.0;
+
 pub(crate) enum HudAction {
     RefreshAllFree,
     RefreshSingleAccount(String),
+    EditAccount(String),
+    ReauthAccount(String),
     OpenDashboard,
     OpenSettings,
     CloseHud,
+}
+
+/// Computes the ideal HUD viewport height so all accounts fit tightly with zero
+/// wasted space and zero scrolling (unless the monitor itself is shorter).
+pub(crate) fn ideal_hud_height(
+    accounts: &[AccountView],
+    snapshots: &[UsageSnapshot],
+    local_usage: Option<&LocalUsageReport>,
+    expanded_id: Option<&str>,
+    max_usable_height: f32,
+) -> f32 {
+    let mut h = 58.0; // outer padding + compact header + hairline divider
+    if local_usage.is_some_and(|r| r.available) {
+        h += 30.0;
+    }
+    if snapshots.is_empty() {
+        h += 108.0;
+    } else {
+        h += 12.0; // list frame border/padding
+        h += (snapshots.len() as f32) * ROW_HEIGHT;
+        if let Some(exp) = expanded_id.and_then(|id| snapshots.iter().find(|s| s.account_id == id))
+        {
+            let bucket_count = format::display_buckets(exp).len();
+            let extra = if exp.status == SnapshotStatus::Error {
+                138.0
+            } else if bucket_count > 0 {
+                72.0 + (bucket_count as f32) * 38.0
+            } else {
+                92.0
+            };
+            h += extra;
+        }
+    }
+    if accounts.iter().any(|a| !a.enabled) {
+        h += 28.0;
+    }
+    h.clamp(170.0, max_usable_height.max(240.0))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -42,70 +92,71 @@ pub(crate) fn render_hud(
     Frame::NONE
         .fill(palette.bg_root)
         .stroke(Stroke::new(1.0, palette.border_strong))
-        .corner_radius(CornerRadius::same(14))
-        .inner_margin(Margin::same(14))
+        .corner_radius(CornerRadius::same(13))
+        .inner_margin(Margin::symmetric(10, 9))
         .show(ui, |ui| {
-            // Header
+            ui.set_width(ui.available_width());
+
+            // 1. Compact Header Row (visual left-to-right: Burnrate [status] ... [Refresh] [Open] [×])
             let (left_action, right_action) = Sides::new().shrink_left().show(
                 ui,
                 |ui| {
                     let mut left = None;
-                    ui.vertical(|ui| {
-                        ui.spacing_mut().item_spacing.y = 1.0;
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                RichText::new("Burnrate")
-                                    .size(16.0)
-                                    .strong()
-                                    .color(palette.fg),
-                            );
-                            if let Some(upd) = update_available
-                                && ui
-                                    .small_button(
-                                        RichText::new(format!("v{}", upd.version))
-                                            .size(10.5)
-                                            .color(palette.ember),
-                                    )
-                                    .on_hover_text("Update available — open Settings")
-                                    .clicked()
-                            {
-                                left = Some(HudAction::OpenSettings);
-                            }
-                        });
-                        let summary = hud_summary_line(snapshots);
-                        let updated = newest_fetched_at(snapshots)
-                            .map(|ts| format!(" · {}", format::format_ago(ts)))
-                            .unwrap_or_default();
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
                         ui.label(
-                            RichText::new(format!("{summary}{updated}"))
-                                .size(11.0)
-                                .color(palette.fg_soft),
+                            RichText::new("Burnrate")
+                                .size(14.0)
+                                .strong()
+                                .color(palette.fg),
                         );
+                        hud_health_chip(ui, palette, snapshots);
+                        if let Some(ts) = newest_fetched_at(snapshots) {
+                            ui.label(
+                                RichText::new(format::format_ago(ts))
+                                    .size(10.5)
+                                    .color(palette.fg_faint),
+                            );
+                        }
+                        if let Some(upd) = update_available
+                            && ui
+                                .small_button(
+                                    RichText::new(format!("v{}", upd.version))
+                                        .size(10.0)
+                                        .color(palette.ember),
+                                )
+                                .on_hover_text("Update available — open Settings")
+                                .clicked()
+                        {
+                            left = Some(HudAction::OpenSettings);
+                        }
                     });
                     left
                 },
                 |ui| {
+                    // Sides lays out the right slot right-to-left, so add rightmost button first
+                    // to render visually left-to-right as: [Refresh] [Open] [×].
                     let mut right = None;
                     ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 5.0;
-                        let refresh_label = if busy { "…" } else { "Refresh" };
-                        if widgets::subtle_button(ui, palette, refresh_label, !busy)
-                            .on_hover_text("Refresh non-billable providers (AWS stays safe)")
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        if compact_header_btn(ui, palette, "×", true)
+                            .on_hover_text("Close HUD (Esc)")
                             .clicked()
                         {
-                            right = Some(HudAction::RefreshAllFree);
+                            right = Some(HudAction::CloseHud);
                         }
-                        if widgets::subtle_button(ui, palette, "Open", true)
+                        if compact_header_btn(ui, palette, "Open", true)
                             .on_hover_text("Open full Dashboard & Settings")
                             .clicked()
                         {
                             right = Some(HudAction::OpenDashboard);
                         }
-                        if widgets::subtle_button(ui, palette, "×", true)
-                            .on_hover_text("Close HUD (Esc)")
+                        let refresh_label = if busy { "…" } else { "Refresh" };
+                        if compact_header_btn(ui, palette, refresh_label, !busy)
+                            .on_hover_text("Refresh non-billable providers (AWS stays safe)")
                             .clicked()
                         {
-                            right = Some(HudAction::CloseHud);
+                            right = Some(HudAction::RefreshAllFree);
                         }
                     });
                     right
@@ -115,107 +166,159 @@ pub(crate) fn render_hud(
                 action = Some(a);
             }
 
-            ui.add_space(8.0);
-            let (sep_rect, _) =
-                ui.allocate_exact_size(egui::vec2(ui.available_width(), 1.0), egui::Sense::hover());
-            ui.painter()
-                .rect_filled(sep_rect, CornerRadius::ZERO, palette.border_subtle);
-            ui.add_space(8.0);
-
-            let mut first_card: HashMap<ProviderKind, &str> = HashMap::new();
-            let mut provider_counts: HashMap<ProviderKind, usize> = HashMap::new();
-            for snap in snapshots {
-                first_card
-                    .entry(snap.provider)
-                    .or_insert(snap.account_id.as_str());
-                *provider_counts.entry(snap.provider).or_default() += 1;
+            // 2. One-line Local Burn Summary Strip (replaces bulky per-card sparklines when collapsed)
+            if let Some(report) = local_usage.filter(|r| r.available) {
+                ui.add_space(6.0);
+                Frame::NONE
+                    .fill(palette.bg_elevated)
+                    .stroke(Stroke::new(1.0, palette.border_subtle))
+                    .corner_radius(CornerRadius::same(7))
+                    .inner_margin(Margin::symmetric(9, 4))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        Sides::new().shrink_left().show(
+                            ui,
+                            |ui| {
+                                ui.label(
+                                    RichText::new("Local Burn")
+                                        .size(11.0)
+                                        .strong()
+                                        .color(palette.fg_soft),
+                                );
+                            },
+                            |ui| {
+                                let proj = report
+                                    .total_projected_month_cost_usd
+                                    .map(|p| format!(" (~{}/mo)", format::format_usd(p)))
+                                    .unwrap_or_default();
+                                ui.label(
+                                    RichText::new(format!(
+                                        "Today {} · MTD {}{}",
+                                        format::format_usd(report.total_today_cost_usd),
+                                        format::format_usd(report.total_month_cost_usd),
+                                        proj
+                                    ))
+                                    .size(11.0)
+                                    .color(palette.fg),
+                                );
+                            },
+                        );
+                    });
             }
 
+            ui.add_space(7.0);
+
+            let mut provider_counts: HashMap<ProviderKind, usize> = HashMap::new();
+            for snap in snapshots {
+                *provider_counts.entry(snap.provider).or_default() += 1;
+            }
             let disabled_count = accounts.iter().filter(|a| !a.enabled).count();
 
+            // 3. Account Rows inside a single unified macOS list card (ScrollArea only engages if > screen height)
+            let scroll_max =
+                (ui.available_height() - if disabled_count > 0 { 26.0 } else { 0.0 }).max(100.0);
             ScrollArea::vertical()
-                .max_height(455.0)
+                .max_height(scroll_max)
                 .auto_shrink([false, true])
                 .show(ui, |ui| {
                     if snapshots.is_empty() {
                         widgets::compact_card_frame(palette).show(ui, |ui| {
                             ui.set_width(ui.available_width());
                             ui.vertical_centered(|ui| {
-                                ui.add_space(10.0);
+                                ui.add_space(8.0);
                                 ui.label(
                                     RichText::new("No active accounts yet.").color(palette.fg_soft),
                                 );
-                                ui.add_space(8.0);
+                                ui.add_space(6.0);
                                 if widgets::primary_button(ui, palette, "Open Dashboard").clicked()
                                 {
                                     action = Some(HudAction::OpenDashboard);
                                 }
-                                ui.add_space(10.0);
+                                ui.add_space(8.0);
                             });
                         });
                         return;
                     }
 
-                    ui.spacing_mut().item_spacing.y = 8.0;
-                    for snap in snapshots {
-                        let is_first = first_card
-                            .get(&snap.provider)
-                            .is_some_and(|id| *id == snap.account_id);
-                        let local = if is_first {
-                            local_usage.filter(|r| r.available).and_then(|r| {
-                                r.providers.iter().find(|p| p.provider == snap.provider)
-                            })
-                        } else {
-                            None
-                        };
-                        let multi_account =
-                            provider_counts.get(&snap.provider).copied().unwrap_or(0) > 1;
-                        let is_fetching = fetching_accounts.contains(&snap.account_id);
+                    Frame::NONE
+                        .fill(palette.bg_card)
+                        .stroke(Stroke::new(1.0, palette.border))
+                        .corner_radius(CornerRadius::same(10))
+                        .inner_margin(Margin::symmetric(0, 2))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.spacing_mut().item_spacing.y = 0.0;
 
-                        if let Some(card_action) = render_hud_card(
-                            ui,
-                            palette,
-                            snap,
-                            local,
-                            multi_account,
-                            is_fetching,
-                            expanded_id,
-                        ) {
-                            action = Some(card_action);
-                        }
-                    }
-
-                    if disabled_count > 0 {
-                        ui.add_space(4.0);
-                        Sides::new().shrink_left().show(
-                            ui,
-                            |ui| {
-                                ui.label(
-                                    RichText::new(format!(
-                                        "{disabled_count} account{} disabled",
-                                        if disabled_count == 1 { "" } else { "s" }
-                                    ))
-                                    .size(11.0)
-                                    .color(palette.fg_faint),
-                                );
-                            },
-                            |ui| {
-                                if widgets::subtle_button(ui, palette, "Manage", true).clicked() {
-                                    action = Some(HudAction::OpenDashboard);
+                            for (idx, snap) in snapshots.iter().enumerate() {
+                                if idx > 0 {
+                                    let (sep_rect, _) = ui.allocate_exact_size(
+                                        Vec2::new(ui.available_width(), 1.0),
+                                        Sense::hover(),
+                                    );
+                                    ui.painter().rect_filled(
+                                        sep_rect,
+                                        CornerRadius::ZERO,
+                                        palette.border_subtle,
+                                    );
                                 }
-                            },
-                        );
-                    }
+
+                                let account = accounts.iter().find(|a| a.id == snap.account_id);
+                                let local = local_usage.filter(|r| r.available).and_then(|r| {
+                                    r.providers.iter().find(|p| p.provider == snap.provider)
+                                });
+                                let multi_account =
+                                    provider_counts.get(&snap.provider).copied().unwrap_or(0) > 1;
+                                let is_fetching = fetching_accounts.contains(&snap.account_id);
+
+                                if let Some(row_action) = render_compact_hud_row(
+                                    ui,
+                                    palette,
+                                    snap,
+                                    account,
+                                    local,
+                                    multi_account,
+                                    is_fetching,
+                                    expanded_id,
+                                ) {
+                                    action = Some(row_action);
+                                }
+                            }
+                        });
                 });
+
+            // 4. Compact Disabled Accounts Footer (only if any accounts are disabled)
+            if disabled_count > 0 {
+                ui.add_space(6.0);
+                Sides::new().shrink_left().show(
+                    ui,
+                    |ui| {
+                        ui.label(
+                            RichText::new(format!(
+                                "{disabled_count} account{} disabled",
+                                if disabled_count == 1 { "" } else { "s" }
+                            ))
+                            .size(10.5)
+                            .color(palette.fg_faint),
+                        );
+                    },
+                    |ui| {
+                        if compact_header_btn(ui, palette, "Manage", true).clicked() {
+                            action = Some(HudAction::OpenDashboard);
+                        }
+                    },
+                );
+            }
         });
 
     action
 }
 
-fn render_hud_card(
+#[allow(clippy::too_many_arguments)]
+fn render_compact_hud_row(
     ui: &mut Ui,
     palette: Palette,
     snapshot: &UsageSnapshot,
+    account: Option<&AccountView>,
     local: Option<&ProviderLocalUsage>,
     multi_account: bool,
     is_fetching: bool,
@@ -223,247 +326,465 @@ fn render_hud_card(
 ) -> Option<HudAction> {
     let mut action = None;
     let is_expanded = expanded_id.as_deref() == Some(snapshot.account_id.as_str());
+    let buckets = format::display_buckets(snapshot);
+    let primary = pick_primary_bucket(&buckets);
 
-    widgets::compact_card_frame(palette).show(ui, |ui| {
-        ui.set_width(ui.available_width());
-        ui.vertical(|ui| {
-            ui.spacing_mut().item_spacing.y = 6.0;
-
-            Sides::new().shrink_left().show(
+    let mut toggle_clicked = false;
+    // Compact 1-line summary row
+    Frame::NONE
+        .fill(if is_expanded {
+            palette.bg_elevated
+        } else {
+            Color32::TRANSPARENT
+        })
+        .inner_margin(Margin::symmetric(10, 6))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            let (left_toggle, right_toggle) = Sides::new().shrink_left().show(
                 ui,
                 |ui| {
+                    let mut clicked = false;
                     ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 8.0;
-                        widgets::provider_badge(ui, snapshot.provider, true);
-                        ui.vertical(|ui| {
-                            ui.spacing_mut().item_spacing.y = 0.0;
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 5.0;
-                                let plan_reserve =
-                                    snapshot.subscription.as_ref().map_or(0.0, |sub| {
-                                        ui.painter()
-                                            .layout_no_wrap(
-                                                sub.plan_label.clone(),
-                                                egui::FontId::proportional(10.5),
-                                                palette.accent,
-                                            )
-                                            .size()
-                                            .x
-                                            + 8.0
-                                    });
-                                let label_max_w = (ui.available_width() - plan_reserve).max(36.0);
-                                ui.scope(|ui| {
-                                    ui.set_max_width(label_max_w);
-                                    ui.add(
-                                        egui::Label::new(
-                                            RichText::new(&snapshot.label)
-                                                .size(13.0)
-                                                .strong()
-                                                .color(palette.fg),
-                                        )
-                                        .truncate(),
-                                    );
-                                });
-                                if let Some(sub) = &snapshot.subscription {
-                                    ui.add(
-                                        egui::Label::new(
-                                            RichText::new(&sub.plan_label)
-                                                .size(10.5)
-                                                .color(palette.accent),
-                                        )
-                                        .truncate(),
-                                    );
-                                }
-                            });
-                            if let Some(email) = &snapshot.email {
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(email).size(10.5).color(palette.fg_faint),
-                                    )
-                                    .truncate(),
-                                );
+                        ui.spacing_mut().item_spacing.x = 7.0;
+                        micro_provider_badge(ui, snapshot.provider);
+                        let plan_reserve = snapshot.subscription.as_ref().map_or(0.0, |sub| {
+                            ui.painter()
+                                .layout_no_wrap(
+                                    sub.plan_label.clone(),
+                                    FontId::proportional(10.0),
+                                    palette.accent,
+                                )
+                                .size()
+                                .x
+                                + 8.0
+                        });
+                        let label_max_w = (ui.available_width() - plan_reserve).max(40.0);
+                        ui.scope(|ui| {
+                            ui.set_max_width(label_max_w);
+                            let resp = ui.add(
+                                egui::Label::new(
+                                    RichText::new(&snapshot.label)
+                                        .size(12.5)
+                                        .strong()
+                                        .color(palette.fg),
+                                )
+                                .truncate()
+                                .sense(Sense::click()),
+                            );
+                            if resp.clicked() {
+                                clicked = true;
                             }
                         });
+                        if let Some(sub) = &snapshot.subscription {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(&sub.plan_label)
+                                        .size(10.0)
+                                        .color(palette.accent),
+                                )
+                                .truncate(),
+                            );
+                        }
                     });
+                    clicked
                 },
                 |ui| {
+                    // Added rightmost-first inside Sides right_to_left so visual order
+                    // left-to-right is: [micro-bar] [value / error / Fetch] [+N] [●] [▸]
+                    let mut clicked = false;
                     ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 5.0;
-                        widgets::status_pill(ui, palette, snapshot.status, true);
-                        if snapshot.provider.is_billable()
-                            || snapshot.status == SnapshotStatus::ManualPending
+                        ui.spacing_mut().item_spacing.x = 6.0;
+
+                        let chev = if is_expanded { "▾" } else { "▸" };
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new(chev).size(11.0).color(palette.fg_soft),
+                                )
+                                .fill(Color32::TRANSPARENT)
+                                .stroke(Stroke::NONE)
+                                .min_size(Vec2::new(18.0, 18.0)),
+                            )
+                            .on_hover_text(if is_expanded {
+                                "Collapse details"
+                            } else {
+                                "Expand details"
+                            })
+                            .clicked()
                         {
+                            clicked = true;
+                        }
+
+                        status_dot(ui, palette, snapshot.status);
+
+                        if snapshot.status == SnapshotStatus::ManualPending {
                             let btn_label = if is_fetching { "…" } else { "Fetch" };
-                            if widgets::subtle_button(ui, palette, btn_label, !is_fetching)
-                                .clicked()
-                            {
+                            if compact_header_btn(ui, palette, btn_label, !is_fetching).clicked() {
                                 action = Some(HudAction::RefreshSingleAccount(
                                     snapshot.account_id.clone(),
                                 ));
                             }
-                        }
-                        let chev = if is_expanded { "▾" } else { "▸" };
-                        if ui.small_button(chev).clicked() {
-                            if is_expanded {
-                                *expanded_id = None;
-                            } else {
-                                *expanded_id = Some(snapshot.account_id.clone());
+                        } else if snapshot.status == SnapshotStatus::Error && buckets.is_empty() {
+                            let raw = snapshot.message.as_deref().unwrap_or("Refresh error");
+                            let badge = format::hud_error_badge(raw);
+                            let resp = ui.add(
+                                egui::Label::new(
+                                    RichText::new(&badge).size(11.0).color(palette.crit),
+                                )
+                                .sense(Sense::click()),
+                            );
+                            if resp.clicked() {
+                                clicked = true;
                             }
+                            resp.on_hover_text("Click to inspect full error details");
+                        } else if let Some(bucket) = primary {
+                            if buckets.len() > 1 {
+                                let extra = buckets.len() - 1;
+                                let summary_tip = buckets
+                                    .iter()
+                                    .map(|b| {
+                                        format!("{}: {}", b.label, format::format_bucket_value(b))
+                                    })
+                                    .collect::<Vec<_>>()
+                                    .join("\n");
+                                ui.label(
+                                    RichText::new(format!("+{extra}"))
+                                        .size(10.0)
+                                        .color(palette.fg_faint),
+                                )
+                                .on_hover_text(summary_tip);
+                            }
+
+                            let val_color = match bucket.status {
+                                SnapshotStatus::Exhausted | SnapshotStatus::Error => palette.crit,
+                                SnapshotStatus::Warning => palette.warn,
+                                _ => palette.fg,
+                            };
+                            let val_str = format::format_compact_bucket_value(bucket);
+                            let val_resp = ui.add(
+                                egui::Label::new(
+                                    RichText::new(val_str).size(11.5).strong().color(val_color),
+                                )
+                                .sense(Sense::click()),
+                            );
+                            if val_resp.clicked() {
+                                clicked = true;
+                            }
+
+                            if let Some(frac) = format::bucket_bar_fraction(bucket) {
+                                let (bar_fg, _) = palette.status_colors(bucket.status);
+                                micro_progress_bar(ui, palette, frac, bar_fg);
+                            }
+                        } else {
+                            ui.label(
+                                RichText::new(snapshot.status.short_label())
+                                    .size(11.0)
+                                    .color(palette.fg_soft),
+                            );
                         }
                     });
+                    clicked
                 },
             );
+            toggle_clicked = left_toggle || right_toggle;
+        });
+    if toggle_clicked {
+        toggle_expanded(expanded_id, &snapshot.account_id);
+    }
 
-            let buckets = format::display_buckets(snapshot);
-            if !buckets.is_empty() {
+    // Inline expandable detail drawer (all buckets, sparkline, full raw error + Copy, actions)
+    if is_expanded {
+        Frame::NONE
+            .fill(palette.bg_elevated)
+            .inner_margin(Margin {
+                left: 12,
+                right: 12,
+                top: 4,
+                bottom: 10,
+            })
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
                 ui.vertical(|ui| {
-                    ui.spacing_mut().item_spacing.y = 5.0;
-                    for bucket in buckets {
-                        widgets::quota_bucket_row(ui, palette, bucket, true);
-                    }
-                });
-            }
+                    ui.spacing_mut().item_spacing.y = 6.0;
 
-            if let Some(usage) = local {
-                ui.horizontal(|ui| {
-                    let accent = provider_accent(snapshot.provider);
-                    widgets::sparkline(ui, palette, &usage.daily, Vec2::new(56.0, 16.0), accent);
-                    ui.label(
-                        RichText::new(format!(
-                            "Today {} · MTD {}{}",
-                            format::format_usd(usage.today_cost_usd),
-                            format::format_usd(usage.month_cost_usd),
-                            usage
-                                .projected_month_cost_usd
-                                .map(|p| format!(" · ~{}/mo", format::format_usd(p)))
-                                .unwrap_or_default()
-                        ))
-                        .size(10.5)
-                        .color(palette.fg_soft),
-                    );
-                });
-                if multi_account {
-                    ui.label(
-                        RichText::new("Local sessions span all accounts on this machine")
-                            .size(10.0)
-                            .color(palette.fg_faint),
-                    );
-                }
-            }
-
-            if is_expanded {
-                let (sep_rect, _) = ui.allocate_exact_size(
-                    egui::vec2(ui.available_width(), 1.0),
-                    egui::Sense::hover(),
-                );
-                ui.painter()
-                    .rect_filled(sep_rect, CornerRadius::ZERO, palette.border_subtle);
-                Sides::new().shrink_left().show(
-                    ui,
-                    |ui| {
-                        ui.label(
-                            RichText::new(format!(
-                                "Fetched {}",
-                                format::format_ago(snapshot.fetched_at)
-                            ))
-                            .size(10.5)
-                            .color(palette.fg_faint),
+                    if let Some(email) = &snapshot.email {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(format!(
+                                    "{} · {email}",
+                                    snapshot.provider.display_name()
+                                ))
+                                .size(11.0)
+                                .color(palette.fg_soft),
+                            )
+                            .truncate(),
                         );
-                    },
-                    |ui| {
-                        let btn = if is_fetching {
-                            "Fetching…"
-                        } else {
-                            "Fetch now"
-                        };
-                        if widgets::subtle_button(ui, palette, btn, !is_fetching).clicked() {
-                            action =
-                                Some(HudAction::RefreshSingleAccount(snapshot.account_id.clone()));
+                    }
+
+                    if !buckets.is_empty() {
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 5.0;
+                            for bucket in &buckets {
+                                widgets::quota_bucket_row(ui, palette, bucket, true);
+                            }
+                        });
+                    }
+
+                    if let Some(usage) = local {
+                        ui.horizontal(|ui| {
+                            let accent = provider_accent(snapshot.provider);
+                            widgets::sparkline(
+                                ui,
+                                palette,
+                                &usage.daily,
+                                Vec2::new(50.0, 14.0),
+                                accent,
+                            );
+                            ui.label(
+                                RichText::new(format!(
+                                    "Today {} · MTD {}{}",
+                                    format::format_usd(usage.today_cost_usd),
+                                    format::format_usd(usage.month_cost_usd),
+                                    usage
+                                        .projected_month_cost_usd
+                                        .map(|p| format!(" · ~{}/mo", format::format_usd(p)))
+                                        .unwrap_or_default()
+                                ))
+                                .size(10.5)
+                                .color(palette.fg_soft),
+                            );
+                        });
+                        if multi_account {
+                            ui.label(
+                                RichText::new("Local sessions span all accounts on this machine")
+                                    .size(10.0)
+                                    .color(palette.fg_faint),
+                            );
                         }
-                    },
-                );
-                if let Some(msg) = &snapshot.message {
-                    Frame::NONE
-                        .fill(if snapshot.status == SnapshotStatus::Error {
-                            palette.crit_bg
-                        } else {
-                            palette.bg_elevated
-                        })
-                        .corner_radius(CornerRadius::same(7))
-                        .inner_margin(Margin::symmetric(8, 6))
-                        .show(ui, |ui| {
-                            ui.set_width(ui.available_width());
-                            ui.vertical(|ui| {
-                                ui.spacing_mut().item_spacing.y = 4.0;
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(msg).size(11.0).monospace().color(
-                                            if snapshot.status == SnapshotStatus::Error {
-                                                palette.crit
-                                            } else {
-                                                palette.fg_soft
-                                            },
-                                        ),
-                                    )
-                                    .wrap(),
-                                );
-                                if snapshot.status == SnapshotStatus::Error
-                                    && ui.small_button("Copy error").clicked()
+                    }
+
+                    if let Some(msg) = &snapshot.message {
+                        Frame::NONE
+                            .fill(if snapshot.status == SnapshotStatus::Error {
+                                palette.crit_bg
+                            } else {
+                                palette.bg_card
+                            })
+                            .stroke(Stroke::new(
+                                1.0,
+                                if snapshot.status == SnapshotStatus::Error {
+                                    palette.crit
+                                } else {
+                                    palette.border_subtle
+                                },
+                            ))
+                            .corner_radius(CornerRadius::same(7))
+                            .inner_margin(Margin::symmetric(8, 6))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.vertical(|ui| {
+                                    ui.spacing_mut().item_spacing.y = 4.0;
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(msg).size(10.5).monospace().color(
+                                                if snapshot.status == SnapshotStatus::Error {
+                                                    palette.crit
+                                                } else {
+                                                    palette.fg_soft
+                                                },
+                                            ),
+                                        )
+                                        .wrap(),
+                                    );
+                                    if snapshot.status == SnapshotStatus::Error
+                                        && ui.small_button("Copy error").clicked()
+                                    {
+                                        ui.ctx().copy_text(msg.clone());
+                                    }
+                                });
+                            });
+                    }
+
+                    // Expanded action footer (visual left-to-right: Updated Xm ago ... [Re-auth] [Fetch] [Edit])
+                    Sides::new().shrink_left().show(
+                        ui,
+                        |ui| {
+                            ui.label(
+                                RichText::new(format!(
+                                    "Updated {}",
+                                    format::format_ago(snapshot.fetched_at)
+                                ))
+                                .size(10.5)
+                                .color(palette.fg_faint),
+                            );
+                        },
+                        |ui| {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 5.0;
+                                if compact_header_btn(ui, palette, "Edit", true).clicked() {
+                                    action =
+                                        Some(HudAction::EditAccount(snapshot.account_id.clone()));
+                                }
+                                let fetch_lbl = if is_fetching { "…" } else { "Fetch" };
+                                if compact_header_btn(ui, palette, fetch_lbl, !is_fetching)
+                                    .clicked()
                                 {
-                                    ui.ctx().copy_text(msg.clone());
+                                    action = Some(HudAction::RefreshSingleAccount(
+                                        snapshot.account_id.clone(),
+                                    ));
+                                }
+                                if snapshot.status == SnapshotStatus::Error
+                                    && account.is_some_and(AccountView::can_reauth)
+                                    && ui
+                                        .add(
+                                            egui::Button::new(
+                                                RichText::new("Re-auth")
+                                                    .size(11.0)
+                                                    .strong()
+                                                    .color(palette.accent_fg),
+                                            )
+                                            .fill(palette.accent)
+                                            .stroke(Stroke::NONE)
+                                            .corner_radius(CornerRadius::same(6)),
+                                        )
+                                        .clicked()
+                                {
+                                    action =
+                                        Some(HudAction::ReauthAccount(snapshot.account_id.clone()));
                                 }
                             });
-                        });
-                }
-            } else if let Some(msg) = &snapshot.message
-                && matches!(
-                    snapshot.status,
-                    SnapshotStatus::Error | SnapshotStatus::ManualPending | SnapshotStatus::Stale
-                )
-            {
-                let concise = if snapshot.status == SnapshotStatus::Error {
-                    format::concise_error_message(msg)
-                } else {
-                    msg.clone()
-                };
-                let label_resp = ui.add(
-                    egui::Label::new(RichText::new(&concise).size(11.5).color(
-                        if snapshot.status == SnapshotStatus::Error {
-                            palette.crit
-                        } else {
-                            palette.fg_soft
                         },
-                    ))
-                    .wrap(),
-                );
-                if snapshot.status == SnapshotStatus::Error && concise != *msg {
-                    label_resp.on_hover_text("Click ▸ to view full error details");
-                }
-            }
-        });
-    });
+                    );
+                });
+            });
+    }
 
     action
 }
 
-fn hud_summary_line(snapshots: &[UsageSnapshot]) -> &'static str {
-    if snapshots
-        .iter()
-        .any(|s| matches!(s.status, SnapshotStatus::Exhausted | SnapshotStatus::Error))
-    {
-        "Critical usage"
-    } else if snapshots
-        .iter()
-        .any(|s| s.status == SnapshotStatus::Warning)
-    {
-        "Approaching a limit"
-    } else if snapshots.iter().any(|s| s.status == SnapshotStatus::Stale) {
-        "Data is stale"
-    } else if snapshots.is_empty() {
-        "No enabled accounts"
+fn toggle_expanded(expanded_id: &mut Option<String>, id: &str) {
+    if expanded_id.as_deref() == Some(id) {
+        *expanded_id = None;
     } else {
-        "All quotas healthy"
+        *expanded_id = Some(id.to_string());
     }
+}
+
+/// Pick the most urgent / informative bucket to represent an account on a
+/// single compact HUD row (Exhausted > Error > Warning > lowest remaining %).
+fn pick_primary_bucket<'a>(buckets: &[&'a UsageBucketSnapshot]) -> Option<&'a UsageBucketSnapshot> {
+    fn rank(status: SnapshotStatus) -> u8 {
+        match status {
+            SnapshotStatus::Exhausted => 4,
+            SnapshotStatus::Error => 3,
+            SnapshotStatus::Warning => 2,
+            SnapshotStatus::Stale => 1,
+            _ => 0,
+        }
+    }
+    buckets.iter().copied().max_by(|a, b| {
+        rank(a.status).cmp(&rank(b.status)).then_with(|| {
+            let a_rem = a.remaining.unwrap_or(f64::INFINITY);
+            let b_rem = b.remaining.unwrap_or(f64::INFINITY);
+            b_rem
+                .partial_cmp(&a_rem)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        })
+    })
+}
+
+fn micro_provider_badge(ui: &mut Ui, provider: ProviderKind) {
+    let accent = provider_accent(provider);
+    let bg = Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 30);
+    let border = Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 85);
+    let (rect, _) = ui.allocate_exact_size(Vec2::splat(20.0), Sense::hover());
+    let radius = CornerRadius::same(5);
+    let painter = ui.painter();
+    painter.rect_filled(rect, radius, bg);
+    painter.rect_stroke(
+        rect,
+        radius,
+        Stroke::new(1.0, border),
+        egui::StrokeKind::Inside,
+    );
+    painter.text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        provider.short_badge(),
+        FontId::proportional(8.5),
+        accent,
+    );
+}
+
+fn status_dot(ui: &mut Ui, palette: Palette, status: SnapshotStatus) {
+    let (fg, _) = palette.status_colors(status);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
+    ui.painter().circle_filled(rect.center(), 3.5, fg);
+    resp.on_hover_text(status.long_label());
+}
+
+fn micro_progress_bar(ui: &mut Ui, palette: Palette, fraction: f32, fg: Color32) {
+    let size = Vec2::new(48.0, 5.0);
+    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+    let radius = CornerRadius::same(3);
+    let painter = ui.painter();
+    painter.rect_filled(rect, radius, palette.track);
+    let clamped = fraction.clamp(0.0, 1.0);
+    let fill_w = (rect.width() * clamped).max(if clamped > 0.0 { 3.5 } else { 0.0 });
+    if fill_w > 0.0 {
+        let fill_rect = Rect::from_min_size(rect.min, Vec2::new(fill_w, rect.height()));
+        painter.rect_filled(fill_rect, radius, fg);
+    }
+}
+
+fn hud_health_chip(ui: &mut Ui, palette: Palette, snapshots: &[UsageSnapshot]) {
+    let critical = snapshots
+        .iter()
+        .filter(|s| matches!(s.status, SnapshotStatus::Exhausted | SnapshotStatus::Error))
+        .count();
+    let warnings = snapshots
+        .iter()
+        .filter(|s| s.status == SnapshotStatus::Warning)
+        .count();
+
+    let (text, fg, bg) = if critical > 0 {
+        (format!("{critical} Crit"), palette.crit, palette.crit_bg)
+    } else if warnings > 0 {
+        (format!("{warnings} Low"), palette.warn, palette.warn_bg)
+    } else if snapshots.is_empty() {
+        ("Empty".to_string(), palette.fg_soft, palette.bg_elevated)
+    } else {
+        ("All OK".to_string(), palette.ok, palette.ok_bg)
+    };
+
+    let font = FontId::proportional(10.0);
+    let galley = ui.painter().layout_no_wrap(text, font, fg);
+    let pad_x = 7.0;
+    let width = galley.size().x + pad_x * 2.0;
+    let height = 18.0;
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
+    let radius = CornerRadius::same(9);
+    let painter = ui.painter();
+    painter.rect_filled(rect, radius, bg);
+    painter.galley(
+        Pos2::new(rect.left() + pad_x, rect.center().y - galley.size().y * 0.5),
+        galley,
+        fg,
+    );
+}
+
+fn compact_header_btn(ui: &mut Ui, palette: Palette, text: &str, enabled: bool) -> egui::Response {
+    ui.scope(|ui| {
+        ui.spacing_mut().button_padding = Vec2::new(7.0, 2.5);
+        ui.add_enabled(
+            enabled,
+            egui::Button::new(RichText::new(text).size(11.0).color(palette.fg))
+                .fill(palette.bg_elevated)
+                .stroke(Stroke::new(1.0, palette.border))
+                .corner_radius(CornerRadius::same(6)),
+        )
+    })
+    .inner
 }
 
 fn newest_fetched_at(snapshots: &[UsageSnapshot]) -> Option<chrono::DateTime<chrono::Utc>> {
