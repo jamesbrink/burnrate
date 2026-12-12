@@ -1,17 +1,21 @@
-//! Accounts management view, Add/Edit account modal, and interactive Login / Device-Auth modal.
+//! Accounts management view, native Add/Edit account dialog, and interactive Login / Device-Auth dialog.
 
-use egui::{ComboBox, RichText, ScrollArea, Ui, containers::Sides};
+use egui::{
+    Color32, ComboBox, CornerRadius, Frame, Margin, RichText, ScrollArea, Sense, Stroke, Ui, Vec2,
+    containers::Sides,
+};
 
 use crate::{
     models::{
-        AWS_COST_PER_REQUEST_USD, AccountInput, AccountView, AwsCategoryConfig, AwsCostFilter,
-        CopilotPlan, LoginMethod, ProviderKind, RefreshPolicy, SecretStorageMode,
-        estimate_aws_monthly_cost,
+        AWS_COST_PER_REQUEST_USD, AWS_MIN_REFRESH_INTERVAL_SECS, AccountInput, AccountView,
+        AppSettings, AwsCategoryConfig, AwsCostFilter, CopilotPlan, LoginMethod, ProviderKind,
+        RefreshPolicy, SecretStorageMode, SnapshotStatus, UsageSnapshot, estimate_aws_monthly_cost,
+        format_duration_short,
     },
     providers::aws,
 };
 
-use super::{theme::Palette, widgets};
+use super::{format, theme::Palette, widgets};
 
 pub(crate) enum AccountsAction {
     DetectAccounts,
@@ -23,6 +27,7 @@ pub(crate) enum AccountsAction {
     RemoveAccount(String),
     LogoutAccount(String),
     ReorderAccounts(Vec<String>),
+    OpenDetail(String),
     StartLogin {
         provider: ProviderKind,
         method: LoginMethod,
@@ -194,10 +199,10 @@ pub(crate) fn render_accounts(
     ui: &mut Ui,
     palette: Palette,
     accounts: &[AccountView],
-    snapshots: &[crate::models::UsageSnapshot],
+    snapshots: &[UsageSnapshot],
+    settings: &AppSettings,
     editor: &mut Option<AccountEditorState>,
     confirm_delete_id: &mut Option<String>,
-    login_ui: &mut Option<ActiveLoginUi>,
     busy: bool,
 ) -> Option<AccountsAction> {
     let mut action = None;
@@ -271,13 +276,15 @@ pub(crate) fn render_accounts(
 
         for (idx, account) in accounts.iter().enumerate() {
             let is_being_dragged = dragging_from_idx == Some(idx);
+            let snap = snapshots.iter().find(|s| s.account_id == account.id);
             let mut frame = widgets::card_frame(palette);
             if is_being_dragged {
                 frame = frame
                     .fill(palette.bg_card_hover)
-                    .stroke(egui::Stroke::new(1.5, palette.accent));
+                    .stroke(Stroke::new(1.5, palette.accent));
             }
 
+            let mut left_open_clicked = false;
             let card_resp = frame.show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 Sides::new().shrink_left().show(
@@ -294,77 +301,106 @@ pub(crate) fn render_accounts(
                             if grip_resp.drag_started() {
                                 started_drag_id = Some(account.id.clone());
                             }
-                            widgets::provider_badge(ui, account.provider, false);
-                            ui.vertical(|ui| {
-                                ui.spacing_mut().item_spacing.y = 2.0;
-                                ui.horizontal(|ui| {
-                                    ui.spacing_mut().item_spacing.x = 6.0;
-                                    let mut badge_reserve = 0.0;
-                                    if account.auto_detected {
-                                        badge_reserve += 36.0;
-                                    }
-                                    if account.provider.is_billable() {
-                                        badge_reserve += 52.0;
-                                    }
-                                    let label_max_w =
-                                        (ui.available_width() - badge_reserve).max(48.0);
-                                    ui.scope(|ui| {
-                                        ui.set_max_width(label_max_w);
-                                        ui.add(
-                                            egui::Label::new(
-                                                RichText::new(&account.label)
-                                                    .size(14.0)
+
+                            let ident_resp = ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 10.0;
+                                widgets::provider_badge(ui, account.provider, false);
+                                ui.vertical(|ui| {
+                                    ui.spacing_mut().item_spacing.y = 2.0;
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 6.0;
+                                        let mut badge_reserve = 0.0;
+                                        if account.auto_detected {
+                                            badge_reserve += 36.0;
+                                        }
+                                        if account.provider.is_billable() {
+                                            badge_reserve += 52.0;
+                                        }
+                                        let label_max_w =
+                                            (ui.available_width() - badge_reserve).max(48.0);
+                                        ui.scope(|ui| {
+                                            ui.set_max_width(label_max_w);
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(&account.label)
+                                                        .size(14.0)
+                                                        .strong()
+                                                        .color(palette.fg),
+                                                )
+                                                .truncate(),
+                                            );
+                                        });
+                                        if account.auto_detected {
+                                            ui.label(
+                                                RichText::new("Auto")
+                                                    .size(10.5)
                                                     .strong()
-                                                    .color(palette.fg),
-                                            )
-                                            .truncate(),
-                                        );
+                                                    .color(palette.accent),
+                                            );
+                                        }
+                                        if account.provider.is_billable() {
+                                            ui.label(
+                                                RichText::new("Billable")
+                                                    .size(10.5)
+                                                    .strong()
+                                                    .color(palette.warn),
+                                            );
+                                        }
                                     });
-                                    if account.auto_detected {
-                                        ui.label(
-                                            RichText::new("Auto")
-                                                .size(10.5)
-                                                .strong()
-                                                .color(palette.accent),
-                                        );
+                                    let mut meta =
+                                        vec![account.provider.display_name().to_string()];
+                                    if let Some(email) = &account.email {
+                                        meta.push(email.clone());
                                     }
-                                    if account.provider.is_billable() {
-                                        ui.label(
-                                            RichText::new("Billable")
-                                                .size(10.5)
-                                                .strong()
-                                                .color(palette.warn),
-                                        );
+                                    let refresh_label = if account.provider.is_billable()
+                                        && account.refresh_policy == RefreshPolicy::Inherit
+                                    {
+                                        format!(
+                                            "Default ({})",
+                                            settings.aws_default_policy.label()
+                                        )
+                                    } else {
+                                        account.refresh_policy.label()
+                                    };
+                                    meta.push(format!("Refresh: {refresh_label}"));
+                                    if let Some(profile) = &account.aws_profile {
+                                        meta.push(format!("Profile: {profile}"));
                                     }
+                                    if account.has_secret {
+                                        meta.push(match account.secret_storage {
+                                            SecretStorageMode::Keyring => {
+                                                "Keyring vault".to_string()
+                                            }
+                                            SecretStorageMode::Plaintext => "Plaintext".to_string(),
+                                        });
+                                    }
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(meta.join(" · "))
+                                                .size(11.5)
+                                                .color(palette.fg_soft),
+                                        )
+                                        .truncate(),
+                                    );
                                 });
-                                let mut meta = vec![account.provider.display_name().to_string()];
-                                if let Some(email) = &account.email {
-                                    meta.push(email.clone());
-                                }
-                                meta.push(format!("Refresh: {}", account.refresh_policy.label()));
-                                if let Some(profile) = &account.aws_profile {
-                                    meta.push(format!("Profile: {profile}"));
-                                }
-                                if account.has_secret {
-                                    meta.push(match account.secret_storage {
-                                        SecretStorageMode::Keyring => "Keyring vault".to_string(),
-                                        SecretStorageMode::Plaintext => "Plaintext".to_string(),
-                                    });
-                                }
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(meta.join(" · "))
-                                            .size(11.5)
-                                            .color(palette.fg_soft),
-                                    )
-                                    .truncate(),
-                                );
                             });
+                            let click_resp = ui
+                                .interact(
+                                    ident_resp.response.rect,
+                                    ui.make_persistent_id(("account_row_click", account.id.as_str())),
+                                    Sense::click(),
+                                )
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .on_hover_text("Click to view usage details & insights");
+                            if click_resp.clicked() && dragging_from_idx.is_none() {
+                                left_open_clicked = true;
+                            }
                         });
                     },
                     |ui| {
                         // Sides lays out right slot right-to-left, so add rightmost control first
-                        // to render visually left-to-right as: [✓] [Re-auth] [Edit] [Remove].
+                        // to render visually left-to-right as:
+                        // [usage bar / error pill] [✓] [Re-auth] [Edit] [Remove].
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 5.0;
                             if confirm_delete_id.as_deref() == Some(account.id.as_str()) {
@@ -388,15 +424,12 @@ pub(crate) fn render_accounts(
                                     *confirm_delete_id = Some(account.id.clone());
                                 }
                                 if widgets::subtle_button(ui, palette, "Edit", true).clicked() {
-                                    let snap_err = snapshots
-                                        .iter()
-                                        .find(|s| {
-                                            s.account_id == account.id
-                                                && matches!(
-                                                    s.status,
-                                                    crate::models::SnapshotStatus::Error
-                                                        | crate::models::SnapshotStatus::Stale
-                                                )
+                                    let snap_err = snap
+                                        .filter(|s| {
+                                            matches!(
+                                                s.status,
+                                                SnapshotStatus::Error | SnapshotStatus::Stale
+                                            )
                                         })
                                         .and_then(|s| s.message.clone());
                                     *editor =
@@ -425,11 +458,20 @@ pub(crate) fn render_accounts(
                                         enabled,
                                     });
                                 }
+                                ui.add_space(6.0);
+                                if render_account_row_status(ui, palette, account, snap)
+                                    && dragging_from_idx.is_none()
+                                {
+                                    action = Some(AccountsAction::OpenDetail(account.id.clone()));
+                                }
                             }
                         });
                     },
                 );
             });
+            if left_open_clicked && action.is_none() {
+                action = Some(AccountsAction::OpenDetail(account.id.clone()));
+            }
             row_rects.push(card_resp.response.rect);
         }
 
@@ -484,172 +526,389 @@ pub(crate) fn render_accounts(
         });
     });
 
-    // Account Add / Edit modal window
-    if let Some(state) = editor.as_mut() {
-        let mut close_modal = false;
-        let title = if state.editing_id.is_some() {
-            "Edit Account"
-        } else {
-            "Add Account"
-        };
-        egui::Window::new(title)
-            .collapsible(false)
-            .resizable(true)
-            .default_width(500.0)
-            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-            .show(ui.ctx(), |ui| {
-                ScrollArea::vertical().max_height(520.0).show(ui, |ui| {
-                    if let Some(modal_action) = render_editor_body(ui, palette, state) {
-                        action = Some(modal_action);
-                        close_modal = true;
-                    }
-                    ui.add_space(10.0);
-                    ui.separator();
-                    ui.add_space(6.0);
-                    ui.horizontal(|ui| {
-                        if ui.button("Save Account").clicked() {
-                            match state.to_input() {
-                                Ok(input) => {
-                                    action = Some(AccountsAction::SaveAccount(input));
-                                    close_modal = true;
-                                }
-                                Err(err) => state.error = Some(err),
-                            }
-                        }
-                        if ui.button("Cancel").clicked() {
-                            close_modal = true;
-                        }
-                        if let Some(ref edit_id) = state.editing_id
-                            && state.provider.supports_browser_login()
-                            && state.has_managed_cli_dir
-                        {
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    if ui
-                                        .button(
-                                            RichText::new("Sign Out & Remove").color(palette.crit),
-                                        )
-                                        .clicked()
-                                    {
-                                        action =
-                                            Some(AccountsAction::LogoutAccount(edit_id.clone()));
-                                        close_modal = true;
-                                    }
-                                },
-                            );
-                        }
-                    });
-                });
-            });
-        if close_modal {
-            *editor = None;
-        }
+    action
+}
+
+/// Renders an inline usage bar + compact value, or a crisp error/status badge on
+/// an Accounts list row. Returns `true` when clicked to open Account Details.
+fn render_account_row_status(
+    ui: &mut Ui,
+    palette: Palette,
+    account: &AccountView,
+    snapshot: Option<&UsageSnapshot>,
+) -> bool {
+    if !account.enabled {
+        paint_compact_badge(ui, "Disabled", palette.fg_faint, palette.bg_elevated, None);
+        return false;
     }
 
-    // Active Interactive Login / Device-Auth modal
-    if let Some(login) = login_ui.as_mut() {
-        let mut cancel_clicked = false;
-        egui::Window::new(format!("Sign in — {}", login.provider.display_name()))
-            .collapsible(false)
-            .resizable(false)
-            .default_width(440.0)
-            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-            .show(ui.ctx(), |ui| {
-                ui.vertical(|ui| {
-                    let method_note = match login.method {
-                        LoginMethod::Browser => "Authenticating via official provider CLI…",
-                        LoginMethod::DeviceAuth => "Device token authorization in progress…",
-                    };
-                    ui.label(RichText::new(method_note).color(palette.fg_soft));
-                    ui.add_space(6.0);
+    let Some(snap) = snapshot else {
+        paint_compact_badge(ui, "Pending", palette.fg_faint, palette.bg_elevated, None);
+        return false;
+    };
 
-                    if let Some(code) = &login.device_code {
-                        widgets::compact_card_frame(palette).show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.label(RichText::new("Device Code:").color(palette.fg_soft));
-                                ui.label(
-                                    RichText::new(code)
-                                        .size(18.0)
-                                        .strong()
-                                        .monospace()
-                                        .color(palette.ember),
-                                );
-                                if ui.small_button("Copy").clicked() {
-                                    ui.ctx().copy_text(code.clone());
-                                }
-                            });
-                        });
-                        ui.add_space(4.0);
+    match snap.status {
+        SnapshotStatus::Error => {
+            let raw = snap.message.as_deref().unwrap_or("Error");
+            let badge = format::hud_error_badge(raw);
+            let tip = format!(
+                "{}\n\nClick to view full error & insights",
+                format::concise_error_message(raw)
+            );
+            paint_compact_badge(ui, &badge, palette.crit, palette.crit_bg, Some(&tip))
+        }
+        SnapshotStatus::Stale => {
+            let raw = snap.message.as_deref().unwrap_or("Showing cached data");
+            let tip = format!(
+                "{}\n\nClick to view details",
+                format::concise_error_message(raw)
+            );
+            paint_compact_badge(ui, "Stale", palette.warn, palette.warn_bg, Some(&tip))
+        }
+        SnapshotStatus::ManualPending => paint_compact_badge(
+            ui,
+            "Manual",
+            palette.info,
+            palette.info_bg,
+            Some("Manual fetch policy — click to view account"),
+        ),
+        SnapshotStatus::NotConfigured => paint_compact_badge(
+            ui,
+            "Not configured",
+            palette.fg_faint,
+            palette.bg_elevated,
+            Some("Click to view account details"),
+        ),
+        SnapshotStatus::Healthy | SnapshotStatus::Warning | SnapshotStatus::Exhausted => {
+            let buckets = format::display_buckets(snap);
+            let Some(primary) = format::pick_primary_bucket(&buckets) else {
+                widgets::status_pill(ui, palette, snap.status, true);
+                return false;
+            };
+
+            let (status_fg, _) = palette.status_colors(primary.status);
+            let val_text = format::format_compact_bucket_value(primary);
+            let val_color = match primary.status {
+                SnapshotStatus::Warning | SnapshotStatus::Exhausted | SnapshotStatus::Error => {
+                    status_fg
+                }
+                _ => palette.fg,
+            };
+            let frac = format::bucket_bar_fraction(primary);
+
+            // Paint exact-sized `[bar] [value] [dot]` directly so it NEVER expands
+            // to fill parent width inside `Sides`'s right-to-left slot!
+            let font = egui::FontId::proportional(12.0);
+            let galley = ui.painter().layout_no_wrap(val_text, font, val_color);
+            let bar_w = if frac.is_some() { 54.0 } else { 0.0 };
+            let bar_gap = if frac.is_some() { 7.0 } else { 0.0 };
+            let dot_gap = 6.0;
+            let dot_d = 6.4;
+            let total_w = bar_w + bar_gap + galley.size().x + dot_gap + dot_d;
+            let total_h = 22.0;
+
+            let (rect, resp) = ui.allocate_exact_size(Vec2::new(total_w, total_h), Sense::click());
+            let painter = ui.painter();
+            let mut cursor_x = rect.left();
+
+            if let Some(f) = frac {
+                let bar_h = 5.0;
+                let bar_rect = egui::Rect::from_min_size(
+                    egui::Pos2::new(cursor_x, rect.center().y - bar_h * 0.5),
+                    Vec2::new(bar_w, bar_h),
+                );
+                let radius = CornerRadius::same(3);
+                painter.rect_filled(bar_rect, radius, palette.track);
+                let clamped = f.clamp(0.0, 1.0);
+                let fill_w = (bar_w * clamped).max(if clamped > 0.0 { 3.5 } else { 0.0 });
+                if fill_w > 0.0 {
+                    let fill_rect =
+                        egui::Rect::from_min_size(bar_rect.min, Vec2::new(fill_w, bar_h));
+                    painter.rect_filled(fill_rect, radius, status_fg);
+                }
+                cursor_x += bar_w + bar_gap;
+            }
+
+            let text_pos = egui::Pos2::new(cursor_x, rect.center().y - galley.size().y * 0.5);
+            let text_w = galley.size().x;
+            painter.galley(text_pos, galley, val_color);
+            cursor_x += text_w + dot_gap;
+
+            let dot_center = egui::Pos2::new(cursor_x + dot_d * 0.5, rect.center().y);
+            painter.circle_filled(dot_center, dot_d * 0.5, status_fg);
+
+            let summary_lines: Vec<String> = buckets
+                .iter()
+                .map(|b| format!("{}: {}", b.label, format::format_bucket_value(b)))
+                .collect();
+            let tip = format!(
+                "{}\n\nClick to view usage details & insights",
+                summary_lines.join("\n")
+            );
+            resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+                .on_hover_text(tip)
+                .clicked()
+        }
+    }
+}
+
+/// Exact-sized clickable pill badge (`Error`, `Stale`, `Manual`, `Disabled`) that
+/// stays compact inside `Sides` right-to-left slots.
+fn paint_compact_badge(
+    ui: &mut Ui,
+    text: &str,
+    fg: Color32,
+    bg: Color32,
+    tooltip: Option<&str>,
+) -> bool {
+    let font = egui::FontId::proportional(11.0);
+    let galley = ui.painter().layout_no_wrap(text.to_string(), font, fg);
+    let pad_x = 8.0;
+    let width = pad_x + galley.size().x + pad_x;
+    let height = 21.0;
+
+    let sense = if tooltip.is_some() {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let (rect, mut resp) = ui.allocate_exact_size(Vec2::new(width, height), sense);
+    let radius = CornerRadius::same(10);
+    let border = Color32::from_rgba_unmultiplied(fg.r(), fg.g(), fg.b(), 72);
+    let painter = ui.painter();
+    painter.rect_filled(rect, radius, bg);
+    painter.rect_stroke(
+        rect,
+        radius,
+        Stroke::new(1.0, border),
+        egui::StrokeKind::Inside,
+    );
+    let text_pos = egui::Pos2::new(rect.left() + pad_x, rect.center().y - galley.size().y * 0.5);
+    painter.galley(text_pos, galley, fg);
+
+    if let Some(tip) = tooltip {
+        resp = resp
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text(tip);
+        resp.clicked()
+    } else {
+        false
+    }
+}
+
+/// Renders the Add / Edit Account form inside a real native OS dialog viewport.
+/// Returns `(optional_action, should_close_window)`.
+pub(crate) fn render_account_editor_window(
+    ui: &mut Ui,
+    palette: Palette,
+    state: &mut AccountEditorState,
+    settings: &AppSettings,
+) -> (Option<AccountsAction>, bool) {
+    let mut action = None;
+    let mut close_window = false;
+    let mut save_clicked = false;
+    let mut cancel_clicked = false;
+    let mut logout_clicked = false;
+    let can_logout = state.editing_id.is_some()
+        && state.provider.supports_browser_login()
+        && state.has_managed_cli_dir;
+
+    egui::Panel::bottom("account_editor_footer")
+        .frame(
+            Frame::NONE
+                .fill(palette.bg_sidebar)
+                .stroke(Stroke::new(1.0, palette.border))
+                .inner_margin(Margin::symmetric(16, 12)),
+        )
+        .show(ui, |ui| {
+            Sides::new().shrink_left().show(
+                ui,
+                |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        if widgets::primary_button(ui, palette, "Save Account").clicked() {
+                            save_clicked = true;
+                        }
+                        if widgets::subtle_button(ui, palette, "Cancel", true).clicked() {
+                            cancel_clicked = true;
+                        }
+                    });
+                },
+                |ui| {
+                    if can_logout
+                        && ui
+                            .button(RichText::new("Sign Out & Remove").color(palette.crit))
+                            .clicked()
+                    {
+                        logout_clicked = true;
                     }
+                },
+            );
+        });
 
-                    if let Some(url) = &login.url {
-                        ui.horizontal(|ui| {
-                            if ui.button("Open Sign-In URL in Browser").clicked() {
-                                let _ = open::that(url);
-                            }
-                            if ui.small_button("Copy URL").clicked() {
-                                ui.ctx().copy_text(url.clone());
-                            }
-                        });
-                        ui.add_space(4.0);
+    if save_clicked {
+        match state.to_input() {
+            Ok(input) => {
+                action = Some(AccountsAction::SaveAccount(input));
+                close_window = true;
+            }
+            Err(err) => state.error = Some(err),
+        }
+    } else if cancel_clicked {
+        close_window = true;
+    } else if logout_clicked && let Some(ref edit_id) = state.editing_id {
+        action = Some(AccountsAction::LogoutAccount(edit_id.clone()));
+        close_window = true;
+    }
+
+    egui::CentralPanel::default()
+        .frame(
+            Frame::NONE
+                .fill(palette.bg_root)
+                .inner_margin(Margin::same(16)),
+        )
+        .show(ui, |ui| {
+            ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    if let Some(modal_action) = render_editor_body(ui, palette, state, settings) {
+                        action = Some(modal_action);
+                        close_window = true;
                     }
+                });
+        });
 
-                    if login.needs_code {
+    (action, close_window)
+}
+
+/// Renders the Interactive CLI Login / Device-Auth flow inside a real native OS dialog viewport.
+/// Returns `(optional_action, should_close_window)`.
+pub(crate) fn render_login_window(
+    ui: &mut Ui,
+    palette: Palette,
+    login: &mut ActiveLoginUi,
+) -> (Option<AccountsAction>, bool) {
+    let mut action = None;
+    let mut close_window = false;
+
+    egui::CentralPanel::default()
+        .frame(
+            Frame::NONE
+                .fill(palette.bg_root)
+                .inner_margin(Margin::same(16)),
+        )
+        .show(ui, |ui| {
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 8.0;
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 10.0;
+                    widgets::provider_badge(ui, login.provider, false);
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 1.0;
                         ui.label(
-                            RichText::new("Paste authentication code from browser:")
+                            RichText::new(format!("Sign in — {}", login.provider.display_name()))
+                                .size(15.0)
                                 .strong()
                                 .color(palette.fg),
                         );
+                        let method_note = match login.method {
+                            LoginMethod::Browser => "Authenticating via official provider CLI…",
+                            LoginMethod::DeviceAuth => "Device token authorization in progress…",
+                        };
+                        ui.label(RichText::new(method_note).size(12.0).color(palette.fg_soft));
+                    });
+                });
+
+                if let Some(code) = &login.device_code {
+                    widgets::compact_card_frame(palette).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
                         ui.horizontal(|ui| {
-                            ui.text_edit_singleline(&mut login.code_input);
-                            if ui.button("Submit Code").clicked() {
-                                action = Some(AccountsAction::SubmitLoginCode {
-                                    id: login.account_id.clone(),
-                                    code: login.code_input.clone(),
-                                });
+                            ui.label(RichText::new("Device Code:").color(palette.fg_soft));
+                            ui.label(
+                                RichText::new(code)
+                                    .size(18.0)
+                                    .strong()
+                                    .monospace()
+                                    .color(palette.ember),
+                            );
+                            if widgets::subtle_button(ui, palette, "Copy", true).clicked() {
+                                ui.ctx().copy_text(code.clone());
                             }
                         });
-                        ui.add_space(6.0);
-                    }
+                    });
+                }
 
-                    if !login.log_lines.is_empty() {
-                        ScrollArea::vertical().max_height(130.0).show(ui, |ui| {
+                if let Some(url) = &login.url {
+                    ui.horizontal(|ui| {
+                        if widgets::primary_button(ui, palette, "Open Sign-In URL in Browser")
+                            .clicked()
+                        {
+                            let _ = open::that(url);
+                        }
+                        if widgets::subtle_button(ui, palette, "Copy URL", true).clicked() {
+                            ui.ctx().copy_text(url.clone());
+                        }
+                    });
+                }
+
+                if login.needs_code {
+                    ui.label(
+                        RichText::new("Paste authentication code from browser:")
+                            .strong()
+                            .color(palette.fg),
+                    );
+                    ui.horizontal(|ui| {
+                        ui.text_edit_singleline(&mut login.code_input);
+                        if widgets::primary_button(ui, palette, "Submit Code").clicked() {
+                            action = Some(AccountsAction::SubmitLoginCode {
+                                id: login.account_id.clone(),
+                                code: login.code_input.clone(),
+                            });
+                        }
+                    });
+                }
+
+                if !login.log_lines.is_empty() {
+                    widgets::compact_card_frame(palette).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ScrollArea::vertical().max_height(140.0).show(ui, |ui| {
                             for line in &login.log_lines {
-                                ui.label(
-                                    RichText::new(line)
-                                        .size(11.5)
-                                        .monospace()
-                                        .color(palette.fg_soft),
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(line)
+                                            .size(11.5)
+                                            .monospace()
+                                            .color(palette.fg_soft),
+                                    )
+                                    .wrap(),
                                 );
                             }
                         });
-                    }
+                    });
+                }
 
-                    if let Some(err) = &login.error {
-                        ui.add_space(6.0);
-                        ui.label(RichText::new(err).color(palette.crit));
-                    }
+                if let Some(err) = &login.error {
+                    ui.add(
+                        egui::Label::new(RichText::new(err).size(12.0).color(palette.crit)).wrap(),
+                    );
+                }
 
-                    ui.add_space(8.0);
-                    if ui.button("Cancel Sign-In").clicked() {
-                        cancel_clicked = true;
-                        action = Some(AccountsAction::CancelLogin(login.account_id.clone()));
-                    }
-                });
+                ui.add_space(4.0);
+                if widgets::subtle_button(ui, palette, "Cancel Sign-In", true).clicked() {
+                    close_window = true;
+                    action = Some(AccountsAction::CancelLogin(login.account_id.clone()));
+                }
             });
-        if cancel_clicked {
-            *login_ui = None;
-        }
-    }
+        });
 
-    action
+    (action, close_window)
 }
 
 pub(super) fn render_editor_body(
     ui: &mut Ui,
     palette: Palette,
     state: &mut AccountEditorState,
+    settings: &AppSettings,
 ) -> Option<AccountsAction> {
     let mut quick_action = None;
 
@@ -774,34 +1033,37 @@ pub(super) fn render_editor_body(
         });
     }
 
-    // Per-account refresh policy (AWS gets cost-aware daily/12h/3d/weekly options)
+    // Per-account refresh policy (AWS gets custom interval dial + live monthly API cost readout)
     ui.add_space(6.0);
-    let aws_req_est = if state.provider.is_billable() {
-        estimate_editor_aws_requests(&state.aws_categories)
+    if state.provider.is_billable() {
+        let aws_req_est = estimate_editor_aws_requests(&state.aws_categories);
+        ui.label(
+            RichText::new("Refresh schedule (AWS Cost Explorer)")
+                .size(12.5)
+                .strong()
+                .color(palette.fg),
+        );
+        ui.add_space(4.0);
+        aws_refresh_policy_editor(
+            ui,
+            palette,
+            "account_aws_refresh_policy",
+            &mut state.refresh_policy,
+            true,
+            settings.aws_default_policy,
+            aws_req_est,
+            settings.aws_monthly_request_cap,
+        );
     } else {
-        0
-    };
-    ui.horizontal(|ui| {
-        ui.label("Refresh policy:");
-        if state.provider.is_billable() {
-            aws_refresh_policy_combo(
-                ui,
-                "account_refresh_policy",
-                &mut state.refresh_policy,
-                true,
-                aws_req_est,
-            );
-        } else {
+        ui.horizontal(|ui| {
+            ui.label("Refresh policy:");
             refresh_policy_combo(
                 ui,
                 "account_refresh_policy",
                 &mut state.refresh_policy,
                 true,
             );
-        }
-    });
-    if state.provider.is_billable() {
-        render_aws_schedule_cost_notice(ui, palette, state.refresh_policy, aws_req_est, None);
+        });
     }
 
     // Secret / API Key / Long-lived Token section
@@ -1038,104 +1300,325 @@ pub(crate) fn refresh_policy_combo(
     *policy != before
 }
 
-/// Cost-aware refresh schedule picker exclusively for billable AWS Cost Explorer
-/// accounts. Shows estimated monthly API spend and request count next to every
-/// option (scaled by `requests_per_fetch`), including optional 1h / 30m schedules.
-pub(crate) fn aws_refresh_policy_combo(
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AwsScheduleMode {
+    Inherit,
+    Manual,
+    Custom,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AwsIntervalUnit {
+    Minutes,
+    Hours,
+    Days,
+}
+
+impl AwsIntervalUnit {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Minutes => "minutes",
+            Self::Hours => "hours",
+            Self::Days => "days",
+        }
+    }
+
+    fn secs_per_unit(self) -> u64 {
+        match self {
+            Self::Minutes => 60,
+            Self::Hours => 3_600,
+            Self::Days => 86_400,
+        }
+    }
+
+    fn range(self) -> std::ops::RangeInclusive<u32> {
+        match self {
+            Self::Minutes => 5..=1_440,
+            Self::Hours => 1..=168,
+            Self::Days => 1..=30,
+        }
+    }
+}
+
+fn decompose_interval_secs(secs: u64) -> (u32, AwsIntervalUnit) {
+    let clamped = secs.max(AWS_MIN_REFRESH_INTERVAL_SECS);
+    if clamped.is_multiple_of(86_400) && clamped >= 86_400 {
+        (
+            ((clamped / 86_400) as u32).clamp(1, 30),
+            AwsIntervalUnit::Days,
+        )
+    } else if clamped.is_multiple_of(3_600) && clamped >= 3_600 {
+        (
+            ((clamped / 3_600) as u32).clamp(1, 168),
+            AwsIntervalUnit::Hours,
+        )
+    } else {
+        (
+            ((clamped / 60) as u32).clamp(5, 1_440),
+            AwsIntervalUnit::Minutes,
+        )
+    }
+}
+
+/// Intuitive AWS Cost Explorer refresh schedule picker with flexible custom
+/// intervals (minutes / hours / days), quick presets, and an always-visible
+/// live estimated monthly API cost readout.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn aws_refresh_policy_editor(
     ui: &mut Ui,
+    palette: Palette,
     id_salt: &str,
     policy: &mut RefreshPolicy,
     include_inherit: bool,
+    global_default: RefreshPolicy,
     requests_per_fetch: u32,
+    monthly_cap: u32,
 ) -> bool {
     let before = *policy;
-    let est_desc = |secs: u64| -> String {
-        let (reqs, usd) = estimate_aws_monthly_cost(
-            RefreshPolicy::Interval { seconds: secs },
-            requests_per_fetch,
-        );
-        format!("~${usd:.2}/mo · {reqs} req")
+
+    let mut mode = match *policy {
+        RefreshPolicy::Inherit if include_inherit => AwsScheduleMode::Inherit,
+        RefreshPolicy::Inherit | RefreshPolicy::ManualOnly => AwsScheduleMode::Manual,
+        RefreshPolicy::Interval { .. } => AwsScheduleMode::Custom,
     };
 
-    ComboBox::from_id_salt(id_salt)
-        .selected_text(policy.label())
-        .width(260.0)
-        .show_ui(ui, |ui| {
-            if include_inherit {
-                ui.selectable_value(policy, RefreshPolicy::Inherit, "Default (AWS policy)");
+    ui.vertical(|ui| {
+        ui.spacing_mut().item_spacing.y = 7.0;
+
+        if include_inherit {
+            let default_lbl = format!("Default ({})", global_default.label());
+            if widgets::segmented_control(
+                ui,
+                palette,
+                &mut mode,
+                &[
+                    (AwsScheduleMode::Inherit, default_lbl.as_str()),
+                    (AwsScheduleMode::Manual, "Manual only"),
+                    (AwsScheduleMode::Custom, "Custom schedule"),
+                ],
+                false,
+            ) {
+                *policy = match mode {
+                    AwsScheduleMode::Inherit => RefreshPolicy::Inherit,
+                    AwsScheduleMode::Manual => RefreshPolicy::ManualOnly,
+                    AwsScheduleMode::Custom => match before {
+                        RefreshPolicy::Interval { seconds } => RefreshPolicy::Interval {
+                            seconds: seconds.max(AWS_MIN_REFRESH_INTERVAL_SECS),
+                        },
+                        _ => RefreshPolicy::Interval { seconds: 86_400 },
+                    },
+                };
             }
-            ui.selectable_value(
-                policy,
-                RefreshPolicy::ManualOnly,
-                "Manual only — $0.00/mo (Safest)",
-            );
-            for &(secs, name, tag) in &[
-                (86_400, "Daily (every 24h)", " — Recommended"),
-                (43_200, "Every 12h", ""),
-                (3 * 86_400, "Every 3 days", ""),
-                (7 * 86_400, "Weekly (every 7d)", ""),
-                (21_600, "Every 6h", ""),
-                (3_600, "Every 1h", " — Expensive"),
-                (1_800, "Every 30m", " — Very expensive"),
-            ] {
-                let label = format!("{name} ({}){tag}", est_desc(secs));
-                ui.selectable_value(policy, RefreshPolicy::Interval { seconds: secs }, label);
-            }
-        });
+        } else if widgets::segmented_control(
+            ui,
+            palette,
+            &mut mode,
+            &[
+                (AwsScheduleMode::Manual, "Manual only (Safest)"),
+                (AwsScheduleMode::Custom, "Scheduled"),
+            ],
+            false,
+        ) {
+            *policy = match mode {
+                AwsScheduleMode::Inherit | AwsScheduleMode::Manual => RefreshPolicy::ManualOnly,
+                AwsScheduleMode::Custom => match before {
+                    RefreshPolicy::Interval { seconds } => RefreshPolicy::Interval {
+                        seconds: seconds.max(AWS_MIN_REFRESH_INTERVAL_SECS),
+                    },
+                    _ => RefreshPolicy::Interval { seconds: 86_400 },
+                },
+            };
+        }
+
+        if let RefreshPolicy::Interval { seconds } = *policy {
+            let (mut amount, mut unit) = decompose_interval_secs(seconds);
+            let prev_unit = unit;
+
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                ui.label(
+                    RichText::new("Check every")
+                        .size(12.0)
+                        .color(palette.fg_soft),
+                );
+                let drag_resp = ui.add(
+                    egui::DragValue::new(&mut amount)
+                        .range(unit.range())
+                        .speed(0.15)
+                        .clamp_existing_to_range(true),
+                );
+                ComboBox::from_id_salt((id_salt, "unit"))
+                    .selected_text(unit.label())
+                    .width(96.0)
+                    .show_ui(ui, |ui| {
+                        for &u in &[
+                            AwsIntervalUnit::Minutes,
+                            AwsIntervalUnit::Hours,
+                            AwsIntervalUnit::Days,
+                        ] {
+                            ui.selectable_value(&mut unit, u, u.label());
+                        }
+                    });
+                if unit != prev_unit {
+                    let r = unit.range();
+                    amount = amount.clamp(*r.start(), *r.end());
+                    let new_secs = (u64::from(amount) * unit.secs_per_unit())
+                        .max(AWS_MIN_REFRESH_INTERVAL_SECS);
+                    *policy = RefreshPolicy::Interval { seconds: new_secs };
+                } else if drag_resp.changed() {
+                    let new_secs = (u64::from(amount) * unit.secs_per_unit())
+                        .max(AWS_MIN_REFRESH_INTERVAL_SECS);
+                    *policy = RefreshPolicy::Interval { seconds: new_secs };
+                }
+            });
+
+            // Quick 1-click presets from 30 minutes up to Weekly
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 5.0;
+                ui.spacing_mut().item_spacing.y = 4.0;
+                for &(preset_secs, preset_label) in &[
+                    (1_800u64, "30m"),
+                    (3_600, "1h"),
+                    (21_600, "6h"),
+                    (43_200, "12h"),
+                    (86_400, "Daily"),
+                    (3 * 86_400, "3d"),
+                    (7 * 86_400, "Weekly"),
+                ] {
+                    let active = *policy
+                        == RefreshPolicy::Interval {
+                            seconds: preset_secs,
+                        };
+                    let fill = if active {
+                        palette.accent_soft
+                    } else {
+                        palette.bg_elevated
+                    };
+                    let stroke_col = if active {
+                        palette.accent
+                    } else {
+                        palette.border_subtle
+                    };
+                    let text_col = if active {
+                        palette.accent
+                    } else {
+                        palette.fg_soft
+                    };
+                    let btn =
+                        egui::Button::new(RichText::new(preset_label).size(11.0).color(text_col))
+                            .fill(fill)
+                            .stroke(Stroke::new(1.0, stroke_col))
+                            .corner_radius(CornerRadius::same(6));
+                    if ui.add(btn).clicked() {
+                        *policy = RefreshPolicy::Interval {
+                            seconds: preset_secs,
+                        };
+                    }
+                }
+            });
+        }
+
+        // Always-visible live monthly cost box (including for Default and Manual)
+        render_aws_cost_box(
+            ui,
+            palette,
+            *policy,
+            global_default,
+            requests_per_fetch,
+            monthly_cap,
+        );
+    });
+
     *policy != before
 }
 
-/// Live monthly AWS Cost Explorer spend readout displayed right below the AWS
-/// refresh policy picker whenever the user selects or adjusts a schedule.
-pub(crate) fn render_aws_schedule_cost_notice(
+fn render_aws_cost_box(
     ui: &mut Ui,
     palette: Palette,
     policy: RefreshPolicy,
+    global_default: RefreshPolicy,
     requests_per_fetch: u32,
-    monthly_cap: Option<u32>,
+    monthly_cap: u32,
 ) {
     let per_fetch = requests_per_fetch.max(1);
     let per_fetch_usd = f64::from(per_fetch) * AWS_COST_PER_REQUEST_USD;
-    let (text, color) = match policy {
-        RefreshPolicy::ManualOnly => (
+    let effective = if policy == RefreshPolicy::Inherit {
+        global_default
+    } else {
+        policy
+    };
+    let inherited_prefix = if policy == RefreshPolicy::Inherit {
+        format!("Using Settings default ({}) · ", global_default.label())
+    } else {
+        String::new()
+    };
+
+    let (headline, subtext, cap_warning, fg, bg) = match effective {
+        RefreshPolicy::ManualOnly | RefreshPolicy::Inherit => (
+            "Estimated API cost: $0.00/mo automatically".to_string(),
             format!(
-                "Estimated API cost: $0.00/mo automatically ({per_fetch} req / ~${per_fetch_usd:.2} only when you click Fetch)."
+                "{inherited_prefix}{per_fetch} req (~${per_fetch_usd:.2}) only when you click Fetch."
             ),
+            None,
             palette.ok,
+            palette.ok_bg,
         ),
-        RefreshPolicy::Inherit => (
-            format!(
-                "Follows the global AWS default policy in Settings ({per_fetch} req / ~${per_fetch_usd:.2} per fetch)."
-            ),
-            palette.fg_soft,
-        ),
-        RefreshPolicy::Interval { .. } => {
-            let (est_reqs, est_usd) = estimate_aws_monthly_cost(policy, per_fetch);
-            let cap_note = match monthly_cap {
-                Some(cap) if cap > 0 && est_reqs > cap => format!(
-                    " Exceeds your {cap} req/mo (${:.2}) cap — polling will pause once capped.",
-                    f64::from(cap) * AWS_COST_PER_REQUEST_USD
-                ),
-                _ => String::new(),
-            };
-            let color =
-                if est_usd >= 5.0 || monthly_cap.is_some_and(|cap| cap > 0 && est_reqs > cap) {
-                    palette.crit
-                } else if est_usd >= 1.0 {
-                    palette.warn
-                } else {
-                    palette.fg_soft
-                };
-            (
+        RefreshPolicy::Interval { seconds } => {
+            let (est_reqs, est_usd) = estimate_aws_monthly_cost(effective, per_fetch);
+            let exceeds_cap = monthly_cap > 0 && est_reqs > monthly_cap;
+            let cap_warn = exceeds_cap.then(|| {
                 format!(
-                    "Estimated API cost: ~${est_usd:.2}/mo (~{est_reqs} req/mo @ {per_fetch} req/fetch · $0.01/req).{cap_note}"
+                    "Exceeds your {monthly_cap} req/mo (${:.2}) cap — automatic polling pauses once reached.",
+                    f64::from(monthly_cap) * AWS_COST_PER_REQUEST_USD
+                )
+            });
+            let (fg, bg) = if est_usd >= 5.0 || exceeds_cap {
+                (palette.crit, palette.crit_bg)
+            } else if est_usd >= 1.0 {
+                (palette.warn, palette.warn_bg)
+            } else {
+                (palette.ok, palette.ok_bg)
+            };
+            (
+                format!("Estimated API cost: ~${est_usd:.2}/mo"),
+                format!(
+                    "{inherited_prefix}Every {} · ~{est_reqs} req/mo ({per_fetch} req/fetch × $0.01).",
+                    format_duration_short(seconds)
                 ),
-                color,
+                cap_warn,
+                fg,
+                bg,
             )
         }
     };
 
-    ui.add(egui::Label::new(RichText::new(text).size(11.5).color(color)).wrap());
+    let border = Color32::from_rgba_unmultiplied(fg.r(), fg.g(), fg.b(), 80);
+    Frame::NONE
+        .fill(bg)
+        .stroke(Stroke::new(1.0, border))
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(Margin::symmetric(10, 7))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 2.0;
+                ui.add(
+                    egui::Label::new(RichText::new(&headline).size(12.0).strong().color(fg)).wrap(),
+                );
+                ui.add(
+                    egui::Label::new(RichText::new(&subtext).size(11.0).color(palette.fg_soft))
+                        .wrap(),
+                );
+                if let Some(warn) = cap_warning {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(warn).size(11.0).strong().color(palette.crit),
+                        )
+                        .wrap(),
+                    );
+                }
+            });
+        });
 }
 
 fn estimate_editor_aws_requests(categories: &[AwsCategoryConfig]) -> u32 {

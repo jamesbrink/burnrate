@@ -25,7 +25,8 @@ use crate::models::{
 };
 
 use super::{
-    accounts_view::{self, AccountEditorState},
+    account_detail_view,
+    accounts_view::{self, AccountEditorState, ActiveLoginUi},
     dashboard::{self, DashboardFilter},
     hud, insights_view,
     settings_view::{self, UpdateUiState},
@@ -944,9 +945,9 @@ fn hud_collapsed_and_expanded_have_no_overlaps_or_overflow() {
 #[test]
 fn accounts_view_and_editor_modal_have_no_overlaps_and_show_full_error() {
     let (accounts, snapshots) = sample_accounts_and_snapshots();
+    let settings = AppSettings::default();
     let mut editor = None;
     let mut confirm_delete = None;
-    let mut login_ui = None;
 
     let list_out = render_settled(1040.0, 900.0, true, |ui, palette| {
         let _ = accounts_view::render_accounts(
@@ -954,14 +955,21 @@ fn accounts_view_and_editor_modal_have_no_overlaps_and_show_full_error() {
             palette,
             &accounts,
             &snapshots,
+            &settings,
             &mut editor,
             &mut confirm_delete,
-            &mut login_ui,
             false,
         );
     });
     assert_no_overlapping_text(&list_out, "accounts-list");
     assert_no_horizontal_overflow(&list_out, 1040.0, "accounts-list");
+
+    // Verify inline usage values and concise error badges appear cleanly in Accounts!
+    let list_text = all_visible_text_joined(&list_out);
+    assert!(
+        list_text.contains("71%") && list_text.contains("Session expired"),
+        "expected inline usage value and concise error badge on Accounts rows, got:\n{list_text}"
+    );
 
     // Verify Accounts row buttons read naturally left-to-right: Re-auth < Edit < Remove
     // (and the old ↑ / ↓ arrow buttons are gone in favor of drag-and-drop handles).
@@ -987,20 +995,137 @@ fn accounts_view_and_editor_modal_have_no_overlaps_and_show_full_error() {
         ax("Remove")
     );
 
-    // Edit modal body for errored Claude account must display full error details cleanly.
+    // Native Edit Account dialog window for errored Claude account displays full error cleanly.
     let mut state =
         AccountEditorState::from_account(&accounts[1], Some(RAW_CLAUDE_OAUTH_ERROR.to_string()));
-    let editor_out = render_settled(500.0, 680.0, true, |ui, palette| {
-        let _ = accounts_view::render_editor_body(ui, palette, &mut state);
+    let editor_out = render_settled_raw(540.0, 620.0, true, |ui, palette| {
+        let _ = accounts_view::render_account_editor_window(ui, palette, &mut state, &settings);
     });
     assert_no_overlapping_text(&editor_out, "account-editor-with-error");
-    assert_no_horizontal_overflow(&editor_out, 500.0, "account-editor-with-error");
+    assert_no_horizontal_overflow(&editor_out, 540.0, "account-editor-with-error");
 
     let editor_text = all_visible_text_joined(&editor_out);
     assert!(
         editor_text.contains("Last Error Details") && editor_text.contains("invalid_grant"),
-        "expected full error details inside Account Edit modal, got:\n{editor_text}"
+        "expected full error details inside Account Edit dialog, got:\n{editor_text}"
     );
+}
+
+#[test]
+fn aws_editor_shows_live_monthly_cost_across_default_manual_and_custom_intervals() {
+    let (accounts, _) = sample_accounts_and_snapshots();
+    let aws_acc = accounts
+        .iter()
+        .find(|a| a.provider == ProviderKind::Aws)
+        .unwrap();
+    let settings = AppSettings::default(); // aws_default_policy = ManualOnly, cap = 60
+
+    // 1. Inherit (Default -> Manual only) explicitly shows $0.00/mo automatically
+    let mut state_default = AccountEditorState::from_account(aws_acc, None);
+    state_default.refresh_policy = RefreshPolicy::Inherit;
+    let default_out = render_settled_raw(540.0, 620.0, true, |ui, palette| {
+        let _ =
+            accounts_view::render_account_editor_window(ui, palette, &mut state_default, &settings);
+    });
+    assert_no_overlapping_text(&default_out, "aws-editor-default");
+    assert_no_horizontal_overflow(&default_out, 540.0, "aws-editor-default");
+    let default_txt = all_visible_text_joined(&default_out);
+    assert!(
+        default_txt.contains("$0.00/mo automatically") && default_txt.contains("Manual only"),
+        "AWS Default policy must clearly reveal its resolved Manual cost, got:\n{default_txt}"
+    );
+
+    // 2. Custom 30-minute schedule shows ~$14.40/mo and cap warning
+    let mut state_30m = AccountEditorState::from_account(aws_acc, None);
+    state_30m.refresh_policy = RefreshPolicy::Interval { seconds: 1_800 };
+    for dark in [true, false] {
+        let out = render_settled_raw(540.0, 640.0, dark, |ui, palette| {
+            let _ =
+                accounts_view::render_account_editor_window(ui, palette, &mut state_30m, &settings);
+        });
+        let tag = format!("aws-editor-30m-dark={dark}");
+        assert_no_overlapping_text(&out, &tag);
+        assert_no_horizontal_overflow(&out, 540.0, &tag);
+        let txt = all_visible_text_joined(&out);
+        assert!(
+            txt.contains("$14.40/mo") && txt.contains("Exceeds your 60 req/mo"),
+            "[{tag}] expected live $14.40/mo cost & cap warning, got:\n{txt}"
+        );
+    }
+
+    // 3. Native Login window has no overlaps or overflow
+    let mut login = ActiveLoginUi {
+        account_id: "codex-1".to_string(),
+        provider: ProviderKind::Codex,
+        method: crate::models::LoginMethod::DeviceAuth,
+        url: Some("https://auth.openai.com/device".to_string()),
+        device_code: Some("ABCD-EFGH".to_string()),
+        needs_code: false,
+        code_input: String::new(),
+        log_lines: vec!["Waiting for browser authorization…".to_string()],
+        error: None,
+    };
+    let login_out = render_settled_raw(460.0, 380.0, true, |ui, palette| {
+        let _ = accounts_view::render_login_window(ui, palette, &mut login);
+    });
+    assert_no_overlapping_text(&login_out, "native-login-window");
+    assert_no_horizontal_overflow(&login_out, 460.0, "native-login-window");
+}
+
+#[test]
+fn account_detail_view_has_no_overlaps_or_overflow() {
+    let (accounts, snapshots) = sample_accounts_and_snapshots();
+    let local_usage = sample_local_usage();
+    let settings = AppSettings::default();
+
+    for (width, dark) in [(1040.0, true), (1040.0, false), (680.0, true)] {
+        // Errored Claude account with full raw error + claudex local insights
+        let claude_acc = &accounts[1];
+        let claude_snap = &snapshots[1];
+        let tag = format!("detail-claude-{width}-dark={dark}");
+        let out = render_settled(width, 1600.0, dark, |ui, palette| {
+            let _ = account_detail_view::render_account_detail(
+                ui,
+                palette,
+                claude_acc,
+                Some(claude_snap),
+                Some(&local_usage),
+                &settings,
+                true,
+                false,
+            );
+        });
+        assert_no_overlapping_text(&out, &tag);
+        assert_no_horizontal_overflow(&out, width, &tag);
+        let txt = all_visible_text_joined(&out);
+        assert!(
+            txt.contains("Error Diagnostics")
+                && txt.contains("invalid_grant")
+                && txt.contains("Local Usage Insights")
+                && txt.contains("Top Models")
+                && txt.contains("Top Projects"),
+            "[{tag}] expected full error diagnostics & claudex insights on detail page, got:\n{txt}"
+        );
+
+        // Healthy multi-bucket Antigravity account
+        let agy_acc = &accounts[4];
+        let agy_snap = &snapshots[4];
+        let agy_tag = format!("detail-antigravity-{width}-dark={dark}");
+        let agy_out = render_settled(width, 1200.0, dark, |ui, palette| {
+            let _ = account_detail_view::render_account_detail(
+                ui,
+                palette,
+                agy_acc,
+                Some(agy_snap),
+                Some(&local_usage),
+                &settings,
+                false,
+                false,
+            );
+        });
+        assert_no_overlapping_text(&agy_out, &agy_tag);
+        assert_no_horizontal_overflow(&agy_out, width, &agy_tag);
+    }
 }
 
 #[test]
@@ -1144,18 +1269,18 @@ fn long_account_labels_and_emails_never_overlap_or_overflow() {
     assert_no_horizontal_overflow(&hud_out, hud::HUD_WIDTH, "long-label-hud");
 
     // Accounts list view with long label
+    let settings = AppSettings::default();
     let mut editor = None;
     let mut confirm_delete = None;
-    let mut login_ui = None;
     let acc_out = render_settled(820.0, 600.0, true, |ui, palette| {
         let _ = accounts_view::render_accounts(
             ui,
             palette,
             &accounts,
             &snapshots,
+            &settings,
             &mut editor,
             &mut confirm_delete,
-            &mut login_ui,
             false,
         );
     });

@@ -10,13 +10,13 @@
 use std::collections::{HashMap, HashSet};
 
 use egui::{
-    Color32, CornerRadius, FontId, Frame, Margin, Pos2, Rect, RichText, ScrollArea, Sense, Stroke,
-    Ui, Vec2, containers::Sides,
+    Color32, CornerRadius, FontId, Frame, Margin, Pos2, RichText, ScrollArea, Sense, Stroke, Ui,
+    Vec2, containers::Sides,
 };
 
 use crate::models::{
     AccountView, LocalUsageReport, ProviderKind, ProviderLocalUsage, SnapshotStatus, UpdateInfo,
-    UsageBucketSnapshot, UsageSnapshot,
+    UsageSnapshot,
 };
 
 use super::{
@@ -387,7 +387,7 @@ fn render_compact_hud_row(
     let mut action = None;
     let is_expanded = expanded_id.as_deref() == Some(snapshot.account_id.as_str());
     let buckets = format::display_buckets(snapshot);
-    let primary = pick_primary_bucket(&buckets);
+    let primary = format::pick_primary_bucket(&buckets);
 
     let mut toggle_clicked = false;
     // Compact 1-line summary row
@@ -539,7 +539,7 @@ fn render_compact_hud_row(
 
                             if let Some(frac) = format::bucket_bar_fraction(bucket) {
                                 let (bar_fg, _) = palette.status_colors(bucket.status);
-                                micro_progress_bar(ui, palette, frac, bar_fg);
+                                widgets::micro_progress_bar(ui, palette, frac, bar_fg, 48.0);
                             }
                         } else {
                             ui.label(
@@ -747,29 +747,6 @@ fn toggle_expanded(expanded_id: &mut Option<String>, id: &str) {
     }
 }
 
-/// Pick the most urgent / informative bucket to represent an account on a
-/// single compact HUD row (Exhausted > Error > Warning > lowest remaining %).
-fn pick_primary_bucket<'a>(buckets: &[&'a UsageBucketSnapshot]) -> Option<&'a UsageBucketSnapshot> {
-    fn rank(status: SnapshotStatus) -> u8 {
-        match status {
-            SnapshotStatus::Exhausted => 4,
-            SnapshotStatus::Error => 3,
-            SnapshotStatus::Warning => 2,
-            SnapshotStatus::Stale => 1,
-            _ => 0,
-        }
-    }
-    buckets.iter().copied().max_by(|a, b| {
-        rank(a.status).cmp(&rank(b.status)).then_with(|| {
-            let a_rem = a.remaining.unwrap_or(f64::INFINITY);
-            let b_rem = b.remaining.unwrap_or(f64::INFINITY);
-            b_rem
-                .partial_cmp(&a_rem)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        })
-    })
-}
-
 fn micro_provider_badge(ui: &mut Ui, provider: ProviderKind) {
     let (rect, _) = ui.allocate_exact_size(Vec2::splat(22.0), Sense::hover());
     super::provider_icons::paint_provider_badge(ui, provider, rect, CornerRadius::same(6));
@@ -780,20 +757,6 @@ fn status_dot(ui: &mut Ui, palette: Palette, status: SnapshotStatus) {
     let (rect, resp) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
     ui.painter().circle_filled(rect.center(), 3.5, fg);
     resp.on_hover_text(status.long_label());
-}
-
-fn micro_progress_bar(ui: &mut Ui, palette: Palette, fraction: f32, fg: Color32) {
-    let size = Vec2::new(48.0, 5.0);
-    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
-    let radius = CornerRadius::same(3);
-    let painter = ui.painter();
-    painter.rect_filled(rect, radius, palette.track);
-    let clamped = fraction.clamp(0.0, 1.0);
-    let fill_w = (rect.width() * clamped).max(if clamped > 0.0 { 3.5 } else { 0.0 });
-    if fill_w > 0.0 {
-        let fill_rect = Rect::from_min_size(rect.min, Vec2::new(fill_w, rect.height()));
-        painter.rect_filled(fill_rect, radius, fg);
-    }
 }
 
 fn hud_health_chip(ui: &mut Ui, palette: Palette, snapshots: &[UsageSnapshot]) {

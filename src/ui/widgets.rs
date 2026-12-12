@@ -98,6 +98,27 @@ pub(crate) fn drag_grip_handle(
     resp
 }
 
+/// Compact inline rounded micro progress bar for dense HUD and Accounts rows.
+pub(crate) fn micro_progress_bar(
+    ui: &mut Ui,
+    palette: Palette,
+    fraction: f32,
+    fg: Color32,
+    width: f32,
+) {
+    let size = Vec2::new(width, 5.0);
+    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+    let radius = CornerRadius::same(3);
+    let painter = ui.painter();
+    painter.rect_filled(rect, radius, palette.track);
+    let clamped = fraction.clamp(0.0, 1.0);
+    let fill_w = (rect.width() * clamped).max(if clamped > 0.0 { 3.5 } else { 0.0 });
+    if fill_w > 0.0 {
+        let fill_rect = Rect::from_min_size(rect.min, Vec2::new(fill_w, rect.height()));
+        painter.rect_filled(fill_rect, radius, fg);
+    }
+}
+
 /// Exact-sized status pill (`• Status`) painted directly so it NEVER expands
 /// to fill parent width inside `Sides` or reverses under `right_to_left` layouts.
 pub(crate) fn status_pill(ui: &mut Ui, palette: Palette, status: SnapshotStatus, short: bool) {

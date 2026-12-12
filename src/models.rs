@@ -5,9 +5,9 @@ use serde::{Deserialize, Serialize};
 pub const AWS_COST_PER_REQUEST_USD: f64 = 0.01;
 
 /// Hard minimum automatic polling interval for billable AWS Cost Explorer accounts
-/// (30 minutes), preventing accidental sub-minute polling while allowing power users
-/// who explicitly opt in to 30m / 1h schedules with live monthly cost estimates.
-pub const AWS_MIN_REFRESH_INTERVAL_SECS: u64 = 1_800;
+/// (5 minutes), allowing power users to configure 15m/30m/1h/daily/weekly intervals
+/// with live monthly cost estimates while preventing sub-minute polling loops.
+pub const AWS_MIN_REFRESH_INTERVAL_SECS: u64 = 300;
 
 /// Estimate monthly AWS Cost Explorer API requests and USD cost for a given
 /// refresh policy and per-fetch request count (assuming a 30-day month).
@@ -907,10 +907,10 @@ mod tests {
             ProviderKind::ClaudeCode.effective_refresh_policy(RefreshPolicy::Inherit, &settings),
             RefreshPolicy::Interval { seconds: 300 }
         );
-        // Sub-30m intervals for billable AWS accounts are clamped to the 30m floor.
+        // Sub-5m intervals for billable AWS accounts are clamped to the 5m floor.
         assert_eq!(
             ProviderKind::Aws
-                .effective_refresh_policy(RefreshPolicy::Interval { seconds: 300 }, &settings),
+                .effective_refresh_policy(RefreshPolicy::Interval { seconds: 60 }, &settings),
             RefreshPolicy::Interval {
                 seconds: AWS_MIN_REFRESH_INTERVAL_SECS
             }

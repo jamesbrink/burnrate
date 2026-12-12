@@ -1,6 +1,7 @@
 //! Main egui application shell (`BurnrateApp`), multi-viewport HUD popover,
 //! sidebar navigation, tray event loop, and Tokio async bridge.
 
+mod account_detail_view;
 mod accounts_view;
 mod dashboard;
 mod format;
@@ -37,6 +38,7 @@ use crate::{
 };
 
 use self::{
+    account_detail_view::DetailAction,
     accounts_view::{AccountEditorState, AccountsAction, ActiveLoginUi},
     dashboard::{DashboardAction, DashboardFilter},
     hud::HudAction,
@@ -103,11 +105,13 @@ pub(crate) struct BurnrateApp {
     pending_quit: bool,
 
     // Sub-view state
+    selected_account_id: Option<String>,
     dashboard_filter: DashboardFilter,
     dashboard_search: String,
     account_editor: Option<AccountEditorState>,
     confirm_delete_id: Option<String>,
     login_ui: Option<ActiveLoginUi>,
+    dialog_needs_close_pass: bool,
     update_state: UpdateUiState,
 
     // Scheduler bookkeeping
@@ -193,11 +197,13 @@ impl BurnrateApp {
             hud_last_closed_at: None,
             hud_expanded_id: None,
             pending_quit: false,
+            selected_account_id: None,
             dashboard_filter: DashboardFilter::All,
             dashboard_search: String::new(),
             account_editor: None,
             confirm_delete_id: None,
             login_ui: None,
+            dialog_needs_close_pass: false,
             update_state: UpdateUiState::default(),
             last_background_tick: Instant::now(),
             last_insights_tick: Instant::now(),
@@ -366,9 +372,200 @@ impl BurnrateApp {
         }
     }
 
+    fn open_account_editor(&mut self, id: &str) {
+        if let Some(acc) = self.accounts.iter().find(|a| a.id == id).cloned() {
+            let snap_err = self
+                .snapshots
+                .iter()
+                .find(|s| {
+                    s.account_id == id
+                        && matches!(s.status, SnapshotStatus::Error | SnapshotStatus::Stale)
+                })
+                .and_then(|s| s.message.clone());
+            self.account_editor = Some(AccountEditorState::from_account(&acc, snap_err));
+        }
+    }
+
+    fn handle_accounts_action(&mut self, action: AccountsAction) {
+        match action {
+            AccountsAction::DetectAccounts => self.handle_detect_accounts(),
+            AccountsAction::SaveAccount(input) => {
+                self.handle_save_account(input);
+            }
+            AccountsAction::ToggleAccount { id, enabled } => {
+                match self.state.toggle_account(&id, enabled) {
+                    Ok(accounts) => {
+                        self.accounts = accounts;
+                        self.trigger_dashboard_refresh(FetchMode::Scheduled);
+                    }
+                    Err(err) => self.status_error = Some(err.to_string()),
+                }
+            }
+            AccountsAction::RemoveAccount(id) => {
+                if self.selected_account_id.as_deref() == Some(id.as_str()) {
+                    self.selected_account_id = None;
+                }
+                self.trigger_remove_account(id, false);
+            }
+            AccountsAction::LogoutAccount(id) => {
+                if self.selected_account_id.as_deref() == Some(id.as_str()) {
+                    self.selected_account_id = None;
+                }
+                self.trigger_remove_account(id, true);
+            }
+            AccountsAction::ReorderAccounts(ids) => match self.state.reorder_accounts(&ids) {
+                Ok(accounts) => {
+                    self.accounts = accounts;
+                    self.snapshots.sort_by_key(|s| {
+                        ids.iter()
+                            .position(|id| id == &s.account_id)
+                            .unwrap_or(usize::MAX)
+                    });
+                }
+                Err(err) => self.status_error = Some(err.to_string()),
+            },
+            AccountsAction::OpenDetail(id) => {
+                self.selected_account_id = Some(id);
+            }
+            AccountsAction::StartLogin {
+                provider,
+                method,
+                label,
+                reauth_id,
+            } => {
+                self.handle_start_login(provider, method, label, reauth_id);
+            }
+            AccountsAction::SubmitLoginCode { id, code } => {
+                if let Err(err) = self.state.submit_account_login_code(&id, code)
+                    && let Some(login) = self.login_ui.as_mut()
+                {
+                    login.error = Some(err.to_string());
+                }
+            }
+            AccountsAction::CancelLogin(id) => {
+                if let Ok((_, accounts)) = self.state.cancel_account_login(&id) {
+                    self.accounts = accounts;
+                }
+            }
+        }
+    }
+
+    fn render_dialog_viewports(&mut self, ctx: &egui::Context, palette: Palette) {
+        // 1. Native macOS / OS window for Add / Edit Account
+        if self.account_editor.is_some() {
+            let editor_id = ViewportId::from_hash_of("burnrate_account_editor");
+            let title = self
+                .account_editor
+                .as_ref()
+                .map(|s| {
+                    if s.editing_id.is_some() {
+                        format!("Edit Account — {}", s.label)
+                    } else {
+                        "Add Account".to_string()
+                    }
+                })
+                .unwrap_or_else(|| "Account".to_string());
+            let builder = ViewportBuilder::default()
+                .with_title(title)
+                .with_inner_size([540.0, 620.0])
+                .with_min_inner_size([460.0, 440.0])
+                .with_resizable(true);
+            theme::sync_viewport_theme(ctx, editor_id, self.settings.theme);
+
+            let mut pending_action: Option<AccountsAction> = None;
+            let mut close_editor = false;
+            let settings_snapshot = self.settings.clone();
+
+            ctx.show_viewport_immediate(editor_id, builder, |ui, _| {
+                if ui.input(|i| i.key_pressed(Key::Escape) || i.viewport().close_requested())
+                    || ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::W))
+                {
+                    close_editor = true;
+                }
+                if let Some(state) = self.account_editor.as_mut() {
+                    let (act, close) = accounts_view::render_account_editor_window(
+                        ui,
+                        palette,
+                        state,
+                        &settings_snapshot,
+                    );
+                    if let Some(a) = act {
+                        pending_action = Some(a);
+                    }
+                    if close {
+                        close_editor = true;
+                    }
+                }
+            });
+
+            if close_editor {
+                self.account_editor = None;
+                self.dialog_needs_close_pass = true;
+                ctx.request_repaint();
+            }
+            if let Some(action) = pending_action {
+                self.handle_accounts_action(action);
+            }
+        }
+
+        // 2. Native macOS / OS window for Interactive CLI Login / Device Auth
+        if self.login_ui.is_some() {
+            let login_id = ViewportId::from_hash_of("burnrate_login_dialog");
+            let title = self
+                .login_ui
+                .as_ref()
+                .map(|l| format!("Sign in — {}", l.provider.display_name()))
+                .unwrap_or_else(|| "Sign in".to_string());
+            let builder = ViewportBuilder::default()
+                .with_title(title)
+                .with_inner_size([460.0, 380.0])
+                .with_min_inner_size([400.0, 280.0])
+                .with_resizable(true);
+            theme::sync_viewport_theme(ctx, login_id, self.settings.theme);
+
+            let mut pending_action: Option<AccountsAction> = None;
+            let mut close_login = false;
+            let mut dismissed_by_key_or_chrome = false;
+
+            ctx.show_viewport_immediate(login_id, builder, |ui, _| {
+                if ui.input(|i| i.key_pressed(Key::Escape) || i.viewport().close_requested())
+                    || ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::W))
+                {
+                    close_login = true;
+                    dismissed_by_key_or_chrome = true;
+                }
+                if let Some(login) = self.login_ui.as_mut() {
+                    let (act, close) = accounts_view::render_login_window(ui, palette, login);
+                    if let Some(a) = act {
+                        pending_action = Some(a);
+                    }
+                    if close {
+                        close_login = true;
+                    }
+                }
+            });
+
+            if close_login {
+                if dismissed_by_key_or_chrome
+                    && pending_action.is_none()
+                    && let Some(login) = self.login_ui.as_ref()
+                {
+                    pending_action = Some(AccountsAction::CancelLogin(login.account_id.clone()));
+                }
+                self.login_ui = None;
+                self.dialog_needs_close_pass = true;
+                ctx.request_repaint();
+            }
+            if let Some(action) = pending_action {
+                self.handle_accounts_action(action);
+            }
+        }
+    }
+
     fn show_main_window(&mut self, ctx: &egui::Context, tab: Option<NavTab>) {
         if let Some(t) = tab {
             self.active_tab = t;
+            self.selected_account_id = None;
         }
         self.main_visible = true;
         tray::apply_activation_policy(false);
@@ -691,27 +888,13 @@ impl BurnrateApp {
                 HudAction::RefreshSingleAccount(id) => self.trigger_single_account_refresh(id),
                 HudAction::EditAccount(id) => {
                     self.close_hud(ctx);
-                    if let Some(acc) = self.accounts.iter().find(|a| a.id == id).cloned() {
-                        let snap_err = self
-                            .snapshots
-                            .iter()
-                            .find(|s| {
-                                s.account_id == id
-                                    && matches!(
-                                        s.status,
-                                        SnapshotStatus::Error | SnapshotStatus::Stale
-                                    )
-                            })
-                            .and_then(|s| s.message.clone());
-                        self.account_editor =
-                            Some(AccountEditorState::from_account(&acc, snap_err));
-                        self.show_main_window(ctx, Some(NavTab::Accounts));
-                    }
+                    self.open_account_editor(&id);
+                    self.show_main_window(ctx, None);
                 }
                 HudAction::ReauthAccount(id) => {
                     self.close_hud(ctx);
                     if let Some(acc) = self.accounts.iter().find(|a| a.id == id).cloned() {
-                        self.show_main_window(ctx, Some(NavTab::Accounts));
+                        self.show_main_window(ctx, None);
                         self.handle_start_login(
                             acc.provider,
                             LoginMethod::Browser,
@@ -738,11 +921,15 @@ impl eframe::App for BurnrateApp {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.drain_events(ctx);
 
-        // Always request a paint pass while the HUD is open OR closing — even when
-        // `main_visible == true` — because Alt-Tabbing away occludes the root Dashboard
-        // window on macOS, causing eframe to skip `App::ui` unless `RequestPaintWhileHidden`
-        // is requested!
-        if self.hud_open || self.hud_needs_close_pass {
+        // Always request a paint pass while any child viewport (HUD or native
+        // Account/Login dialog) is open OR closing — even when `main_visible == true` —
+        // because Alt-Tabbing away occludes the root Dashboard window on macOS.
+        if self.hud_open
+            || self.hud_needs_close_pass
+            || self.account_editor.is_some()
+            || self.login_ui.is_some()
+            || self.dialog_needs_close_pass
+        {
             ctx.send_viewport_cmd(ViewportCommand::RequestPaintWhileHidden);
         }
 
@@ -756,6 +943,7 @@ impl eframe::App for BurnrateApp {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.hud_needs_close_pass = false;
+        self.dialog_needs_close_pass = false;
         let ctx = ui.ctx().clone();
         if self.applied_theme_pref != Some(self.settings.theme) {
             theme::sync_window_theme(&ctx, self.settings.theme);
@@ -782,10 +970,11 @@ impl eframe::App for BurnrateApp {
             self.hide_main_window(&ctx);
         }
 
-        // Always render the HUD popover viewport if open.
+        // Always render child viewports (HUD popover + native Account/Login dialogs).
         self.render_hud_viewport(&ctx, palette);
+        self.render_dialog_viewports(&ctx, palette);
 
-        // When main window is hidden (only painting for HUD), skip main window layout.
+        // When main window is hidden (only painting for HUD/dialogs), skip main window layout.
         if !self.main_visible {
             return;
         }
@@ -798,11 +987,19 @@ impl eframe::App for BurnrateApp {
             self.hide_main_window(&ctx);
             return;
         }
+        if self.selected_account_id.is_some()
+            && self.account_editor.is_none()
+            && self.login_ui.is_none()
+            && ui.input(|i| i.key_pressed(Key::Escape))
+        {
+            self.selected_account_id = None;
+        }
         if ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::R)) {
             self.trigger_dashboard_refresh(FetchMode::ManualAll);
         }
         if ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Comma)) {
             self.active_tab = NavTab::Settings;
+            self.selected_account_id = None;
         }
 
         // Left navigation sidebar (modern macOS sidebar aesthetic)
@@ -884,6 +1081,7 @@ impl eframe::App for BurnrateApp {
                         .min_size(Vec2::new(ui.available_width(), 32.0));
                     if ui.add(btn).clicked() {
                         self.active_tab = tab;
+                        self.selected_account_id = None;
                     }
                     ui.add_space(2.0);
                 }
@@ -999,183 +1197,164 @@ impl eframe::App for BurnrateApp {
                     ui.add_space(10.0);
                 }
 
-                match self.active_tab {
-                    NavTab::Dashboard => {
-                        if let Some(action) = dashboard::render_dashboard(
-                            ui,
-                            palette,
-                            &self.accounts,
-                            &self.snapshots,
-                            self.local_usage.as_ref(),
-                            &self.aws_api_usage,
-                            self.busy_dashboard,
-                            &self.fetching_accounts,
-                            &mut self.dashboard_filter,
-                            &mut self.dashboard_search,
-                        ) {
-                            match action {
-                                DashboardAction::RefreshAllFree => {
-                                    self.trigger_dashboard_refresh(FetchMode::ManualAll);
+                let detail_account = self
+                    .selected_account_id
+                    .as_deref()
+                    .and_then(|id| self.accounts.iter().find(|a| a.id == id).cloned());
+                if self.selected_account_id.is_some() && detail_account.is_none() {
+                    self.selected_account_id = None;
+                }
+
+                if let Some(account) = detail_account {
+                    let snapshot = self
+                        .snapshots
+                        .iter()
+                        .find(|s| s.account_id == account.id)
+                        .cloned();
+                    let multi_account_provider = self
+                        .accounts
+                        .iter()
+                        .filter(|a| a.provider == account.provider)
+                        .count()
+                        > 1;
+                    let is_fetching = self.fetching_accounts.contains(&account.id);
+                    if let Some(detail_action) = account_detail_view::render_account_detail(
+                        ui,
+                        palette,
+                        &account,
+                        snapshot.as_ref(),
+                        self.local_usage.as_ref(),
+                        &self.settings,
+                        multi_account_provider,
+                        is_fetching,
+                    ) {
+                        match detail_action {
+                            DetailAction::Back => {
+                                self.selected_account_id = None;
+                            }
+                            DetailAction::RefreshAccount(id) => {
+                                self.trigger_single_account_refresh(id);
+                            }
+                            DetailAction::EditAccount(id) => {
+                                self.open_account_editor(&id);
+                            }
+                            DetailAction::ReauthAccount(id) => {
+                                if let Some(acc) =
+                                    self.accounts.iter().find(|a| a.id == id).cloned()
+                                {
+                                    self.handle_start_login(
+                                        acc.provider,
+                                        LoginMethod::Browser,
+                                        acc.label,
+                                        Some(acc.id),
+                                    );
                                 }
-                                DashboardAction::RefreshSingleAccount(id) => {
-                                    self.trigger_single_account_refresh(id);
-                                }
-                                DashboardAction::DetectAccounts => self.handle_detect_accounts(),
-                                DashboardAction::OpenAddAccount => {
-                                    self.active_tab = NavTab::Accounts;
-                                    self.account_editor = Some(AccountEditorState::new_blank());
-                                }
-                                DashboardAction::EditAccount(id) => {
-                                    if let Some(acc) =
-                                        self.accounts.iter().find(|a| a.id == id).cloned()
-                                    {
-                                        let snap_err = self
-                                            .snapshots
-                                            .iter()
-                                            .find(|s| {
-                                                s.account_id == id
-                                                    && matches!(
-                                                        s.status,
-                                                        SnapshotStatus::Error
-                                                            | SnapshotStatus::Stale
-                                                    )
-                                            })
-                                            .and_then(|s| s.message.clone());
-                                        self.active_tab = NavTab::Accounts;
-                                        self.account_editor =
-                                            Some(AccountEditorState::from_account(&acc, snap_err));
+                            }
+                        }
+                    }
+                } else {
+                    match self.active_tab {
+                        NavTab::Dashboard => {
+                            if let Some(action) = dashboard::render_dashboard(
+                                ui,
+                                palette,
+                                &self.accounts,
+                                &self.snapshots,
+                                self.local_usage.as_ref(),
+                                &self.aws_api_usage,
+                                self.busy_dashboard,
+                                &self.fetching_accounts,
+                                &mut self.dashboard_filter,
+                                &mut self.dashboard_search,
+                            ) {
+                                match action {
+                                    DashboardAction::RefreshAllFree => {
+                                        self.trigger_dashboard_refresh(FetchMode::ManualAll);
                                     }
-                                }
-                                DashboardAction::ReauthAccount(id) => {
-                                    if let Some(acc) =
-                                        self.accounts.iter().find(|a| a.id == id).cloned()
-                                    {
-                                        self.active_tab = NavTab::Accounts;
-                                        self.handle_start_login(
-                                            acc.provider,
-                                            LoginMethod::Browser,
-                                            acc.label,
-                                            Some(acc.id),
+                                    DashboardAction::RefreshSingleAccount(id) => {
+                                        self.trigger_single_account_refresh(id);
+                                    }
+                                    DashboardAction::DetectAccounts => {
+                                        self.handle_detect_accounts()
+                                    }
+                                    DashboardAction::OpenAddAccount => {
+                                        self.account_editor = Some(AccountEditorState::new_blank());
+                                    }
+                                    DashboardAction::EditAccount(id) => {
+                                        self.open_account_editor(&id);
+                                    }
+                                    DashboardAction::ReauthAccount(id) => {
+                                        if let Some(acc) =
+                                            self.accounts.iter().find(|a| a.id == id).cloned()
+                                        {
+                                            self.handle_start_login(
+                                                acc.provider,
+                                                LoginMethod::Browser,
+                                                acc.label,
+                                                Some(acc.id),
+                                            );
+                                        }
+                                    }
+                                    DashboardAction::ReorderAccounts(ids) => {
+                                        self.handle_accounts_action(
+                                            AccountsAction::ReorderAccounts(ids),
                                         );
                                     }
-                                }
-                                DashboardAction::ReorderAccounts(ids) => {
-                                    match self.state.reorder_accounts(&ids) {
-                                        Ok(accounts) => {
-                                            self.accounts = accounts;
-                                            self.snapshots.sort_by_key(|s| {
-                                                ids.iter()
-                                                    .position(|id| id == &s.account_id)
-                                                    .unwrap_or(usize::MAX)
-                                            });
-                                        }
-                                        Err(err) => self.status_error = Some(err.to_string()),
+                                    DashboardAction::OpenDetail(id) => {
+                                        self.selected_account_id = Some(id);
                                     }
                                 }
                             }
                         }
-                    }
-                    NavTab::Insights => {
-                        if let Some(action) = insights_view::render_insights(
-                            ui,
-                            palette,
-                            self.settings.local_insights,
-                            self.local_usage.as_ref(),
-                            self.busy_insights,
-                        ) {
-                            match action {
-                                InsightsAction::RefreshInsights => self.trigger_insights_refresh(),
-                                InsightsAction::ToggleInsights(enabled) => {
-                                    let mut next = self.settings.clone();
-                                    next.local_insights = enabled;
-                                    self.handle_save_settings(next);
-                                }
-                            }
-                        }
-                    }
-                    NavTab::Accounts => {
-                        if let Some(action) = accounts_view::render_accounts(
-                            ui,
-                            palette,
-                            &self.accounts,
-                            &self.snapshots,
-                            &mut self.account_editor,
-                            &mut self.confirm_delete_id,
-                            &mut self.login_ui,
-                            self.busy_dashboard,
-                        ) {
-                            match action {
-                                AccountsAction::DetectAccounts => self.handle_detect_accounts(),
-                                AccountsAction::SaveAccount(input) => {
-                                    self.handle_save_account(input);
-                                }
-                                AccountsAction::ToggleAccount { id, enabled } => {
-                                    match self.state.toggle_account(&id, enabled) {
-                                        Ok(accounts) => {
-                                            self.accounts = accounts;
-                                            self.trigger_dashboard_refresh(FetchMode::Scheduled);
-                                        }
-                                        Err(err) => self.status_error = Some(err.to_string()),
+                        NavTab::Insights => {
+                            if let Some(action) = insights_view::render_insights(
+                                ui,
+                                palette,
+                                self.settings.local_insights,
+                                self.local_usage.as_ref(),
+                                self.busy_insights,
+                            ) {
+                                match action {
+                                    InsightsAction::RefreshInsights => {
+                                        self.trigger_insights_refresh()
                                     }
-                                }
-                                AccountsAction::RemoveAccount(id) => {
-                                    self.trigger_remove_account(id, false);
-                                }
-                                AccountsAction::LogoutAccount(id) => {
-                                    self.trigger_remove_account(id, true);
-                                }
-                                AccountsAction::ReorderAccounts(ids) => {
-                                    match self.state.reorder_accounts(&ids) {
-                                        Ok(accounts) => {
-                                            self.accounts = accounts;
-                                            self.snapshots.sort_by_key(|s| {
-                                                ids.iter()
-                                                    .position(|id| id == &s.account_id)
-                                                    .unwrap_or(usize::MAX)
-                                            });
-                                        }
-                                        Err(err) => self.status_error = Some(err.to_string()),
-                                    }
-                                }
-                                AccountsAction::StartLogin {
-                                    provider,
-                                    method,
-                                    label,
-                                    reauth_id,
-                                } => {
-                                    self.handle_start_login(provider, method, label, reauth_id);
-                                }
-                                AccountsAction::SubmitLoginCode { id, code } => {
-                                    if let Err(err) =
-                                        self.state.submit_account_login_code(&id, code)
-                                        && let Some(login) = self.login_ui.as_mut()
-                                    {
-                                        login.error = Some(err.to_string());
-                                    }
-                                }
-                                AccountsAction::CancelLogin(id) => {
-                                    if let Ok((_, accounts)) = self.state.cancel_account_login(&id)
-                                    {
-                                        self.accounts = accounts;
+                                    InsightsAction::ToggleInsights(enabled) => {
+                                        let mut next = self.settings.clone();
+                                        next.local_insights = enabled;
+                                        self.handle_save_settings(next);
                                     }
                                 }
                             }
                         }
-                    }
-                    NavTab::Settings => {
-                        if let Some(action) = settings_view::render_settings(
-                            ui,
-                            palette,
-                            &self.settings,
-                            &self.aws_api_usage,
-                            &self.update_state,
-                        ) {
-                            match action {
-                                SettingsAction::SaveSettings(next) => {
-                                    self.handle_save_settings(next);
-                                }
-                                SettingsAction::CheckForUpdates => {
-                                    self.trigger_update_check(true);
+                        NavTab::Accounts => {
+                            if let Some(action) = accounts_view::render_accounts(
+                                ui,
+                                palette,
+                                &self.accounts,
+                                &self.snapshots,
+                                &self.settings,
+                                &mut self.account_editor,
+                                &mut self.confirm_delete_id,
+                                self.busy_dashboard,
+                            ) {
+                                self.handle_accounts_action(action);
+                            }
+                        }
+                        NavTab::Settings => {
+                            if let Some(action) = settings_view::render_settings(
+                                ui,
+                                palette,
+                                &self.settings,
+                                &self.aws_api_usage,
+                                &self.update_state,
+                            ) {
+                                match action {
+                                    SettingsAction::SaveSettings(next) => {
+                                        self.handle_save_settings(next);
+                                    }
+                                    SettingsAction::CheckForUpdates => {
+                                        self.trigger_update_check(true);
+                                    }
                                 }
                             }
                         }

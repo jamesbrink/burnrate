@@ -32,6 +32,7 @@ pub(crate) enum DashboardAction {
     EditAccount(String),
     ReauthAccount(String),
     ReorderAccounts(Vec<String>),
+    OpenDetail(String),
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -618,67 +619,87 @@ fn render_dashboard_card(
                         if grip_resp.drag_started() {
                             drag_started = true;
                         }
-                        widgets::provider_badge(ui, snapshot.provider, false);
-                        ui.vertical(|ui| {
-                            ui.spacing_mut().item_spacing.y = 1.5;
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 6.0;
-                                let badge_reserve =
-                                    snapshot.subscription.as_ref().map_or(0.0, |sub| {
-                                        ui.painter()
-                                            .layout_no_wrap(
-                                                sub.plan_label.clone(),
-                                                egui::FontId::proportional(10.5),
-                                                palette.accent,
-                                            )
-                                            .size()
-                                            .x
-                                            + 18.0
-                                    });
-                                let label_max_w = (ui.available_width() - badge_reserve).max(40.0);
-                                ui.scope(|ui| {
-                                    ui.set_max_width(label_max_w);
-                                    ui.add(
-                                        egui::Label::new(
-                                            RichText::new(&snapshot.label)
-                                                .size(14.5)
-                                                .strong()
-                                                .color(palette.fg),
-                                        )
-                                        .truncate(),
-                                    );
-                                });
-                                if let Some(sub) = &snapshot.subscription {
-                                    Frame::NONE
-                                        .fill(palette.accent_soft)
-                                        .corner_radius(CornerRadius::same(5))
-                                        .inner_margin(Margin::symmetric(5, 1))
-                                        .show(ui, |ui| {
-                                            ui.add(
-                                                egui::Label::new(
-                                                    RichText::new(&sub.plan_label)
-                                                        .size(10.5)
-                                                        .strong()
-                                                        .color(palette.accent),
+                        let ident_resp = ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            widgets::provider_badge(ui, snapshot.provider, false);
+                            ui.vertical(|ui| {
+                                ui.spacing_mut().item_spacing.y = 1.5;
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                    let badge_reserve =
+                                        snapshot.subscription.as_ref().map_or(0.0, |sub| {
+                                            ui.painter()
+                                                .layout_no_wrap(
+                                                    sub.plan_label.clone(),
+                                                    egui::FontId::proportional(10.5),
+                                                    palette.accent,
                                                 )
-                                                .truncate(),
-                                            );
+                                                .size()
+                                                .x
+                                                + 18.0
                                         });
-                                }
+                                    let label_max_w =
+                                        (ui.available_width() - badge_reserve).max(40.0);
+                                    ui.scope(|ui| {
+                                        ui.set_max_width(label_max_w);
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(&snapshot.label)
+                                                    .size(14.5)
+                                                    .strong()
+                                                    .color(palette.fg),
+                                            )
+                                            .truncate(),
+                                        );
+                                    });
+                                    if let Some(sub) = &snapshot.subscription {
+                                        Frame::NONE
+                                            .fill(palette.accent_soft)
+                                            .corner_radius(CornerRadius::same(5))
+                                            .inner_margin(Margin::symmetric(5, 1))
+                                            .show(ui, |ui| {
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(&sub.plan_label)
+                                                            .size(10.5)
+                                                            .strong()
+                                                            .color(palette.accent),
+                                                    )
+                                                    .truncate(),
+                                                );
+                                            });
+                                    }
+                                });
+                                let subtitle = match &snapshot.email {
+                                    Some(email) => {
+                                        format!("{} · {email}", snapshot.provider.display_name())
+                                    }
+                                    None => snapshot.provider.display_name().to_string(),
+                                };
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(subtitle).size(11.5).color(palette.fg_soft),
+                                    )
+                                    .truncate(),
+                                );
                             });
-                            let subtitle = match &snapshot.email {
-                                Some(email) => {
-                                    format!("{} · {email}", snapshot.provider.display_name())
-                                }
-                                None => snapshot.provider.display_name().to_string(),
-                            };
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(subtitle).size(11.5).color(palette.fg_soft),
-                                )
-                                .truncate(),
-                            );
                         });
+                        if ui
+                            .interact(
+                                ident_resp.response.rect,
+                                ui.make_persistent_id((
+                                    "dashboard_card_header_click",
+                                    snapshot.account_id.as_str(),
+                                )),
+                                egui::Sense::click(),
+                            )
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .on_hover_text("Click to view usage details & insights")
+                            .clicked()
+                            && !is_dragging
+                        {
+                            action = Some(DashboardAction::OpenDetail(snapshot.account_id.clone()));
+                        }
                     });
                 },
                 |ui| {
@@ -687,66 +708,86 @@ fn render_dashboard_card(
             );
 
             // 2. Quota buckets (clean vertical stack) or concise status/error callout
-            let buckets = format::display_buckets(snapshot);
-            if buckets.is_empty() {
-                let raw_msg = snapshot
-                    .message
-                    .as_deref()
-                    .unwrap_or("No quota metrics available.");
-                let display_msg = if snapshot.status == SnapshotStatus::Error {
-                    format::concise_error_message(raw_msg)
+            // Clicking anywhere on the body opens the Account Detail & Insights page.
+            let body_resp = ui.vertical(|ui| {
+                ui.set_width(ui.available_width());
+                let buckets = format::display_buckets(snapshot);
+                if buckets.is_empty() {
+                    let raw_msg = snapshot
+                        .message
+                        .as_deref()
+                        .unwrap_or("No quota metrics available.");
+                    let display_msg = if snapshot.status == SnapshotStatus::Error {
+                        format::concise_error_message(raw_msg)
+                    } else {
+                        raw_msg.to_string()
+                    };
+                    let (fg, bg) = match snapshot.status {
+                        SnapshotStatus::Error => (palette.crit, palette.crit_bg),
+                        SnapshotStatus::ManualPending => (palette.info, palette.info_bg),
+                        _ => (palette.fg_soft, palette.bg_elevated),
+                    };
+                    let resp = Frame::NONE
+                        .fill(bg)
+                        .corner_radius(CornerRadius::same(8))
+                        .inner_margin(Margin::symmetric(10, 8))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.add(
+                                egui::Label::new(RichText::new(&display_msg).size(12.0).color(fg))
+                                    .wrap(),
+                            );
+                        })
+                        .response;
+                    if snapshot.status == SnapshotStatus::Error && display_msg != raw_msg {
+                        resp.on_hover_text(format!("{raw_msg}\n\nClick card for full details."));
+                    }
                 } else {
-                    raw_msg.to_string()
-                };
-                let (fg, bg) = match snapshot.status {
-                    SnapshotStatus::Error => (palette.crit, palette.crit_bg),
-                    SnapshotStatus::ManualPending => (palette.info, palette.info_bg),
-                    _ => (palette.fg_soft, palette.bg_elevated),
-                };
-                let resp = Frame::NONE
-                    .fill(bg)
-                    .corner_radius(CornerRadius::same(8))
-                    .inner_margin(Margin::symmetric(10, 8))
-                    .show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.add(
-                            egui::Label::new(RichText::new(&display_msg).size(12.0).color(fg))
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 9.0;
+                        for bucket in buckets {
+                            widgets::quota_bucket_row(ui, palette, bucket, false);
+                        }
+                    });
+                    if let Some(msg) = &snapshot.message {
+                        let is_stale_or_err = matches!(
+                            snapshot.status,
+                            SnapshotStatus::Error | SnapshotStatus::Stale
+                        );
+                        let display = if is_stale_or_err {
+                            format::concise_error_message(msg)
+                        } else {
+                            msg.clone()
+                        };
+                        let color = match snapshot.status {
+                            SnapshotStatus::Error => palette.crit,
+                            SnapshotStatus::Stale => palette.warn,
+                            _ => palette.fg_soft,
+                        };
+                        let resp = ui.add(
+                            egui::Label::new(RichText::new(&display).size(11.5).color(color))
                                 .wrap(),
                         );
-                    })
-                    .response;
-                if snapshot.status == SnapshotStatus::Error && display_msg != raw_msg {
-                    resp.on_hover_text(format!("{raw_msg}\n\nOpen Edit for full error details."));
-                }
-            } else {
-                ui.vertical(|ui| {
-                    ui.spacing_mut().item_spacing.y = 9.0;
-                    for bucket in buckets {
-                        widgets::quota_bucket_row(ui, palette, bucket, false);
-                    }
-                });
-                if let Some(msg) = &snapshot.message {
-                    let is_stale_or_err = matches!(
-                        snapshot.status,
-                        SnapshotStatus::Error | SnapshotStatus::Stale
-                    );
-                    let display = if is_stale_or_err {
-                        format::concise_error_message(msg)
-                    } else {
-                        msg.clone()
-                    };
-                    let color = match snapshot.status {
-                        SnapshotStatus::Error => palette.crit,
-                        SnapshotStatus::Stale => palette.warn,
-                        _ => palette.fg_soft,
-                    };
-                    let resp = ui.add(
-                        egui::Label::new(RichText::new(&display).size(11.5).color(color)).wrap(),
-                    );
-                    if is_stale_or_err && display != *msg {
-                        resp.on_hover_text(format!("{msg}\n\nOpen Edit for full error details."));
+                        if is_stale_or_err && display != *msg {
+                            resp.on_hover_text(format!("{msg}\n\nClick card for full details."));
+                        }
                     }
                 }
+            });
+            if ui
+                .interact(
+                    body_resp.response.rect,
+                    ui.make_persistent_id((
+                        "dashboard_card_body_click",
+                        snapshot.account_id.as_str(),
+                    )),
+                    egui::Sense::click(),
+                )
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .clicked()
+                && !is_dragging
+            {
+                action = Some(DashboardAction::OpenDetail(snapshot.account_id.clone()));
             }
 
             // Subtle divider line

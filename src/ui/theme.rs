@@ -186,12 +186,24 @@ pub(crate) fn resolve_palette(ctx: &egui::Context, pref: ThemePreference) -> Pal
 
 /// Sync native macOS/OS window chrome (titlebar light/dark appearance) with the user's choice.
 pub(crate) fn sync_window_theme(ctx: &egui::Context, pref: ThemePreference) {
-    let sys_theme = match pref {
+    ctx.send_viewport_cmd(ViewportCommand::SetTheme(system_theme(pref)));
+}
+
+/// Sync native macOS/OS window chrome on a specific child viewport (e.g. native dialogs).
+pub(crate) fn sync_viewport_theme(
+    ctx: &egui::Context,
+    viewport_id: egui::ViewportId,
+    pref: ThemePreference,
+) {
+    ctx.send_viewport_cmd_to(viewport_id, ViewportCommand::SetTheme(system_theme(pref)));
+}
+
+fn system_theme(pref: ThemePreference) -> SystemTheme {
+    match pref {
         ThemePreference::System => SystemTheme::SystemDefault,
         ThemePreference::Light => SystemTheme::Light,
         ThemePreference::Dark => SystemTheme::Dark,
-    };
-    ctx.send_viewport_cmd(ViewportCommand::SetTheme(sys_theme));
+    }
 }
 
 pub(crate) fn apply_theme(ctx: &egui::Context, palette: Palette) {

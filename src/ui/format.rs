@@ -143,6 +143,32 @@ pub(crate) fn display_buckets(snapshot: &UsageSnapshot) -> Vec<&UsageBucketSnaps
     snapshot.usage_buckets.iter().collect()
 }
 
+/// Pick the most urgent / informative bucket to represent an account on a
+/// single compact row (Exhausted > Error > Warning > lowest remaining %).
+pub(crate) fn pick_primary_bucket<'a>(
+    buckets: &[&'a UsageBucketSnapshot],
+) -> Option<&'a UsageBucketSnapshot> {
+    use crate::models::SnapshotStatus;
+    fn rank(status: SnapshotStatus) -> u8 {
+        match status {
+            SnapshotStatus::Exhausted => 4,
+            SnapshotStatus::Error => 3,
+            SnapshotStatus::Warning => 2,
+            SnapshotStatus::Stale => 1,
+            _ => 0,
+        }
+    }
+    buckets.iter().copied().max_by(|a, b| {
+        rank(a.status).cmp(&rank(b.status)).then_with(|| {
+            let a_rem = a.remaining.unwrap_or(f64::INFINITY);
+            let b_rem = b.remaining.unwrap_or(f64::INFINITY);
+            b_rem
+                .partial_cmp(&a_rem)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        })
+    })
+}
+
 /// Distill noisy HTTP/JSON/CLI error strings into a clean, concise one-line
 /// summary for cards and the collapsed HUD. The full raw error remains
 /// accessible when expanding a HUD card or opening Account details.

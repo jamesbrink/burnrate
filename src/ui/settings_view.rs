@@ -8,12 +8,7 @@ use crate::models::{
     format_duration_short,
 };
 
-use super::{
-    accounts_view::{aws_refresh_policy_combo, render_aws_schedule_cost_notice},
-    format,
-    theme::Palette,
-    widgets,
-};
+use super::{accounts_view::aws_refresh_policy_editor, format, theme::Palette, widgets};
 
 pub(crate) enum SettingsAction {
     SaveSettings(AppSettings),
@@ -211,40 +206,35 @@ pub(crate) fn render_settings(
                         },
                     );
 
-                    Sides::new().shrink_left().show(
-                        ui,
-                        |ui| {
-                            ui.vertical(|ui| {
-                                ui.spacing_mut().item_spacing.y = 1.0;
-                                ui.label("AWS Cost Explorer default policy");
-                                ui.label(
-                                    RichText::new(
-                                        "AWS billing data updates ~once per day; Manual or Daily keeps API spend minimal.",
-                                    )
-                                    .size(11.0)
-                                    .color(palette.fg_faint),
-                                );
-                            });
-                        },
-                        |ui| {
-                            if aws_refresh_policy_combo(
-                                ui,
-                                "aws_default_policy",
-                                &mut draft.aws_default_policy,
-                                false,
-                                1,
-                            ) {
-                                changed = true;
-                            }
-                        },
-                    );
-                    render_aws_schedule_cost_notice(
-                        ui,
-                        palette,
-                        draft.aws_default_policy,
-                        1,
-                        Some(draft.aws_monthly_request_cap),
-                    );
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 4.0;
+                        ui.label(
+                            RichText::new("AWS Cost Explorer default schedule")
+                                .size(13.0)
+                                .color(palette.fg),
+                        );
+                        ui.label(
+                            RichText::new(
+                                "AWS billing data updates ~once per day; Manual or Daily keeps API spend minimal.",
+                            )
+                            .size(11.0)
+                            .color(palette.fg_faint),
+                        );
+                        ui.add_space(2.0);
+                        let global_default = draft.aws_default_policy;
+                        if aws_refresh_policy_editor(
+                            ui,
+                            palette,
+                            "settings_aws_default_policy",
+                            &mut draft.aws_default_policy,
+                            false,
+                            global_default,
+                            1,
+                            draft.aws_monthly_request_cap,
+                        ) {
+                            changed = true;
+                        }
+                    });
 
                     Sides::new().shrink_left().show(
                         ui,
