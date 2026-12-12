@@ -49,7 +49,7 @@ pub(crate) fn ideal_hud_height(
 ) -> f32 {
     let mut h = 58.0; // outer padding + compact header + hairline divider
     if local_usage.is_some_and(|r| r.available) {
-        h += 30.0;
+        h += 48.0;
     }
     if snapshots.is_empty() {
         h += 108.0;
@@ -194,44 +194,76 @@ pub(crate) fn render_hud(
                 action = Some(a);
             }
 
-            // 2. One-line Local Burn Summary Strip (replaces bulky per-card sparklines when collapsed)
+            // 2. Scannable 3-column Local Burn KPI Strip (Today · This Month · Projected / mo)
             if let Some(report) = local_usage.filter(|r| r.available) {
-                ui.add_space(6.0);
-                Frame::NONE
+                ui.add_space(7.0);
+                let today_val = format::format_usd(report.total_today_cost_usd);
+                let month_val = format::format_usd(report.total_month_cost_usd);
+                let proj_val = report
+                    .total_projected_month_cost_usd
+                    .map(|p| format!("~{}", format::format_usd(p)))
+                    .unwrap_or_else(|| "—".to_string());
+                let total_tokens = report
+                    .total_month_input_tokens
+                    .saturating_add(report.total_month_output_tokens);
+                let tooltip = format!(
+                    "Local AI spend across installed harnesses\n{} session{} today · {} tokens this month",
+                    report.total_today_sessions,
+                    if report.total_today_sessions == 1 { "" } else { "s" },
+                    format::format_tokens(total_tokens),
+                );
+
+                let strip_resp = Frame::NONE
                     .fill(palette.bg_elevated)
                     .stroke(Stroke::new(1.0, palette.border_subtle))
-                    .corner_radius(CornerRadius::same(7))
-                    .inner_margin(Margin::symmetric(9, 4))
+                    .corner_radius(CornerRadius::same(9))
+                    .inner_margin(Margin::symmetric(10, 6))
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
-                        Sides::new().shrink_left().show(
-                            ui,
-                            |ui| {
-                                ui.label(
-                                    RichText::new("Local Burn")
-                                        .size(11.0)
-                                        .strong()
-                                        .color(palette.fg_soft),
+                        let mut div_xs = [0.0f32; 2];
+                        let row_rect = ui
+                            .scope(|ui| {
+                                ui.columns(3, |cols| {
+                                    hud_burn_metric(
+                                        &mut cols[0],
+                                        palette,
+                                        "Today",
+                                        &today_val,
+                                        palette.ember,
+                                    );
+                                    div_xs[0] = cols[1].max_rect().left() - 4.0;
+                                    hud_burn_metric(
+                                        &mut cols[1],
+                                        palette,
+                                        "This Month",
+                                        &month_val,
+                                        palette.fg,
+                                    );
+                                    div_xs[1] = cols[2].max_rect().left() - 4.0;
+                                    hud_burn_metric(
+                                        &mut cols[2],
+                                        palette,
+                                        "Projected / mo",
+                                        &proj_val,
+                                        palette.accent,
+                                    );
+                                });
+                            })
+                            .response
+                            .rect;
+                        let top = row_rect.top() + 2.0;
+                        let bottom = row_rect.bottom() - 2.0;
+                        if bottom > top {
+                            for x in div_xs {
+                                ui.painter().line_segment(
+                                    [Pos2::new(x, top), Pos2::new(x, bottom)],
+                                    Stroke::new(1.0, palette.border_subtle),
                                 );
-                            },
-                            |ui| {
-                                let proj = report
-                                    .total_projected_month_cost_usd
-                                    .map(|p| format!(" (~{}/mo)", format::format_usd(p)))
-                                    .unwrap_or_default();
-                                ui.label(
-                                    RichText::new(format!(
-                                        "Today {} · MTD {}{}",
-                                        format::format_usd(report.total_today_cost_usd),
-                                        format::format_usd(report.total_month_cost_usd),
-                                        proj
-                                    ))
-                                    .size(11.0)
-                                    .color(palette.fg),
-                                );
-                            },
-                        );
-                    });
+                            }
+                        }
+                    })
+                    .response;
+                strip_resp.on_hover_text(tooltip);
             }
 
             ui.add_space(7.0);
@@ -560,27 +592,37 @@ fn render_compact_hud_row(
 
                     if let Some(usage) = local {
                         ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
                             let accent = provider_accent(snapshot.provider);
                             widgets::sparkline(
                                 ui,
                                 palette,
                                 &usage.daily,
-                                Vec2::new(50.0, 14.0),
+                                Vec2::new(48.0, 14.0),
                                 accent,
                             );
+                            ui.label(RichText::new("Today").size(10.0).color(palette.fg_faint));
                             ui.label(
-                                RichText::new(format!(
-                                    "Today {} · MTD {}{}",
-                                    format::format_usd(usage.today_cost_usd),
-                                    format::format_usd(usage.month_cost_usd),
-                                    usage
-                                        .projected_month_cost_usd
-                                        .map(|p| format!(" · ~{}/mo", format::format_usd(p)))
-                                        .unwrap_or_default()
-                                ))
-                                .size(10.5)
-                                .color(palette.fg_soft),
+                                RichText::new(format::format_usd(usage.today_cost_usd))
+                                    .size(10.5)
+                                    .strong()
+                                    .color(palette.fg),
                             );
+                            ui.label(RichText::new("Month").size(10.0).color(palette.fg_faint));
+                            ui.label(
+                                RichText::new(format::format_usd(usage.month_cost_usd))
+                                    .size(10.5)
+                                    .strong()
+                                    .color(palette.fg),
+                            );
+                            if let Some(proj) = usage.projected_month_cost_usd {
+                                ui.label(RichText::new("Pace").size(10.0).color(palette.fg_faint));
+                                ui.label(
+                                    RichText::new(format!("~{}/mo", format::format_usd(proj)))
+                                        .size(10.5)
+                                        .color(palette.fg_soft),
+                                );
+                            }
                         });
                         if multi_account {
                             ui.label(
@@ -813,6 +855,14 @@ fn compact_header_btn(ui: &mut Ui, palette: Palette, text: &str, enabled: bool) 
         )
     })
     .inner
+}
+
+fn hud_burn_metric(ui: &mut Ui, palette: Palette, label: &str, value: &str, color: Color32) {
+    ui.vertical(|ui| {
+        ui.spacing_mut().item_spacing.y = 1.0;
+        ui.label(RichText::new(label).size(10.0).color(palette.fg_faint));
+        ui.label(RichText::new(value).size(13.5).strong().color(color));
+    });
 }
 
 fn newest_fetched_at(snapshots: &[UsageSnapshot]) -> Option<chrono::DateTime<chrono::Utc>> {
