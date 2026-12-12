@@ -85,7 +85,9 @@ trap 'rm -rf "$staging"' EXIT
 cp -R "$app_dir" "$staging/Burnrate.app"
 ln -s /Applications "$staging/Applications"
 
-hdiutil create -volname "Burnrate" -srcfolder "$staging" -ov -format UDZO "$dmg_path"
+staging_mb="$(du -sm "$staging" | awk '{print $1}')"
+dmg_mb="$((staging_mb + 64))"
+hdiutil create -volname "Burnrate" -srcfolder "$staging" -size "${dmg_mb}m" -ov -format UDZO "$dmg_path"
 
 if [ -n "${APPLE_SIGNING_IDENTITY:-}" ]; then
   codesign --force --sign "$APPLE_SIGNING_IDENTITY" --timestamp "$dmg_path"
