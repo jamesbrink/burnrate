@@ -251,6 +251,7 @@ pub(crate) fn apply_theme(ctx: &egui::Context, palette: Palette) {
         Visuals::light()
     };
 
+    visuals.override_text_color = Some(palette.fg);
     visuals.panel_fill = palette.bg_root;
     visuals.window_fill = palette.bg_card;
     visuals.faint_bg_color = palette.bg_elevated;
@@ -328,7 +329,13 @@ pub(crate) fn apply_theme(ctx: &egui::Context, palette: Palette) {
         .text_styles
         .insert(TextStyle::Monospace, FontId::monospace(12.0));
 
-    ctx.set_global_style(style);
+    let target_theme = if palette.is_dark {
+        egui::Theme::Dark
+    } else {
+        egui::Theme::Light
+    };
+    ctx.set_theme(target_theme);
+    ctx.set_style_of(target_theme, style);
 }
 
 #[cfg(test)]

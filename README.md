@@ -1,16 +1,28 @@
 <p align="center">
-  <img src="icons/128x128@2x.png" alt="Burnrate logo" width="84" height="84" />
+  <img src="icons/128x128@2x.png" alt="Burnrate logo" width="88" height="88" />
 </p>
 
-# Burnrate
+<h1 align="center">Burnrate</h1>
 
-[![CI](https://github.com/jamesbrink/burnrate/actions/workflows/ci.yml/badge.svg)](https://github.com/jamesbrink/burnrate/actions/workflows/ci.yml)
-[![Release](https://github.com/jamesbrink/burnrate/actions/workflows/release.yml/badge.svg)](https://github.com/jamesbrink/burnrate/actions/workflows/release.yml)
-[![Docs](https://github.com/jamesbrink/burnrate/actions/workflows/docs.yml/badge.svg)](https://jamesbrink.online/burnrate/)
-[![crates.io](https://img.shields.io/crates/v/burnrate.svg)](https://crates.io/crates/burnrate)
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+<p align="center">
+  <a href="https://github.com/jamesbrink/burnrate/actions/workflows/ci.yml"><img src="https://github.com/jamesbrink/burnrate/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
+  <a href="https://github.com/jamesbrink/burnrate/actions/workflows/release.yml"><img src="https://github.com/jamesbrink/burnrate/actions/workflows/release.yml/badge.svg" alt="Release" /></a>
+  <a href="https://jamesbrink.online/burnrate/"><img src="https://github.com/jamesbrink/burnrate/actions/workflows/docs.yml/badge.svg" alt="Docs" /></a>
+  <a href="https://crates.io/crates/burnrate"><img src="https://img.shields.io/crates/v/burnrate.svg" alt="crates.io" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue.svg" alt="License: MIT" /></a>
+</p>
 
-Native **egui** desktop and system-tray usage monitor for modern AI coding harnesses, API providers, and cloud spend — built 100% in Rust (zero WebView, zero Node.js runtime), with [claudex](https://github.com/utensils/claudex)-powered local usage insights across macOS and Linux.
+<p align="center">
+  Native <strong>pure-Rust egui</strong> desktop and system-tray usage monitor for 18 modern AI coding harnesses, direct APIs, and cloud billing — zero WebView, zero Node.js runtime — paired with local usage insights across macOS and Linux.
+</p>
+
+<p align="center">
+  <img src="website/public/screenshots/preferences.png" alt="Burnrate Dashboard" width="760" />
+</p>
+
+<p align="center">
+  <img src="website/public/screenshots/tray.png" alt="Burnrate Menu-Bar Quick HUD" width="380" />
+</p>
 
 ## Supported Harnesses & Providers
 

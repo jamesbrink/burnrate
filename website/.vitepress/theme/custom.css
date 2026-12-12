@@ -1,46 +1,73 @@
 /**
- * Burnrate docs theme — "ember & char".
+ * Burnrate docs theme — "Obsidian Ember" (matched 1:1 to `src/ui/theme.rs` & `icons/app-icon.svg`).
  *
- * Always dark (appearance: force-dark). Palette is lifted from the app
- * icon (icons/app-icon.svg) — ember #F36C3D family over warm-neutral char
- * surfaces that the app screenshots sit flush against. Flat colors only:
- * no gradients, depth comes from borders and shadow.
+ * Always dark (`appearance: force-dark`). Cool obsidian carbon surfaces (`#121318`, `#191B22`,
+ * `#20232C`) paired with the sculpted flame palette (`#FF2956` -> `#FF5226` -> `#FFB22C`) and
+ * semantic status accents (`#4CD99B`, `#FFB84D`, `#FF6E7A`, `#76B9FF`, `#62D6F0`).
  */
 
 :root {
-  --br-ember-1: #ffb13d;
-  --br-ember-2: #f3603d;
-  --br-ember-3: #e3375f;
-  --br-teal-1: #8fe3d1;
-  --br-meter-ok: #3ecf72;
+  --br-ember-1: #ffb22c;
+  --br-ember-2: #ff6a2b;
+  --br-ember-3: #ff2956;
+  --br-accent: #76b9ff;
+  --br-info: #62d6f0;
+  --br-meter-ok: #4cd99b;
+  --br-meter-warn: #ffb84d;
+  --br-meter-crit: #ff6e7a;
 
   --vp-font-family-base:
-    "Instrument Sans Variable", "Instrument Sans", ui-sans-serif, system-ui,
-    sans-serif;
+    "Instrument Sans Variable", "Instrument Sans", -apple-system, BlinkMacSystemFont,
+    "SF Pro Text", ui-sans-serif, system-ui, sans-serif;
   --vp-font-family-mono:
-    "IBM Plex Mono", ui-monospace, "SF Mono", Menlo, monospace;
+    "IBM Plex Mono", "SF Mono", ui-monospace, Menlo, monospace;
 
-  /* Ember brand, tuned for dark contrast */
-  --vp-c-brand-1: #ff9357;
-  --vp-c-brand-2: #fb7c3e;
-  --vp-c-brand-3: #f3603d;
-  --vp-c-brand-soft: rgba(243, 108, 61, 0.16);
+  /* Ember brand tuned for high WCAG contrast on obsidian surfaces */
+  --vp-c-brand-1: #ff945c;
+  --vp-c-brand-2: #ff7a45;
+  --vp-c-brand-3: #ff5a26;
+  --vp-c-brand-soft: rgba(255, 106, 43, 0.16);
 
-  /* Warm char — neutral enough that the app screenshots sit flush */
-  --vp-c-bg: #161412;
-  --vp-c-bg-alt: #11100e;
-  --vp-c-bg-soft: #1e1b18;
-  --vp-c-bg-elv: #1e1b18;
-  --vp-c-divider: rgba(255, 220, 180, 0.09);
-  --vp-c-gutter: #0d0c0b;
+  /* Obsidian Carbon surfaces matching Burnrate v0.2.0 dark mode */
+  --vp-c-bg: #121318;
+  --vp-c-bg-alt: #0e0f14;
+  --vp-c-bg-soft: #191b22;
+  --vp-c-bg-elv: #20232c;
+  --vp-c-divider: rgba(255, 255, 255, 0.08);
+  --vp-c-gutter: #0a0b0f;
 
-  /* Flat hero: solid ember name, no glow art behind the image */
-  --vp-home-hero-name-color: var(--br-ember-2);
-  --vp-home-hero-image-background-image: none;
+  /* Sculpted flame gradient title + subtle ambient ember halo behind HUD */
+  --vp-home-hero-name-color: transparent;
+  --vp-home-hero-name-background: linear-gradient(
+    125deg,
+    #ff3b5c 0%,
+    #ff6a2b 48%,
+    #ffb83d 100%
+  );
+  --vp-home-hero-image-background-image: radial-gradient(
+    ellipse at 50% 48%,
+    rgba(255, 90, 38, 0.24) 0%,
+    rgba(255, 41, 86, 0.12) 38%,
+    rgba(118, 185, 255, 0.06) 64%,
+    transparent 74%
+  );
+  --vp-home-hero-image-filter: blur(44px);
 
-  --vp-button-brand-bg: var(--vp-c-brand-3);
-  --vp-button-brand-hover-bg: #e34f2c;
-  --vp-button-brand-active-bg: #cf441f;
+  --vp-button-brand-bg: linear-gradient(135deg, #ff5226 0%, #ff7a33 100%);
+  --vp-button-brand-border: rgba(255, 180, 120, 0.25);
+  --vp-button-brand-hover-bg: linear-gradient(135deg, #ff6438 0%, #ff8b47 100%);
+  --vp-button-brand-hover-border: rgba(255, 200, 140, 0.35);
+  --vp-button-brand-active-bg: #e5471c;
+}
+
+/* ── Navbar logo transparency & crispness ───────────────────────────── */
+
+.VPNavBarTitle .logo {
+  height: 26px;
+  width: 26px;
+  border-radius: 6px;
+  background: transparent;
+  box-shadow: 0 2px 10px rgba(255, 90, 38, 0.22);
 }
 
 /* ── Type ───────────────────────────────────────────────────────────── */
@@ -62,10 +89,14 @@ h4,
 .vp-doc h1,
 .VPHero .name,
 .VPHero .text {
-  letter-spacing: -0.02em;
+  letter-spacing: -0.025em;
 }
 
 /* ── Hero ───────────────────────────────────────────────────────────── */
+
+.VPHero {
+  position: relative;
+}
 
 .VPHero .name {
   font-weight: 800;
@@ -76,13 +107,10 @@ h4,
 }
 
 .VPHero .tagline {
-  max-width: 32em;
+  max-width: 34em;
+  color: rgba(235, 238, 245, 0.78);
 }
 
-/* The tray popover screenshot is tall and narrow — present it like the
-   real popover: rounded, ringed, floating. The default theme sizes
-   .image-container / .VPImage for square logos and clips tall art, so
-   un-fix those dimensions entirely. */
 .VPHero .image-container {
   width: auto !important;
   height: auto !important;
@@ -90,22 +118,24 @@ h4,
 }
 
 .VPHero .image-bg {
-  display: none;
+  width: 440px;
+  height: 440px;
+  opacity: 0.9;
 }
 
+/* Real transparent rounded HUD screenshot floating with native depth */
 .VPHero .VPImage.image-src {
   position: relative;
   top: unset;
   left: unset;
   transform: none;
   max-width: unset !important;
-  max-height: 480px !important;
+  max-height: 460px !important;
   width: auto;
-  border-radius: 18px;
-  border: 1px solid rgba(255, 255, 255, 0.08);
-  box-shadow:
-    0 1px 0 rgba(255, 255, 255, 0.06) inset,
-    0 30px 80px -24px rgba(0, 0, 0, 0.65);
+  border-radius: 14px;
+  background: transparent;
+  filter: drop-shadow(0 28px 56px rgba(0, 0, 0, 0.72))
+    drop-shadow(0 0 24px rgba(255, 90, 38, 0.14));
   animation: br-float 7s ease-in-out infinite;
 }
 
@@ -115,13 +145,13 @@ h4,
     transform: translateY(0);
   }
   50% {
-    transform: translateY(-8px);
+    transform: translateY(-7px);
   }
 }
 
 @media (min-width: 640px) {
   .VPHero .image-container {
-    transform: translate(-8px, -24px);
+    transform: translate(0, -10px);
   }
 }
 
@@ -130,11 +160,17 @@ h4,
 .VPFeature {
   position: relative;
   overflow: hidden;
-  border: 1px solid var(--vp-c-divider);
+  background: linear-gradient(
+    180deg,
+    rgba(30, 33, 44, 0.85) 0%,
+    rgba(22, 24, 32, 0.92) 100%
+  ) !important;
+  border: 1px solid rgba(255, 255, 255, 0.08) !important;
+  border-radius: 14px !important;
   transition:
-    border-color 0.25s,
-    transform 0.25s,
-    box-shadow 0.25s;
+    border-color 0.25s ease,
+    transform 0.25s ease,
+    box-shadow 0.25s ease;
 }
 
 .VPFeature::before {
@@ -142,15 +178,17 @@ h4,
   position: absolute;
   inset: 0 0 auto 0;
   height: 2px;
-  background: var(--br-ember-2);
+  background: linear-gradient(90deg, #ff2956 0%, #ff7a45 55%, #ffb22c 100%);
   opacity: 0;
-  transition: opacity 0.25s;
+  transition: opacity 0.25s ease;
 }
 
 .VPFeature:hover {
-  border-color: rgba(243, 108, 61, 0.45);
-  transform: translateY(-2px);
-  box-shadow: 0 12px 36px -18px rgba(0, 0, 0, 0.5);
+  border-color: rgba(255, 122, 69, 0.42) !important;
+  transform: translateY(-3px);
+  box-shadow:
+    0 18px 44px -18px rgba(0, 0, 0, 0.75),
+    0 0 24px -12px rgba(255, 106, 43, 0.35);
 }
 
 .VPFeature:hover::before {
@@ -161,9 +199,9 @@ h4,
 
 .br-kicker {
   display: block;
-  margin: 96px 0 8px;
+  margin: 88px 0 8px;
   font-family: var(--vp-font-family-mono);
-  font-size: 13px;
+  font-size: 12px;
   font-weight: 500;
   letter-spacing: 0.18em;
   text-transform: uppercase;
@@ -173,21 +211,74 @@ h4,
 
 .VPHome .vp-doc h2 {
   border-top: none;
-  margin: 0 0 16px;
+  margin: 0 0 14px;
   padding-top: 0;
   text-align: center;
   font-size: 32px;
-  letter-spacing: -0.02em;
+  letter-spacing: -0.025em;
 }
 
 .VPHome .vp-doc > div > p {
-  max-width: 560px;
+  max-width: 600px;
   margin: 0 auto 16px;
   text-align: center;
   color: var(--vp-c-text-2);
 }
 
-/* ── Decorative quota meters ────────────────────────────────────────── */
+/* ── 18-Provider showcase strip ─────────────────────────────────────── */
+
+.br-providers {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 8px;
+  max-width: 920px;
+  margin: 28px auto 0;
+}
+
+.br-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 6px 12px;
+  border-radius: 999px;
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--vp-c-text-1);
+  background: var(--vp-c-bg-soft);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  transition:
+    border-color 0.2s ease,
+    background-color 0.2s ease,
+    transform 0.2s ease;
+}
+
+.br-pill:hover {
+  border-color: rgba(255, 122, 69, 0.45);
+  background: var(--vp-c-bg-elv);
+  transform: translateY(-1px);
+}
+
+.br-pill .dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+
+.br-pill.sub .dot {
+  background: var(--br-ember-2);
+}
+
+.br-pill.cloud .dot {
+  background: var(--br-accent);
+}
+
+.br-pill.local .dot {
+  background: var(--br-meter-ok);
+}
+
+/* ── Animated quota meters (unified usage-consumed bars) ────────────── */
 
 .br-meters {
   display: grid;
@@ -201,7 +292,7 @@ h4,
 
 .br-meter {
   padding: 14px 16px;
-  border: 1px solid var(--vp-c-divider);
+  border: 1px solid rgba(255, 255, 255, 0.08);
   border-radius: 12px;
   background: var(--vp-c-bg-soft);
 }
@@ -209,7 +300,8 @@ h4,
 .br-meter .row {
   display: flex;
   justify-content: space-between;
-  margin-bottom: 8px;
+  gap: 8px;
+  margin-bottom: 9px;
   color: var(--vp-c-text-2);
 }
 
@@ -222,7 +314,7 @@ h4,
   display: block;
   height: 6px;
   border-radius: 3px;
-  background: rgba(255, 220, 180, 0.12);
+  background: rgba(255, 255, 255, 0.08);
   overflow: hidden;
 }
 
@@ -240,11 +332,11 @@ h4,
 }
 
 .br-meter .fill.warn {
-  background: var(--br-ember-1);
+  background: var(--br-meter-warn);
 }
 
 .br-meter .fill.hot {
-  background: var(--br-ember-3);
+  background: var(--br-meter-crit);
 }
 
 @keyframes br-fill {
@@ -253,17 +345,20 @@ h4,
   }
 }
 
-/* ── Framed screenshot ──────────────────────────────────────────────── */
+/* ── Framed screenshots & two-up gallery ────────────────────────────── */
 
 .br-shot {
-  max-width: 880px;
-  margin: 40px auto 8px;
+  max-width: 960px;
+  margin: 36px auto 10px;
 }
 
 .br-shot img {
+  width: 100%;
   border-radius: 14px;
-  border: 1px solid rgba(255, 255, 255, 0.08);
-  box-shadow: 0 48px 120px -32px rgba(0, 0, 0, 0.6);
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  box-shadow:
+    0 1px 0 rgba(255, 255, 255, 0.06) inset,
+    0 40px 100px -30px rgba(0, 0, 0, 0.8);
 }
 
 .br-shot + p em {
@@ -271,6 +366,49 @@ h4,
   text-align: center;
   font-size: 13px;
   color: var(--vp-c-text-3);
+}
+
+.br-gallery {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(340px, 1fr));
+  gap: 20px;
+  max-width: 1040px;
+  margin: 32px auto 0;
+}
+
+.br-gallery-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 14px;
+  border-radius: 16px;
+  background: var(--vp-c-bg-soft);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  transition:
+    border-color 0.25s ease,
+    transform 0.25s ease;
+}
+
+.br-gallery-card:hover {
+  border-color: rgba(255, 122, 69, 0.38);
+  transform: translateY(-2px);
+}
+
+.br-gallery-card img {
+  width: 100%;
+  border-radius: 10px;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+.br-gallery-card .caption {
+  font-size: 13px;
+  line-height: 1.45;
+  color: var(--vp-c-text-2);
+  padding: 0 4px;
+}
+
+.br-gallery-card .caption strong {
+  color: var(--vp-c-text-1);
 }
 
 /* ── Motion safety ──────────────────────────────────────────────────── */
