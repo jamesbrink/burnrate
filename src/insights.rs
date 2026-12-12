@@ -690,7 +690,7 @@ mod tests {
         let copilot_home = tempdir().unwrap();
         write_copilot_fixture(copilot_home.path(), "11111111-aaaa", Utc::now(), 7);
 
-        let report = with_scriber_env(None, Some(copilot_home.path()), || {
+        let report = with_scriber_env(Some(state.path()), Some(copilot_home.path()), || {
             collect_blocking(
                 Some(state.path().to_path_buf()),
                 vec![Provider::Copilot],
