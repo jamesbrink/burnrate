@@ -847,6 +847,7 @@ fn hud_collapsed_and_expanded_have_no_overlaps_or_overflow() {
             let _ = hud::render_hud(
                 ui,
                 palette,
+                None,
                 &accounts,
                 &snapshots,
                 Some(&local_usage),
@@ -917,6 +918,7 @@ fn hud_collapsed_and_expanded_have_no_overlaps_or_overflow() {
             let _ = hud::render_hud(
                 ui,
                 palette,
+                None,
                 &accounts,
                 &snapshots,
                 Some(&local_usage),
@@ -1078,6 +1080,7 @@ fn long_account_labels_and_emails_never_overlap_or_overflow() {
         let _ = hud::render_hud(
             ui,
             palette,
+            None,
             &accounts,
             &snapshots,
             None,

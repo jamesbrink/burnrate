@@ -111,6 +111,8 @@ pub(crate) struct BurnrateApp {
     last_insights_tick: Instant,
     applied_dark_mode: Option<bool>,
     applied_theme_pref: Option<crate::models::ThemePreference>,
+    logo_texture: Option<egui::TextureHandle>,
+    macos_menu_patched: bool,
 }
 
 impl BurnrateApp {
@@ -188,6 +190,8 @@ impl BurnrateApp {
             last_insights_tick: Instant::now(),
             applied_dark_mode: None,
             applied_theme_pref: None,
+            logo_texture: load_logo_texture(&cc.egui_ctx),
+            macos_menu_patched: false,
         };
 
         // Kick off initial scheduled refresh (respects AWS ManualOnly default!) + detached insights + update check.
@@ -575,7 +579,10 @@ impl BurnrateApp {
         let mut dismissed_via_esc = false;
 
         ctx.show_viewport_immediate(hud_id, builder, |ui, _| {
-            if ui.input(|i| i.key_pressed(Key::Escape)) {
+            if ui.input(|i| i.key_pressed(Key::Escape))
+                || ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Q))
+                || ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::W))
+            {
                 dismissed_via_esc = true;
             }
             if ui.input(|i| i.viewport().close_requested()) {
@@ -584,6 +591,7 @@ impl BurnrateApp {
             pending_hud_action = hud::render_hud(
                 ui,
                 palette,
+                self.logo_texture.as_ref(),
                 &self.accounts,
                 &self.snapshots,
                 self.local_usage.as_ref(),
@@ -670,7 +678,15 @@ impl eframe::App for BurnrateApp {
             self.applied_dark_mode = Some(palette.is_dark);
         }
 
-        // Intercept close button on the main window → hide to tray instead of quitting!
+        if !self.macos_menu_patched {
+            self.macos_menu_patched = tray::configure_macos_cmd_q_hides_to_tray();
+        }
+        if self.logo_texture.is_none() {
+            self.logo_texture = load_logo_texture(&ctx);
+        }
+
+        // Intercept close button and Cmd/Ctrl+Q / Cmd/Ctrl+W on the main window →
+        // hide to tray instead of quitting! Only "Quit Burnrate" in the tray menu exits.
         if !self.pending_quit && ui.input(|i| i.viewport().close_requested()) {
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
             self.hide_main_window(&ctx);
@@ -685,6 +701,13 @@ impl eframe::App for BurnrateApp {
         }
 
         // Keyboard shortcuts in main window
+        if !self.pending_quit
+            && (ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Q))
+                || ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::W)))
+        {
+            self.hide_main_window(&ctx);
+            return;
+        }
         if ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::R)) {
             self.trigger_dashboard_refresh(FetchMode::ManualAll);
         }
@@ -711,20 +734,20 @@ impl eframe::App for BurnrateApp {
                     .inner_margin(Margin::symmetric(14, 16)),
             )
             .show(ui, |ui| {
-                // Brand header
+                // Brand header with real Burnrate app logo
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 10.0;
-                    let (badge_rect, _) =
-                        ui.allocate_exact_size(Vec2::splat(30.0), egui::Sense::hover());
-                    ui.painter()
-                        .rect_filled(badge_rect, CornerRadius::same(8), palette.ember);
-                    ui.painter().text(
-                        badge_rect.center(),
-                        egui::Align2::CENTER_CENTER,
-                        "BR",
-                        egui::FontId::proportional(12.0),
-                        egui::Color32::WHITE,
-                    );
+                    if let Some(tex) = &self.logo_texture {
+                        ui.add(
+                            egui::Image::new((tex.id(), Vec2::splat(32.0)))
+                                .corner_radius(CornerRadius::same(7)),
+                        );
+                    } else {
+                        let (badge_rect, _) =
+                            ui.allocate_exact_size(Vec2::splat(32.0), egui::Sense::hover());
+                        ui.painter()
+                            .rect_filled(badge_rect, CornerRadius::same(8), palette.ember);
+                    }
                     ui.vertical(|ui| {
                         ui.spacing_mut().item_spacing.y = 0.0;
                         ui.label(
@@ -1069,4 +1092,16 @@ impl eframe::App for BurnrateApp {
                 }
             });
     }
+}
+
+fn load_logo_texture(ctx: &egui::Context) -> Option<egui::TextureHandle> {
+    const LOGO_PNG: &[u8] = include_bytes!("../../icons/128x128@2x.png");
+    let decoded = image::load_from_memory(LOGO_PNG).ok()?.into_rgba8();
+    let (w, h) = decoded.dimensions();
+    let color_image = egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &decoded);
+    Some(ctx.load_texture(
+        "burnrate_app_logo",
+        color_image,
+        egui::TextureOptions::LINEAR,
+    ))
 }

@@ -79,6 +79,7 @@ pub(crate) fn ideal_hud_height(
 pub(crate) fn render_hud(
     ui: &mut Ui,
     palette: Palette,
+    logo: Option<&egui::TextureHandle>,
     accounts: &[AccountView],
     snapshots: &[UsageSnapshot],
     local_usage: Option<&LocalUsageReport>,
@@ -104,6 +105,12 @@ pub(crate) fn render_hud(
                     let mut left = None;
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 6.0;
+                        if let Some(tex) = logo {
+                            ui.add(
+                                egui::Image::new((tex.id(), Vec2::splat(18.0)))
+                                    .corner_radius(CornerRadius::same(4)),
+                            );
+                        }
                         ui.label(
                             RichText::new("Burnrate")
                                 .size(14.0)

@@ -277,6 +277,55 @@ pub(crate) fn set_dock_icon_if_unbundled() {
 #[cfg(not(target_os = "macos"))]
 pub(crate) fn set_dock_icon_if_unbundled() {}
 
+/// Rebinds macOS's default winit `⌘Q` ("Quit Burnrate" → `terminate:`) menu item
+/// to `performClose:` so pressing `Cmd+Q` hides the Dashboard to the menu bar
+/// instead of terminating the background tray agent. Users can still fully exit
+/// via "Quit Burnrate" in the system tray menu.
+#[cfg(target_os = "macos")]
+pub(crate) fn configure_macos_cmd_q_hides_to_tray() -> bool {
+    use objc2::{MainThreadMarker, sel};
+    use objc2_app_kit::NSApplication;
+    use objc2_foundation::NSString;
+
+    let Some(mtm) = MainThreadMarker::new() else {
+        return false;
+    };
+    let app = NSApplication::sharedApplication(mtm);
+    let Some(main_menu) = app.mainMenu() else {
+        return false;
+    };
+    let Some(app_item) = main_menu.itemAtIndex(0) else {
+        return false;
+    };
+    let Some(app_submenu) = app_item.submenu() else {
+        return false;
+    };
+    let q_key = NSString::from_str("q");
+    let new_title = NSString::from_str("Close to Menu Bar");
+    let count = app_submenu.numberOfItems();
+    let mut patched = false;
+    for idx in 0..count {
+        if let Some(item) = app_submenu.itemAtIndex(idx) {
+            let is_terminate = item.action() == Some(sel!(terminate:));
+            let is_cmd_q = item.keyEquivalent().isEqualToString(&q_key);
+            if is_terminate || is_cmd_q {
+                item.setTitle(&new_title);
+                unsafe {
+                    item.setAction(Some(sel!(performClose:)));
+                    item.setTarget(None);
+                }
+                patched = true;
+            }
+        }
+    }
+    patched
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn configure_macos_cmd_q_hides_to_tray() -> bool {
+    true
+}
+
 /// Pure helper: compute top-left `(x, y)` in top-down logical coordinates for
 /// a HUD popover centered under `anchor_center_x`, tucked `4pt` below the
 /// screen's usable top edge (`visible_top`), and clamped inside `[vis_left + 8, vis_right - width - 8]`.
