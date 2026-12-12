@@ -10,8 +10,8 @@
 use std::collections::{HashMap, HashSet};
 
 use egui::{
-    Align2, Color32, CornerRadius, FontId, Frame, Margin, Pos2, Rect, RichText, ScrollArea, Sense,
-    Stroke, Ui, Vec2, containers::Sides,
+    Color32, CornerRadius, FontId, Frame, Margin, Pos2, Rect, RichText, ScrollArea, Sense, Stroke,
+    Ui, Vec2, containers::Sides,
 };
 
 use crate::models::{
@@ -26,7 +26,7 @@ use super::{
 };
 
 pub(crate) const HUD_WIDTH: f32 = 420.0;
-const ROW_HEIGHT: f32 = 34.0;
+const ROW_HEIGHT: f32 = 37.5;
 
 pub(crate) enum HudAction {
     RefreshAllFree,
@@ -764,26 +764,8 @@ fn pick_primary_bucket<'a>(buckets: &[&'a UsageBucketSnapshot]) -> Option<&'a Us
 }
 
 fn micro_provider_badge(ui: &mut Ui, provider: ProviderKind) {
-    let accent = provider_accent(provider);
-    let bg = Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 30);
-    let border = Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 85);
-    let (rect, _) = ui.allocate_exact_size(Vec2::splat(20.0), Sense::hover());
-    let radius = CornerRadius::same(5);
-    let painter = ui.painter();
-    painter.rect_filled(rect, radius, bg);
-    painter.rect_stroke(
-        rect,
-        radius,
-        Stroke::new(1.0, border),
-        egui::StrokeKind::Inside,
-    );
-    painter.text(
-        rect.center(),
-        Align2::CENTER_CENTER,
-        provider.short_badge(),
-        FontId::proportional(8.5),
-        accent,
-    );
+    let (rect, _) = ui.allocate_exact_size(Vec2::splat(22.0), Sense::hover());
+    super::provider_icons::paint_provider_badge(ui, provider, rect, CornerRadius::same(6));
 }
 
 fn status_dot(ui: &mut Ui, palette: Palette, status: SnapshotStatus) {

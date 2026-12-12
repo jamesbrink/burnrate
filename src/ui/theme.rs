@@ -150,6 +150,21 @@ pub(crate) fn provider_accent(provider: ProviderKind) -> Color32 {
     }
 }
 
+/// Slightly deeper brand tint in Light mode so monochrome provider logos stay
+/// crisp and high-contrast on light surfaces.
+pub(crate) fn provider_accent_for_theme(provider: ProviderKind, is_dark: bool) -> Color32 {
+    let c = provider_accent(provider);
+    if is_dark {
+        c
+    } else {
+        Color32::from_rgb(
+            (f32::from(c.r()) * 0.78).round() as u8,
+            (f32::from(c.g()) * 0.78).round() as u8,
+            (f32::from(c.b()) * 0.78).round() as u8,
+        )
+    }
+}
+
 pub(crate) fn resolve_palette(ctx: &egui::Context, pref: ThemePreference) -> Palette {
     let dark = match pref {
         ThemePreference::Dark => true,

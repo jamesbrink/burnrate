@@ -8,6 +8,7 @@ mod hud;
 mod insights_view;
 #[cfg(test)]
 mod layout_tests;
+mod provider_icons;
 mod settings_view;
 mod theme;
 mod widgets;

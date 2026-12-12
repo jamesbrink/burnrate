@@ -7,10 +7,7 @@ use egui::{
 
 use crate::models::{LocalDailyUsage, ProviderKind, SnapshotStatus, UsageBucketSnapshot};
 
-use super::{
-    format,
-    theme::{Palette, provider_accent},
-};
+use super::{format, theme::Palette};
 
 pub(crate) fn card_frame(palette: Palette) -> Frame {
     Frame::NONE
@@ -54,31 +51,12 @@ pub(crate) fn subtle_button(ui: &mut Ui, palette: Palette, text: &str, enabled: 
     )
 }
 
-/// Crisp macOS-style rounded-square provider icon badge.
+/// Crisp macOS-style rounded-square provider icon badge featuring the real brand logo.
 pub(crate) fn provider_badge(ui: &mut Ui, provider: ProviderKind, compact: bool) {
-    let accent = provider_accent(provider);
-    let bg = Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 30);
-    let border = Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 85);
     let dim = if compact { 26.0 } else { 32.0 };
-    let font_size = if compact { 10.0 } else { 11.0 };
-
     let (rect, _) = ui.allocate_exact_size(Vec2::splat(dim), Sense::hover());
     let radius = CornerRadius::same(if compact { 7 } else { 9 });
-    let painter = ui.painter();
-    painter.rect_filled(rect, radius, bg);
-    painter.rect_stroke(
-        rect,
-        radius,
-        Stroke::new(1.0, border),
-        egui::StrokeKind::Inside,
-    );
-    painter.text(
-        rect.center(),
-        Align2::CENTER_CENTER,
-        provider.short_badge(),
-        FontId::proportional(font_size),
-        accent,
-    );
+    super::provider_icons::paint_provider_badge(ui, provider, rect, radius);
 }
 
 /// Exact-sized status pill (`• Status`) painted directly so it NEVER expands
