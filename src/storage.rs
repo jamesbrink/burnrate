@@ -15,12 +15,12 @@ use serde::{Serialize, de::DeserializeOwned};
 use crate::{
     config::{self, AppConfig},
     models::{
-        AccountConfig, AppSettings, AwsApiUsageStats, AwsCategoryConfig, AwsCostFilter, AwsGroupBy,
-        RefreshPolicy, UsageSnapshot,
+        AccountConfig, AccountNotificationConfig, AppSettings, AwsApiUsageStats, AwsCategoryConfig,
+        AwsCostFilter, AwsGroupBy, RefreshPolicy, UsageSnapshot,
     },
 };
 
-const LATEST_SCHEMA_VERSION: i64 = 3;
+const LATEST_SCHEMA_VERSION: i64 = 4;
 
 #[derive(Debug, Clone)]
 pub(crate) struct PersistedSnapshot {
@@ -388,6 +388,23 @@ fn run_migrations(conn: &mut Connection) -> Result<()> {
         )?;
         tx.commit()?;
     }
+    if version < 4 {
+        let tx = conn.transaction()?;
+        tx.execute_batch(
+            r#"
+            ALTER TABLE app_settings ADD COLUMN notifications_enabled INTEGER NOT NULL DEFAULT 1
+                CHECK (notifications_enabled IN (0, 1));
+            ALTER TABLE app_settings ADD COLUMN default_notification_threshold_pct REAL NOT NULL DEFAULT 80.0;
+            ALTER TABLE app_settings ADD COLUMN notify_on_errors INTEGER NOT NULL DEFAULT 1
+                CHECK (notify_on_errors IN (0, 1));
+
+            ALTER TABLE accounts ADD COLUMN notification_config_json TEXT NOT NULL DEFAULT '{}';
+
+            PRAGMA user_version = 4;
+            "#,
+        )?;
+        tx.commit()?;
+    }
     Ok(())
 }
 
@@ -445,7 +462,10 @@ fn load_settings(conn: &Connection) -> Result<AppSettings> {
                 aws_default_policy_json,
                 aws_monthly_request_cap,
                 warning_threshold_pct,
-                critical_threshold_pct
+                critical_threshold_pct,
+                notifications_enabled,
+                default_notification_threshold_pct,
+                notify_on_errors
             FROM app_settings
             WHERE id = 1
             "#,
@@ -464,6 +484,9 @@ fn load_settings(conn: &Connection) -> Result<AppSettings> {
                     row.get::<_, i64>(9)?,
                     row.get::<_, f64>(10)?,
                     row.get::<_, f64>(11)?,
+                    row.get::<_, i64>(12)?,
+                    row.get::<_, f64>(13)?,
+                    row.get::<_, i64>(14)?,
                 ))
             },
         )
@@ -482,6 +505,9 @@ fn load_settings(conn: &Connection) -> Result<AppSettings> {
         aws_monthly_request_cap,
         warning_threshold_pct,
         critical_threshold_pct,
+        notifications_enabled,
+        default_notification_threshold_pct,
+        notify_on_errors,
     )) = row
     else {
         return Ok(AppSettings::default());
@@ -501,6 +527,9 @@ fn load_settings(conn: &Connection) -> Result<AppSettings> {
         aws_monthly_request_cap: aws_monthly_request_cap.max(0) as u32,
         warning_threshold_pct: warning_threshold_pct.clamp(1.0, 99.0),
         critical_threshold_pct: critical_threshold_pct.clamp(0.0, 99.0),
+        notifications_enabled: int_to_bool(notifications_enabled),
+        default_notification_threshold_pct: default_notification_threshold_pct.clamp(1.0, 100.0),
+        notify_on_errors: int_to_bool(notify_on_errors),
     })
 }
 
@@ -527,6 +556,7 @@ fn load_accounts(conn: &Connection) -> Result<Vec<AccountConfig>> {
             copilot_custom_limit,
             refresh_policy_json,
             monthly_budget_usd,
+            notification_config_json,
             order_index,
             created_at,
             updated_at
@@ -543,8 +573,9 @@ fn load_accounts(conn: &Connection) -> Result<Vec<AccountConfig>> {
         let secret_storage: String = row.get(7)?;
         let copilot_plan: Option<String> = row.get(15)?;
         let refresh_policy_json: String = row.get(17)?;
-        let created_at: String = row.get(20)?;
-        let updated_at: String = row.get(21)?;
+        let notification_config_json: String = row.get(19)?;
+        let created_at: String = row.get(21)?;
+        let updated_at: String = row.get(22)?;
 
         accounts.push(AccountConfig {
             id: id.clone(),
@@ -568,7 +599,11 @@ fn load_accounts(conn: &Connection) -> Result<Vec<AccountConfig>> {
             refresh_policy: serde_json::from_str(&refresh_policy_json)
                 .unwrap_or(RefreshPolicy::Inherit),
             monthly_budget_usd: row.get(18)?,
-            order_index: row.get(19)?,
+            notifications: serde_json::from_str::<AccountNotificationConfig>(
+                &notification_config_json,
+            )
+            .unwrap_or_default(),
+            order_index: row.get(20)?,
             created_at: parse_timestamp(&created_at)?,
             updated_at: parse_timestamp(&updated_at)?,
         });
@@ -628,9 +663,12 @@ fn save_config_tx(tx: &Transaction<'_>, config: &AppConfig) -> Result<()> {
             aws_default_policy_json,
             aws_monthly_request_cap,
             warning_threshold_pct,
-            critical_threshold_pct
+            critical_threshold_pct,
+            notifications_enabled,
+            default_notification_threshold_pct,
+            notify_on_errors
         )
-        VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+        VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
         ON CONFLICT(id) DO UPDATE SET
             hide_from_dock = excluded.hide_from_dock,
             start_in_tray = excluded.start_in_tray,
@@ -643,7 +681,10 @@ fn save_config_tx(tx: &Transaction<'_>, config: &AppConfig) -> Result<()> {
             aws_default_policy_json = excluded.aws_default_policy_json,
             aws_monthly_request_cap = excluded.aws_monthly_request_cap,
             warning_threshold_pct = excluded.warning_threshold_pct,
-            critical_threshold_pct = excluded.critical_threshold_pct
+            critical_threshold_pct = excluded.critical_threshold_pct,
+            notifications_enabled = excluded.notifications_enabled,
+            default_notification_threshold_pct = excluded.default_notification_threshold_pct,
+            notify_on_errors = excluded.notify_on_errors
         "#,
         params![
             bool_to_int(config.settings.hide_from_dock),
@@ -658,6 +699,9 @@ fn save_config_tx(tx: &Transaction<'_>, config: &AppConfig) -> Result<()> {
             i64::from(config.settings.aws_monthly_request_cap),
             config.settings.warning_threshold_pct,
             config.settings.critical_threshold_pct,
+            bool_to_int(config.settings.notifications_enabled),
+            config.settings.default_notification_threshold_pct,
+            bool_to_int(config.settings.notify_on_errors),
         ],
     )?;
 
@@ -686,12 +730,13 @@ fn save_config_tx(tx: &Transaction<'_>, config: &AppConfig) -> Result<()> {
             copilot_custom_limit,
             refresh_policy_json,
             monthly_budget_usd,
+            notification_config_json,
             order_index,
             created_at,
             updated_at
         )
         VALUES (
-            ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22
+            ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23
         )
         "#,
     )?;
@@ -707,6 +752,7 @@ fn save_config_tx(tx: &Transaction<'_>, config: &AppConfig) -> Result<()> {
     for account in &config.accounts {
         let copilot_plan = account.copilot_plan.as_ref().map(to_wire).transpose()?;
         let refresh_policy_json = serde_json::to_string(&account.refresh_policy)?;
+        let notification_config_json = serde_json::to_string(&account.notifications)?;
         insert_account.execute(params![
             &account.id,
             to_wire(&account.provider)?,
@@ -727,6 +773,7 @@ fn save_config_tx(tx: &Transaction<'_>, config: &AppConfig) -> Result<()> {
             account.copilot_custom_limit,
             refresh_policy_json,
             account.monthly_budget_usd,
+            notification_config_json,
             account.order_index,
             format_timestamp(account.created_at),
             format_timestamp(account.updated_at),
@@ -863,6 +910,10 @@ mod tests {
         assert_eq!(cfg.accounts.len(), 1);
         assert_eq!(cfg.accounts[0].id, "aws-1");
         assert_eq!(cfg.accounts[0].refresh_policy, RefreshPolicy::Inherit);
+        assert!(cfg.settings.notifications_enabled);
+        assert_eq!(cfg.settings.default_notification_threshold_pct, 80.0);
+        assert!(cfg.settings.notify_on_errors);
+        assert!(cfg.accounts[0].notifications.enabled);
     }
 
     #[test]
@@ -900,5 +951,125 @@ mod tests {
         let usage = store.aws_api_usage_for_month("2026-12", 60).unwrap();
         assert_eq!(usage.requests_used, 5);
         assert!(!usage.cap_reached());
+    }
+
+    #[test]
+    fn migrates_v3_database_to_v4_and_round_trips_notification_config() {
+        use crate::models::{AccountNotificationConfig, BucketNotificationRule};
+
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("burnrate-v3.sqlite");
+        let legacy = dir.path().join("accounts.json");
+
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                r#"
+                CREATE TABLE app_settings (
+                    id INTEGER PRIMARY KEY CHECK (id = 1),
+                    hide_from_dock INTEGER NOT NULL,
+                    update_channel TEXT NOT NULL,
+                    tray_scale REAL NOT NULL,
+                    local_insights INTEGER NOT NULL DEFAULT 1,
+                    start_in_tray INTEGER NOT NULL DEFAULT 1,
+                    theme TEXT NOT NULL DEFAULT 'system',
+                    default_refresh_secs INTEGER NOT NULL DEFAULT 300,
+                    insights_refresh_secs INTEGER NOT NULL DEFAULT 600,
+                    aws_default_policy_json TEXT NOT NULL DEFAULT '{"mode":"manual-only"}',
+                    aws_monthly_request_cap INTEGER NOT NULL DEFAULT 60,
+                    warning_threshold_pct REAL NOT NULL DEFAULT 20.0,
+                    critical_threshold_pct REAL NOT NULL DEFAULT 5.0
+                );
+                INSERT INTO app_settings VALUES (1, 1, 'stable', 1.0, 1, 1, 'dark', 300, 600, '{"mode":"manual-only"}', 60, 20.0, 5.0);
+                CREATE TABLE accounts (
+                    id TEXT PRIMARY KEY,
+                    provider TEXT NOT NULL,
+                    label TEXT NOT NULL,
+                    enabled INTEGER NOT NULL,
+                    auto_detected INTEGER NOT NULL,
+                    credential_path TEXT,
+                    endpoint_override TEXT,
+                    secret_storage TEXT NOT NULL,
+                    keyring_account TEXT,
+                    plaintext_secret TEXT,
+                    email TEXT,
+                    config_dir TEXT,
+                    aws_profile TEXT,
+                    aws_region TEXT,
+                    aws_monthly_budget_usd REAL,
+                    order_index INTEGER,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    copilot_plan TEXT,
+                    copilot_custom_limit REAL,
+                    refresh_policy_json TEXT NOT NULL DEFAULT '{"mode":"inherit"}',
+                    monthly_budget_usd REAL
+                );
+                CREATE TABLE aws_categories (
+                    account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+                    position INTEGER NOT NULL,
+                    id TEXT NOT NULL,
+                    label TEXT NOT NULL,
+                    enabled INTEGER NOT NULL,
+                    filter_json TEXT NOT NULL,
+                    group_by_json TEXT,
+                    PRIMARY KEY (account_id, id)
+                );
+                CREATE TABLE snapshot_cache (
+                    account_id TEXT PRIMARY KEY,
+                    snapshot_json TEXT NOT NULL,
+                    fetched_at_ms INTEGER NOT NULL,
+                    account_revision_ms INTEGER NOT NULL
+                );
+                CREATE TABLE aws_api_usage (
+                    month_key TEXT PRIMARY KEY,
+                    request_count INTEGER NOT NULL DEFAULT 0
+                );
+                INSERT INTO accounts (
+                    id, provider, label, enabled, auto_detected, secret_storage, created_at, updated_at
+                ) VALUES (
+                    'claude-1', 'claude-code', 'Claude', 1, 1, 'keyring',
+                    '2026-06-01T00:00:00Z', '2026-06-01T00:00:00Z'
+                );
+                PRAGMA user_version = 3;
+                "#,
+            )
+            .unwrap();
+        }
+
+        let store = ConfigStore::open_at(db_path.clone(), legacy.clone()).unwrap();
+        let mut cfg = store.load_config().unwrap();
+        assert!(cfg.settings.notifications_enabled);
+        assert_eq!(cfg.settings.default_notification_threshold_pct, 80.0);
+        assert!(cfg.settings.notify_on_errors);
+        assert!(cfg.accounts[0].notifications.enabled);
+
+        // Mutate to non-default notification settings + per-bucket rules and round-trip
+        cfg.settings.notifications_enabled = false;
+        cfg.settings.default_notification_threshold_pct = 85.0;
+        cfg.settings.notify_on_errors = false;
+        cfg.accounts[0].notifications = AccountNotificationConfig {
+            enabled: false,
+            default_threshold_used_pct: Some(75.0),
+            notify_on_error: false,
+            bucket_rules: vec![BucketNotificationRule {
+                bucket_key: "weekly".to_string(),
+                label: "Weekly".to_string(),
+                enabled: true,
+                threshold_used_pct: 90.0,
+            }],
+        };
+        store.save_config(&cfg).unwrap();
+        drop(store);
+
+        let reopened = ConfigStore::open_at(db_path, legacy).unwrap();
+        let reloaded = reopened.load_config().unwrap();
+        assert!(!reloaded.settings.notifications_enabled);
+        assert_eq!(reloaded.settings.default_notification_threshold_pct, 85.0);
+        assert!(!reloaded.settings.notify_on_errors);
+        assert_eq!(
+            reloaded.accounts[0].notifications,
+            cfg.accounts[0].notifications
+        );
     }
 }

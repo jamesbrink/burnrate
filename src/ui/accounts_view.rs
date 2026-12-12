@@ -7,9 +7,10 @@ use egui::{
 
 use crate::{
     models::{
-        AWS_COST_PER_REQUEST_USD, AWS_MIN_REFRESH_INTERVAL_SECS, AccountInput, AccountView,
-        AppSettings, AwsCategoryConfig, AwsCostFilter, CopilotPlan, LoginMethod, ProviderKind,
-        RefreshPolicy, SecretStorageMode, SnapshotStatus, UsageSnapshot, estimate_aws_monthly_cost,
+        AWS_COST_PER_REQUEST_USD, AWS_MIN_REFRESH_INTERVAL_SECS, AccountInput,
+        AccountNotificationConfig, AccountView, AppSettings, AwsCategoryConfig, AwsCostFilter,
+        BucketNotificationRule, CopilotPlan, LoginMethod, ProviderKind, RefreshPolicy,
+        SecretStorageMode, SnapshotStatus, UsageSnapshot, estimate_aws_monthly_cost,
         format_duration_short,
     },
     providers::aws,
@@ -19,7 +20,7 @@ use super::{format, theme::Palette, widgets};
 
 pub(crate) enum AccountsAction {
     DetectAccounts,
-    SaveAccount(AccountInput),
+    SaveAccount(Box<AccountInput>),
     ToggleAccount {
         id: String,
         enabled: bool,
@@ -28,6 +29,8 @@ pub(crate) enum AccountsAction {
     LogoutAccount(String),
     ReorderAccounts(Vec<String>),
     OpenDetail(String),
+    OpenAddAccount,
+    EditAccount(String),
     StartLogin {
         provider: ProviderKind,
         method: LoginMethod,
@@ -59,6 +62,8 @@ pub(crate) struct AccountEditorState {
     pub copilot_plan: Option<CopilotPlan>,
     pub copilot_custom_str: String,
     pub refresh_policy: RefreshPolicy,
+    pub notifications: AccountNotificationConfig,
+    pub confirm_remove: bool,
     pub error: Option<String>,
     pub last_snapshot_error: Option<String>,
     pub has_managed_cli_dir: bool,
@@ -66,7 +71,14 @@ pub(crate) struct AccountEditorState {
 }
 
 impl AccountEditorState {
-    pub(crate) fn new_blank() -> Self {
+    pub(crate) fn new_blank(default_notification_pct: f64) -> Self {
+        let mut notifications = AccountNotificationConfig::default();
+        seed_notification_buckets(
+            &mut notifications,
+            ProviderKind::ClaudeCode,
+            None,
+            default_notification_pct,
+        );
         Self {
             editing_id: None,
             provider: ProviderKind::ClaudeCode,
@@ -84,6 +96,8 @@ impl AccountEditorState {
             copilot_plan: Some(CopilotPlan::Pro),
             copilot_custom_str: String::new(),
             refresh_policy: RefreshPolicy::Inherit,
+            notifications,
+            confirm_remove: false,
             error: None,
             last_snapshot_error: None,
             has_managed_cli_dir: false,
@@ -91,12 +105,26 @@ impl AccountEditorState {
         }
     }
 
-    pub(crate) fn from_account(acc: &AccountView, last_snapshot_error: Option<String>) -> Self {
+    pub(crate) fn from_account(
+        acc: &AccountView,
+        snapshot: Option<&UsageSnapshot>,
+        default_notification_pct: f64,
+    ) -> Self {
         let budget = if acc.provider == ProviderKind::Aws {
             acc.aws_monthly_budget_usd.or(acc.monthly_budget_usd)
         } else {
             acc.monthly_budget_usd.or(acc.aws_monthly_budget_usd)
         };
+        let last_snapshot_error = snapshot
+            .filter(|s| matches!(s.status, SnapshotStatus::Error | SnapshotStatus::Stale))
+            .and_then(|s| s.message.clone());
+        let mut notifications = acc.notifications.clone();
+        seed_notification_buckets(
+            &mut notifications,
+            acc.provider,
+            snapshot,
+            default_notification_pct,
+        );
         Self {
             editing_id: Some(acc.id.clone()),
             provider: acc.provider,
@@ -120,6 +148,8 @@ impl AccountEditorState {
                 .map(|v| format!("{v}"))
                 .unwrap_or_default(),
             refresh_policy: acc.refresh_policy,
+            notifications,
+            confirm_remove: false,
             error: None,
             last_snapshot_error,
             has_managed_cli_dir: acc.config_dir.is_some(),
@@ -127,7 +157,7 @@ impl AccountEditorState {
         }
     }
 
-    fn to_input(&self) -> Result<AccountInput, String> {
+    fn to_input(&self, global_default_notification_pct: f64) -> Result<AccountInput, String> {
         let label = self.label.trim();
         if label.is_empty() {
             return Err("Account label cannot be empty.".to_string());
@@ -136,6 +166,13 @@ impl AccountEditorState {
         let copilot_custom = parse_opt_f64(&self.copilot_custom_str, "Custom Copilot limit")?;
         let endpoint = non_empty(&self.endpoint_override);
         let secret = non_empty(&self.secret_input);
+
+        // Only persist per-bucket overrides that actually differ from the global
+        // default so untouched accounts keep tracking Settings threshold changes!
+        let mut notifications = self.notifications.clone();
+        notifications.bucket_rules.retain(|r| {
+            !r.enabled || (r.threshold_used_pct - global_default_notification_pct).abs() > 0.01
+        });
 
         Ok(AccountInput {
             id: self.editing_id.clone(),
@@ -177,6 +214,7 @@ impl AccountEditorState {
             },
             refresh_policy: self.refresh_policy,
             monthly_budget_usd: budget,
+            notifications,
         })
     }
 }
@@ -201,7 +239,6 @@ pub(crate) fn render_accounts(
     accounts: &[AccountView],
     snapshots: &[UsageSnapshot],
     settings: &AppSettings,
-    editor: &mut Option<AccountEditorState>,
     confirm_delete_id: &mut Option<String>,
     busy: bool,
 ) -> Option<AccountsAction> {
@@ -231,7 +268,7 @@ pub(crate) fn render_accounts(
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 7.0;
                 if widgets::primary_button(ui, palette, "+ Add Account").clicked() {
-                    *editor = Some(AccountEditorState::new_blank());
+                    action = Some(AccountsAction::OpenAddAccount);
                 }
                 if widgets::subtle_button(ui, palette, "Detect Local", !busy).clicked() {
                     action = Some(AccountsAction::DetectAccounts);
@@ -404,9 +441,7 @@ pub(crate) fn render_accounts(
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 5.0;
                             if confirm_delete_id.as_deref() == Some(account.id.as_str()) {
-                                if widgets::subtle_button(ui, palette, "Keep", true).clicked() {
-                                    *confirm_delete_id = None;
-                                }
+                                // RTL right slot: add rightmost button first -> renders [Keep] [Confirm Remove]
                                 if ui
                                     .button(
                                         RichText::new("Confirm Remove").color(palette.crit).small(),
@@ -416,6 +451,9 @@ pub(crate) fn render_accounts(
                                     *confirm_delete_id = None;
                                     action = Some(AccountsAction::RemoveAccount(account.id.clone()));
                                 }
+                                if widgets::subtle_button(ui, palette, "Keep", true).clicked() {
+                                    *confirm_delete_id = None;
+                                }
                             } else {
                                 if ui
                                     .small_button(RichText::new("Remove").color(palette.crit))
@@ -424,16 +462,7 @@ pub(crate) fn render_accounts(
                                     *confirm_delete_id = Some(account.id.clone());
                                 }
                                 if widgets::subtle_button(ui, palette, "Edit", true).clicked() {
-                                    let snap_err = snap
-                                        .filter(|s| {
-                                            matches!(
-                                                s.status,
-                                                SnapshotStatus::Error | SnapshotStatus::Stale
-                                            )
-                                        })
-                                        .and_then(|s| s.message.clone());
-                                    *editor =
-                                        Some(AccountEditorState::from_account(account, snap_err));
+                                    action = Some(AccountsAction::EditAccount(account.id.clone()));
                                 }
                                 if account.can_reauth()
                                     && widgets::subtle_button(ui, palette, "Re-auth", true)
@@ -563,7 +592,13 @@ fn render_account_row_status(
                 "{}\n\nClick to view details",
                 format::concise_error_message(raw)
             );
-            paint_compact_badge(ui, "Stale", palette.warn, palette.warn_bg, Some(&tip))
+            let buckets = format::display_buckets(snap);
+            if let Some(primary) = format::pick_primary_bucket(&buckets) {
+                let label = format!("Stale · {}", format::format_compact_bucket_value(primary));
+                paint_compact_badge(ui, &label, palette.warn, palette.warn_bg, Some(&tip))
+            } else {
+                paint_compact_badge(ui, "Stale", palette.warn, palette.warn_bg, Some(&tip))
+            }
         }
         SnapshotStatus::ManualPending => paint_compact_badge(
             ui,
@@ -582,8 +617,14 @@ fn render_account_row_status(
         SnapshotStatus::Healthy | SnapshotStatus::Warning | SnapshotStatus::Exhausted => {
             let buckets = format::display_buckets(snap);
             let Some(primary) = format::pick_primary_bucket(&buckets) else {
-                widgets::status_pill(ui, palette, snap.status, true);
-                return false;
+                let (fg, bg) = palette.status_colors(snap.status);
+                return paint_compact_badge(
+                    ui,
+                    snap.status.short_label(),
+                    fg,
+                    bg,
+                    Some("Click to view usage details & insights"),
+                );
             };
 
             let (status_fg, _) = palette.status_colors(primary.status);
@@ -708,10 +749,13 @@ pub(crate) fn render_account_editor_window(
     let mut close_window = false;
     let mut save_clicked = false;
     let mut cancel_clicked = false;
-    let mut logout_clicked = false;
-    let can_logout = state.editing_id.is_some()
-        && state.provider.supports_browser_login()
-        && state.has_managed_cli_dir;
+    let mut start_remove_clicked = false;
+    let mut keep_clicked = false;
+    let mut confirm_remove_clicked = false;
+    let is_existing = state.editing_id.is_some();
+    let is_managed_logout =
+        is_existing && state.provider.supports_browser_login() && state.has_managed_cli_dir;
+    let confirming = state.confirm_remove;
 
     egui::Panel::bottom("account_editor_footer")
         .frame(
@@ -735,29 +779,77 @@ pub(crate) fn render_account_editor_window(
                     });
                 },
                 |ui| {
-                    if can_logout
-                        && ui
-                            .button(RichText::new("Sign Out & Remove").color(palette.crit))
-                            .clicked()
-                    {
-                        logout_clicked = true;
+                    if is_existing {
+                        // Sides right slot is RTL, so add rightmost button first to render
+                        // visually left-to-right as: [Keep] [Confirm Remove].
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            if confirming {
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new("Confirm Remove")
+                                                .size(12.0)
+                                                .strong()
+                                                .color(palette.crit),
+                                        )
+                                        .fill(palette.crit_bg)
+                                        .stroke(Stroke::new(1.0, palette.crit))
+                                        .corner_radius(CornerRadius::same(7)),
+                                    )
+                                    .clicked()
+                                {
+                                    confirm_remove_clicked = true;
+                                }
+                                if widgets::subtle_button(ui, palette, "Keep", true).clicked() {
+                                    keep_clicked = true;
+                                }
+                            } else {
+                                let label = if is_managed_logout {
+                                    "Sign Out & Remove"
+                                } else {
+                                    "Remove Account"
+                                };
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new(label).size(12.0).color(palette.crit),
+                                        )
+                                        .fill(palette.bg_elevated)
+                                        .stroke(Stroke::new(1.0, palette.border))
+                                        .corner_radius(CornerRadius::same(7)),
+                                    )
+                                    .clicked()
+                                {
+                                    start_remove_clicked = true;
+                                }
+                            }
+                        });
                     }
                 },
             );
         });
 
     if save_clicked {
-        match state.to_input() {
+        match state.to_input(settings.default_notification_threshold_pct) {
             Ok(input) => {
-                action = Some(AccountsAction::SaveAccount(input));
+                action = Some(AccountsAction::SaveAccount(Box::new(input)));
                 close_window = true;
             }
             Err(err) => state.error = Some(err),
         }
     } else if cancel_clicked {
         close_window = true;
-    } else if logout_clicked && let Some(ref edit_id) = state.editing_id {
-        action = Some(AccountsAction::LogoutAccount(edit_id.clone()));
+    } else if start_remove_clicked {
+        state.confirm_remove = true;
+    } else if keep_clicked {
+        state.confirm_remove = false;
+    } else if confirm_remove_clicked && let Some(ref edit_id) = state.editing_id {
+        action = Some(if is_managed_logout {
+            AccountsAction::LogoutAccount(edit_id.clone())
+        } else {
+            AccountsAction::RemoveAccount(edit_id.clone())
+        });
         close_window = true;
     }
 
@@ -976,6 +1068,13 @@ pub(super) fn render_editor_body(
                 } else {
                     state.refresh_policy = RefreshPolicy::Inherit;
                 }
+                state.notifications.bucket_rules.clear();
+                seed_notification_buckets(
+                    &mut state.notifications,
+                    state.provider,
+                    None,
+                    settings.default_notification_threshold_pct,
+                );
             }
         }
     });
@@ -1261,12 +1360,165 @@ pub(super) fn render_editor_body(
         });
     }
 
+    // Per-account & per-quota-type Notification thresholds
+    ui.add_space(8.0);
+    render_account_notifications_editor(ui, palette, state, settings);
+
     if let Some(err) = &state.error {
         ui.add_space(6.0);
         ui.label(RichText::new(err).color(palette.crit));
     }
 
     quick_action
+}
+
+/// Seeds `notifications.bucket_rules` with real live buckets from `snapshot` (or
+/// provider default quota windows before the first fetch) while preserving any
+/// user-customized rules.
+fn seed_notification_buckets(
+    notifications: &mut AccountNotificationConfig,
+    provider: ProviderKind,
+    snapshot: Option<&UsageSnapshot>,
+    default_pct: f64,
+) {
+    let fallback_pct = notifications
+        .default_threshold_used_pct
+        .unwrap_or(default_pct)
+        .clamp(50.0, 100.0);
+
+    let mut live_bounded_buckets: Vec<(String, String)> = Vec::new();
+    if let Some(snap) = snapshot {
+        for bucket in format::display_buckets(snap) {
+            if bucket.id.eq_ignore_ascii_case("local-projected") {
+                continue;
+            }
+            let is_bounded = bucket.unit == "%" || bucket.limit.is_some_and(|l| l > 0.0);
+            if is_bounded {
+                live_bounded_buckets.push((bucket.id.clone(), bucket.label.clone()));
+            }
+        }
+    }
+
+    if !live_bounded_buckets.is_empty() {
+        // Prune any stale placeholder rules that no longer match real live buckets
+        notifications.bucket_rules.retain(|r| {
+            live_bounded_buckets.iter().any(|(id, label)| {
+                r.bucket_key.eq_ignore_ascii_case(id) || r.label.eq_ignore_ascii_case(label)
+            })
+        });
+        for (id, label) in live_bounded_buckets {
+            let exists = notifications.bucket_rules.iter().any(|r| {
+                r.bucket_key.eq_ignore_ascii_case(&id) || r.label.eq_ignore_ascii_case(&label)
+            });
+            if !exists {
+                notifications.bucket_rules.push(BucketNotificationRule {
+                    bucket_key: id,
+                    label,
+                    enabled: true,
+                    threshold_used_pct: fallback_pct,
+                });
+            }
+        }
+    } else if notifications.bucket_rules.is_empty() {
+        for &(key, label) in provider.default_notification_buckets() {
+            notifications.bucket_rules.push(BucketNotificationRule {
+                bucket_key: key.to_string(),
+                label: label.to_string(),
+                enabled: true,
+                threshold_used_pct: fallback_pct,
+            });
+        }
+    }
+}
+
+fn render_account_notifications_editor(
+    ui: &mut Ui,
+    palette: Palette,
+    state: &mut AccountEditorState,
+    settings: &AppSettings,
+) {
+    let mut reset_defaults = false;
+    widgets::compact_card_frame(palette).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = 7.0;
+            Sides::new().shrink_left().show(
+                ui,
+                |ui| {
+                    ui.label(
+                        RichText::new("Threshold Notifications")
+                            .size(13.0)
+                            .strong()
+                            .color(palette.fg),
+                    );
+                },
+                |ui| {
+                    if widgets::subtle_button(ui, palette, "Reset Defaults", true).clicked() {
+                        reset_defaults = true;
+                    }
+                },
+            );
+
+            if !settings.notifications_enabled {
+                ui.label(
+                    RichText::new("Global notifications are currently turned off in Settings.")
+                        .size(11.5)
+                        .color(palette.warn),
+                );
+            }
+
+            ui.checkbox(
+                &mut state.notifications.enabled,
+                "Enable notifications for this account",
+            );
+
+            ui.add_enabled_ui(state.notifications.enabled, |ui| {
+                ui.spacing_mut().item_spacing.y = 6.0;
+                ui.checkbox(
+                    &mut state.notifications.notify_on_error,
+                    "Notify on session expiry or account errors",
+                );
+
+                if !state.notifications.bucket_rules.is_empty() {
+                    ui.label(
+                        RichText::new("Per-quota alert thresholds (notify at % used):")
+                            .size(11.5)
+                            .color(palette.fg_soft),
+                    );
+                    for rule in &mut state.notifications.bucket_rules {
+                        let rule_enabled = rule.enabled;
+                        Sides::new().shrink_left().show(
+                            ui,
+                            |ui| {
+                                ui.checkbox(&mut rule.enabled, &rule.label);
+                            },
+                            |ui| {
+                                ui.add_enabled(
+                                    rule_enabled,
+                                    egui::Slider::new(&mut rule.threshold_used_pct, 50.0..=100.0)
+                                        .step_by(5.0)
+                                        .suffix("% used"),
+                                );
+                            },
+                        );
+                    }
+                }
+            });
+        });
+    });
+
+    if reset_defaults {
+        let default_pct = settings
+            .default_notification_threshold_pct
+            .clamp(50.0, 100.0);
+        state.notifications.enabled = true;
+        state.notifications.default_threshold_used_pct = None;
+        state.notifications.notify_on_error = true;
+        for rule in &mut state.notifications.bucket_rules {
+            rule.enabled = true;
+            rule.threshold_used_pct = default_pct;
+        }
+    }
 }
 
 pub(crate) fn refresh_policy_combo(
@@ -1331,6 +1583,14 @@ impl AwsIntervalUnit {
         }
     }
 
+    fn default_amount(self) -> u32 {
+        match self {
+            Self::Minutes => 30,
+            Self::Hours => 6,
+            Self::Days => 1,
+        }
+    }
+
     fn range(self) -> std::ops::RangeInclusive<u32> {
         match self {
             Self::Minutes => 5..=1_440,
@@ -1375,6 +1635,7 @@ pub(crate) fn aws_refresh_policy_editor(
     monthly_cap: u32,
 ) -> bool {
     let before = *policy;
+    let unit_mem_id = ui.make_persistent_id((id_salt, "chosen_unit"));
 
     let mut mode = match *policy {
         RefreshPolicy::Inherit if include_inherit => AwsScheduleMode::Inherit,
@@ -1398,6 +1659,8 @@ pub(crate) fn aws_refresh_policy_editor(
                 ],
                 false,
             ) {
+                ui.ctx()
+                    .data_mut(|d| d.remove::<AwsIntervalUnit>(unit_mem_id));
                 *policy = match mode {
                     AwsScheduleMode::Inherit => RefreshPolicy::Inherit,
                     AwsScheduleMode::Manual => RefreshPolicy::ManualOnly,
@@ -1419,6 +1682,8 @@ pub(crate) fn aws_refresh_policy_editor(
             ],
             false,
         ) {
+            ui.ctx()
+                .data_mut(|d| d.remove::<AwsIntervalUnit>(unit_mem_id));
             *policy = match mode {
                 AwsScheduleMode::Inherit | AwsScheduleMode::Manual => RefreshPolicy::ManualOnly,
                 AwsScheduleMode::Custom => match before {
@@ -1431,8 +1696,13 @@ pub(crate) fn aws_refresh_policy_editor(
         }
 
         if let RefreshPolicy::Interval { seconds } = *policy {
-            let (mut amount, mut unit) = decompose_interval_secs(seconds);
+            let clamped_secs = seconds.max(AWS_MIN_REFRESH_INTERVAL_SECS);
+            let stored_unit: Option<AwsIntervalUnit> = ui.ctx().data(|d| d.get_temp(unit_mem_id));
+            let mut unit = stored_unit.unwrap_or_else(|| decompose_interval_secs(clamped_secs).1);
             let prev_unit = unit;
+            let range = unit.range();
+            let mut amount =
+                ((clamped_secs / unit.secs_per_unit()) as u32).clamp(*range.start(), *range.end());
 
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
@@ -1460,12 +1730,15 @@ pub(crate) fn aws_refresh_policy_editor(
                         }
                     });
                 if unit != prev_unit {
-                    let r = unit.range();
-                    amount = amount.clamp(*r.start(), *r.end());
+                    // Use a sane default for the newly selected unit (e.g. 30m, 6h, 1d)
+                    // instead of clamping `1 day` into `5 minutes` ($86.40/mo)!
+                    amount = unit.default_amount();
+                    ui.ctx().data_mut(|d| d.insert_temp(unit_mem_id, unit));
                     let new_secs = (u64::from(amount) * unit.secs_per_unit())
                         .max(AWS_MIN_REFRESH_INTERVAL_SECS);
                     *policy = RefreshPolicy::Interval { seconds: new_secs };
                 } else if drag_resp.changed() {
+                    ui.ctx().data_mut(|d| d.insert_temp(unit_mem_id, unit));
                     let new_secs = (u64::from(amount) * unit.secs_per_unit())
                         .max(AWS_MIN_REFRESH_INTERVAL_SECS);
                     *policy = RefreshPolicy::Interval { seconds: new_secs };
@@ -1510,6 +1783,9 @@ pub(crate) fn aws_refresh_policy_editor(
                             .stroke(Stroke::new(1.0, stroke_col))
                             .corner_radius(CornerRadius::same(6));
                     if ui.add(btn).clicked() {
+                        let (_, preset_unit) = decompose_interval_secs(preset_secs);
+                        ui.ctx()
+                            .data_mut(|d| d.insert_temp(unit_mem_id, preset_unit));
                         *policy = RefreshPolicy::Interval {
                             seconds: preset_secs,
                         };
@@ -1583,7 +1859,7 @@ fn render_aws_cost_box(
                 format!("Estimated API cost: ~${est_usd:.2}/mo"),
                 format!(
                     "{inherited_prefix}Every {} · ~{est_reqs} req/mo ({per_fetch} req/fetch × $0.01).",
-                    format_duration_short(seconds)
+                    format_duration_short(seconds.max(AWS_MIN_REFRESH_INTERVAL_SECS))
                 ),
                 cap_warn,
                 fg,

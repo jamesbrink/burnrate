@@ -87,6 +87,7 @@ pub(crate) struct BurnrateApp {
 
     // Async busy flags
     busy_dashboard: bool,
+    pending_dashboard_refresh: Option<FetchMode>,
     busy_insights: bool,
     fetching_accounts: HashSet<String>,
 
@@ -109,8 +110,12 @@ pub(crate) struct BurnrateApp {
     dashboard_filter: DashboardFilter,
     dashboard_search: String,
     account_editor: Option<AccountEditorState>,
+    editor_focus_frames: u8,
+    editor_activate_app: bool,
     confirm_delete_id: Option<String>,
     login_ui: Option<ActiveLoginUi>,
+    login_focus_frames: u8,
+    login_activate_app: bool,
     dialog_needs_close_pass: bool,
     update_state: UpdateUiState,
 
@@ -131,6 +136,9 @@ impl BurnrateApp {
         requested_start_hidden: bool,
     ) -> Self {
         let initial: DashboardState = state.initial_cached_dashboard();
+        // Only enable OS desktop notifications in the GUI shell (after seeding
+        // deduplication state from startup cache above).
+        state.enable_desktop_notifications();
         let (event_tx, event_rx) = mpsc::unbounded_channel();
         let (tray_tx, tray_rx) = std_mpsc::channel();
 
@@ -183,6 +191,7 @@ impl BurnrateApp {
             local_usage: None,
             status_error: None,
             busy_dashboard: false,
+            pending_dashboard_refresh: None,
             busy_insights: false,
             fetching_accounts: HashSet::new(),
             active_tab: NavTab::Dashboard,
@@ -201,8 +210,12 @@ impl BurnrateApp {
             dashboard_filter: DashboardFilter::All,
             dashboard_search: String::new(),
             account_editor: None,
+            editor_focus_frames: 0,
+            editor_activate_app: false,
             confirm_delete_id: None,
             login_ui: None,
+            login_focus_frames: 0,
+            login_activate_app: false,
             dialog_needs_close_pass: false,
             update_state: UpdateUiState::default(),
             last_background_tick: Instant::now(),
@@ -224,6 +237,11 @@ impl BurnrateApp {
 
     fn trigger_dashboard_refresh(&mut self, mode: FetchMode) {
         if self.busy_dashboard {
+            // Queue a follow-up refresh instead of silently dropping settings/account updates.
+            self.pending_dashboard_refresh = Some(match (self.pending_dashboard_refresh, mode) {
+                (Some(FetchMode::ManualAll), _) | (_, FetchMode::ManualAll) => FetchMode::ManualAll,
+                _ => mode,
+            });
             return;
         }
         self.busy_dashboard = true;
@@ -365,6 +383,7 @@ impl BurnrateApp {
                     log_lines: vec!["Starting provider CLI sign-in…".to_string()],
                     error: None,
                 });
+                self.login_focus_frames = 3;
             }
             Err(err) => {
                 self.status_error = Some(err.to_string());
@@ -372,25 +391,32 @@ impl BurnrateApp {
         }
     }
 
-    fn open_account_editor(&mut self, id: &str) {
+    fn open_account_editor(&mut self, id: &str, activate_app: bool) {
         if let Some(acc) = self.accounts.iter().find(|a| a.id == id).cloned() {
-            let snap_err = self
-                .snapshots
-                .iter()
-                .find(|s| {
-                    s.account_id == id
-                        && matches!(s.status, SnapshotStatus::Error | SnapshotStatus::Stale)
-                })
-                .and_then(|s| s.message.clone());
-            self.account_editor = Some(AccountEditorState::from_account(&acc, snap_err));
+            let snap = self.snapshots.iter().find(|s| s.account_id == id);
+            self.account_editor = Some(AccountEditorState::from_account(
+                &acc,
+                snap,
+                self.settings.default_notification_threshold_pct,
+            ));
+            self.editor_focus_frames = 3;
+            self.editor_activate_app = activate_app;
         }
+    }
+
+    fn open_new_account_editor(&mut self) {
+        self.account_editor = Some(AccountEditorState::new_blank(
+            self.settings.default_notification_threshold_pct,
+        ));
+        self.editor_focus_frames = 3;
+        self.editor_activate_app = false;
     }
 
     fn handle_accounts_action(&mut self, action: AccountsAction) {
         match action {
             AccountsAction::DetectAccounts => self.handle_detect_accounts(),
             AccountsAction::SaveAccount(input) => {
-                self.handle_save_account(input);
+                self.handle_save_account(*input);
             }
             AccountsAction::ToggleAccount { id, enabled } => {
                 match self.state.toggle_account(&id, enabled) {
@@ -405,11 +431,31 @@ impl BurnrateApp {
                 if self.selected_account_id.as_deref() == Some(id.as_str()) {
                     self.selected_account_id = None;
                 }
+                if self
+                    .account_editor
+                    .as_ref()
+                    .and_then(|e| e.editing_id.as_deref())
+                    == Some(id.as_str())
+                {
+                    self.account_editor = None;
+                    self.editor_focus_frames = 0;
+                    self.dialog_needs_close_pass = true;
+                }
                 self.trigger_remove_account(id, false);
             }
             AccountsAction::LogoutAccount(id) => {
                 if self.selected_account_id.as_deref() == Some(id.as_str()) {
                     self.selected_account_id = None;
+                }
+                if self
+                    .account_editor
+                    .as_ref()
+                    .and_then(|e| e.editing_id.as_deref())
+                    == Some(id.as_str())
+                {
+                    self.account_editor = None;
+                    self.editor_focus_frames = 0;
+                    self.dialog_needs_close_pass = true;
                 }
                 self.trigger_remove_account(id, true);
             }
@@ -426,6 +472,12 @@ impl BurnrateApp {
             },
             AccountsAction::OpenDetail(id) => {
                 self.selected_account_id = Some(id);
+            }
+            AccountsAction::OpenAddAccount => {
+                self.open_new_account_editor();
+            }
+            AccountsAction::EditAccount(id) => {
+                self.open_account_editor(&id, false);
             }
             AccountsAction::StartLogin {
                 provider,
@@ -467,8 +519,9 @@ impl BurnrateApp {
                 .unwrap_or_else(|| "Account".to_string());
             let builder = ViewportBuilder::default()
                 .with_title(title)
-                .with_inner_size([540.0, 620.0])
-                .with_min_inner_size([460.0, 440.0])
+                .with_inner_size([560.0, 680.0])
+                .with_min_inner_size([480.0, 460.0])
+                .with_active(true)
                 .with_resizable(true);
             theme::sync_viewport_theme(ctx, editor_id, self.settings.theme);
 
@@ -477,7 +530,7 @@ impl BurnrateApp {
             let settings_snapshot = self.settings.clone();
 
             ctx.show_viewport_immediate(editor_id, builder, |ui, _| {
-                if ui.input(|i| i.key_pressed(Key::Escape) || i.viewport().close_requested())
+                if ui.input(|i| i.viewport().close_requested())
                     || ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::W))
                 {
                     close_editor = true;
@@ -495,12 +548,40 @@ impl BurnrateApp {
                     if close {
                         close_editor = true;
                     }
+                    // Handle Escape safely after widgets so ComboBox popups & focused text
+                    // inputs consume Escape first; cancel `confirm_remove` before closing.
+                    if !close_editor
+                        && !ui.ctx().egui_wants_keyboard_input()
+                        && !egui::Popup::is_any_open(ui.ctx())
+                        && ui.input(|i| i.key_pressed(Key::Escape))
+                    {
+                        if state.confirm_remove {
+                            state.confirm_remove = false;
+                        } else {
+                            close_editor = true;
+                        }
+                    }
                 }
             });
 
+            if self.editor_focus_frames > 0 && !close_editor {
+                self.editor_focus_frames -= 1;
+                if self.editor_activate_app {
+                    tray::activate_app();
+                }
+                ctx.send_viewport_cmd_to(editor_id, ViewportCommand::Visible(true));
+                ctx.send_viewport_cmd_to(editor_id, ViewportCommand::Focus);
+                ctx.request_repaint();
+            }
+
             if close_editor {
                 self.account_editor = None;
+                self.editor_focus_frames = 0;
+                self.editor_activate_app = false;
                 self.dialog_needs_close_pass = true;
+                if !self.main_visible && self.login_ui.is_none() && self.settings.hide_from_dock {
+                    tray::apply_activation_policy(true);
+                }
                 ctx.request_repaint();
             }
             if let Some(action) = pending_action {
@@ -520,6 +601,7 @@ impl BurnrateApp {
                 .with_title(title)
                 .with_inner_size([460.0, 380.0])
                 .with_min_inner_size([400.0, 280.0])
+                .with_active(true)
                 .with_resizable(true);
             theme::sync_viewport_theme(ctx, login_id, self.settings.theme);
 
@@ -528,7 +610,7 @@ impl BurnrateApp {
             let mut dismissed_by_key_or_chrome = false;
 
             ctx.show_viewport_immediate(login_id, builder, |ui, _| {
-                if ui.input(|i| i.key_pressed(Key::Escape) || i.viewport().close_requested())
+                if ui.input(|i| i.viewport().close_requested())
                     || ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::W))
                 {
                     close_login = true;
@@ -542,8 +624,26 @@ impl BurnrateApp {
                     if close {
                         close_login = true;
                     }
+                    if !close_login
+                        && !ui.ctx().egui_wants_keyboard_input()
+                        && !egui::Popup::is_any_open(ui.ctx())
+                        && ui.input(|i| i.key_pressed(Key::Escape))
+                    {
+                        close_login = true;
+                        dismissed_by_key_or_chrome = true;
+                    }
                 }
             });
+
+            if self.login_focus_frames > 0 && !close_login {
+                self.login_focus_frames -= 1;
+                if self.login_activate_app {
+                    tray::activate_app();
+                }
+                ctx.send_viewport_cmd_to(login_id, ViewportCommand::Visible(true));
+                ctx.send_viewport_cmd_to(login_id, ViewportCommand::Focus);
+                ctx.request_repaint();
+            }
 
             if close_login {
                 if dismissed_by_key_or_chrome
@@ -553,7 +653,15 @@ impl BurnrateApp {
                     pending_action = Some(AccountsAction::CancelLogin(login.account_id.clone()));
                 }
                 self.login_ui = None;
+                self.login_focus_frames = 0;
+                self.login_activate_app = false;
                 self.dialog_needs_close_pass = true;
+                if !self.main_visible
+                    && self.account_editor.is_none()
+                    && self.settings.hide_from_dock
+                {
+                    tray::apply_activation_policy(true);
+                }
                 ctx.request_repaint();
             }
             if let Some(action) = pending_action {
@@ -580,7 +688,8 @@ impl BurnrateApp {
     fn hide_main_window(&mut self, ctx: &egui::Context) {
         self.main_visible = false;
         ctx.send_viewport_cmd(ViewportCommand::Visible(false));
-        if self.settings.hide_from_dock {
+        if self.settings.hide_from_dock && self.account_editor.is_none() && self.login_ui.is_none()
+        {
             tray::apply_activation_policy(true);
         }
     }
@@ -680,10 +789,12 @@ impl BurnrateApp {
                     self.busy_dashboard = false;
                     self.accounts = dashboard.accounts;
                     self.snapshots = dashboard.snapshots;
-                    self.settings = dashboard.settings;
                     self.aws_api_usage = dashboard.aws_api_usage;
                     if let Some(ref tray) = self.tray_handle {
                         tray.update_summary(&dashboard.tray_summary);
+                    }
+                    if let Some(next_mode) = self.pending_dashboard_refresh.take() {
+                        self.trigger_dashboard_refresh(next_mode);
                     }
                 }
                 BackendEvent::AccountsMutated(accounts) => {
@@ -747,6 +858,17 @@ impl BurnrateApp {
                         .is_some_and(|l| l.account_id == done.id)
                     {
                         self.login_ui = None;
+                        self.login_focus_frames = 0;
+                        self.login_activate_app = false;
+                        self.dialog_needs_close_pass = true;
+                        if !self.main_visible
+                            && self.account_editor.is_none()
+                            && self.settings.hide_from_dock
+                        {
+                            tray::apply_activation_policy(true);
+                        }
+                        ctx.send_viewport_cmd(ViewportCommand::RequestPaintWhileHidden);
+                        ctx.request_repaint();
                     }
                     self.accounts = self.state.list_accounts();
                 }
@@ -888,19 +1010,29 @@ impl BurnrateApp {
                 HudAction::RefreshSingleAccount(id) => self.trigger_single_account_refresh(id),
                 HudAction::EditAccount(id) => {
                     self.close_hud(ctx);
-                    self.open_account_editor(&id);
-                    self.show_main_window(ctx, None);
+                    self.open_account_editor(&id, true);
+                    // Activate the app and raise the Edit Account window directly WITHOUT
+                    // calling `show_main_window` (which would steal focus in front of the
+                    // Edit dialog!).
+                    tray::apply_activation_policy(false);
+                    tray::set_dock_icon_if_unbundled();
+                    ctx.send_viewport_cmd(ViewportCommand::RequestPaintWhileHidden);
+                    ctx.request_repaint();
                 }
                 HudAction::ReauthAccount(id) => {
                     self.close_hud(ctx);
                     if let Some(acc) = self.accounts.iter().find(|a| a.id == id).cloned() {
-                        self.show_main_window(ctx, None);
+                        tray::apply_activation_policy(false);
+                        tray::set_dock_icon_if_unbundled();
                         self.handle_start_login(
                             acc.provider,
                             LoginMethod::Browser,
                             acc.label,
                             Some(acc.id),
                         );
+                        self.login_activate_app = true;
+                        ctx.send_viewport_cmd(ViewportCommand::RequestPaintWhileHidden);
+                        ctx.request_repaint();
                     }
                 }
                 HudAction::OpenDashboard => {
@@ -1236,7 +1368,7 @@ impl eframe::App for BurnrateApp {
                                 self.trigger_single_account_refresh(id);
                             }
                             DetailAction::EditAccount(id) => {
-                                self.open_account_editor(&id);
+                                self.open_account_editor(&id, false);
                             }
                             DetailAction::ReauthAccount(id) => {
                                 if let Some(acc) =
@@ -1260,6 +1392,7 @@ impl eframe::App for BurnrateApp {
                                 palette,
                                 &self.accounts,
                                 &self.snapshots,
+                                &self.settings,
                                 self.local_usage.as_ref(),
                                 &self.aws_api_usage,
                                 self.busy_dashboard,
@@ -1278,10 +1411,10 @@ impl eframe::App for BurnrateApp {
                                         self.handle_detect_accounts()
                                     }
                                     DashboardAction::OpenAddAccount => {
-                                        self.account_editor = Some(AccountEditorState::new_blank());
+                                        self.open_new_account_editor();
                                     }
                                     DashboardAction::EditAccount(id) => {
-                                        self.open_account_editor(&id);
+                                        self.open_account_editor(&id, false);
                                     }
                                     DashboardAction::ReauthAccount(id) => {
                                         if let Some(acc) =
@@ -1333,7 +1466,6 @@ impl eframe::App for BurnrateApp {
                                 &self.accounts,
                                 &self.snapshots,
                                 &self.settings,
-                                &mut self.account_editor,
                                 &mut self.confirm_delete_id,
                                 self.busy_dashboard,
                             ) {
@@ -1354,6 +1486,9 @@ impl eframe::App for BurnrateApp {
                                     }
                                     SettingsAction::CheckForUpdates => {
                                         self.trigger_update_check(true);
+                                    }
+                                    SettingsAction::SendTestNotification => {
+                                        crate::notifications::send_test_notification();
                                     }
                                 }
                             }

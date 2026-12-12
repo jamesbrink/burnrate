@@ -666,11 +666,9 @@ fn render_config_summary_card(
             );
 
             let refresh_val = if account.provider.is_billable() {
-                let eff = if account.refresh_policy == RefreshPolicy::Inherit {
-                    settings.aws_default_policy
-                } else {
-                    account.refresh_policy
-                };
+                let eff = account
+                    .provider
+                    .effective_refresh_policy(account.refresh_policy, settings);
                 let extra = account
                     .aws_categories
                     .iter()
@@ -708,6 +706,34 @@ fn render_config_summary_card(
                 account.refresh_policy.label()
             };
             kv_row(ui, palette, "Refresh Schedule", &refresh_val);
+
+            let notif_val = if !settings.notifications_enabled {
+                "Off globally (Settings)".to_string()
+            } else if !account.notifications.enabled {
+                "Disabled for this account".to_string()
+            } else if account.notifications.bucket_rules.is_empty() {
+                let thr = account
+                    .notifications
+                    .default_threshold_used_pct
+                    .unwrap_or(settings.default_notification_threshold_pct)
+                    .round() as u32;
+                format!("On · default ≥{thr}% used")
+            } else {
+                let parts: Vec<String> = account
+                    .notifications
+                    .bucket_rules
+                    .iter()
+                    .map(|r| {
+                        if r.enabled {
+                            format!("{} ≥{:.0}%", r.label, r.threshold_used_pct)
+                        } else {
+                            format!("{}: off", r.label)
+                        }
+                    })
+                    .collect();
+                format!("On · {}", parts.join(", "))
+            };
+            kv_row(ui, palette, "Notifications", &notif_val);
 
             if let Some(profile) = &account.aws_profile {
                 kv_row(ui, palette, "AWS Profile", profile);

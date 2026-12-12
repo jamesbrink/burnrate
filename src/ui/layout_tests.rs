@@ -253,6 +253,7 @@ fn sample_accounts_and_snapshots() -> (Vec<AccountView>, Vec<UsageSnapshot>) {
                 RefreshPolicy::Inherit
             },
             monthly_budget_usd: None,
+            notifications: Default::default(),
             created_at: now,
             updated_at: now,
         };
@@ -704,6 +705,7 @@ fn dashboard_two_column_and_one_column_have_no_overlaps_or_overflow() {
     };
     let fetching = HashSet::new();
 
+    let settings = AppSettings::default();
     for (width, dark, tag) in [
         (1040.0, true, "dashboard-1040-dark"),
         (1040.0, false, "dashboard-1040-light"),
@@ -719,6 +721,7 @@ fn dashboard_two_column_and_one_column_have_no_overlaps_or_overflow() {
                 palette,
                 &accounts,
                 &snapshots,
+                &settings,
                 Some(&local_usage),
                 &aws_usage,
                 false,
@@ -756,12 +759,14 @@ fn dashboard_card_frames_are_disjoint_in_two_column_layout() {
     let mut filter = DashboardFilter::All;
     let mut search = String::new();
 
+    let settings = AppSettings::default();
     let output = render_settled(1040.0, 1600.0, true, |ui, palette| {
         let _ = dashboard::render_dashboard(
             ui,
             palette,
             &accounts,
             &snapshots,
+            &settings,
             Some(&local_usage),
             &aws_usage,
             false,
@@ -946,7 +951,6 @@ fn hud_collapsed_and_expanded_have_no_overlaps_or_overflow() {
 fn accounts_view_and_editor_modal_have_no_overlaps_and_show_full_error() {
     let (accounts, snapshots) = sample_accounts_and_snapshots();
     let settings = AppSettings::default();
-    let mut editor = None;
     let mut confirm_delete = None;
 
     let list_out = render_settled(1040.0, 900.0, true, |ui, palette| {
@@ -956,7 +960,6 @@ fn accounts_view_and_editor_modal_have_no_overlaps_and_show_full_error() {
             &accounts,
             &snapshots,
             &settings,
-            &mut editor,
             &mut confirm_delete,
             false,
         );
@@ -996,9 +999,8 @@ fn accounts_view_and_editor_modal_have_no_overlaps_and_show_full_error() {
     );
 
     // Native Edit Account dialog window for errored Claude account displays full error cleanly.
-    let mut state =
-        AccountEditorState::from_account(&accounts[1], Some(RAW_CLAUDE_OAUTH_ERROR.to_string()));
-    let editor_out = render_settled_raw(540.0, 620.0, true, |ui, palette| {
+    let mut state = AccountEditorState::from_account(&accounts[1], Some(&snapshots[1]), 80.0);
+    let editor_out = render_settled_raw(540.0, 760.0, true, |ui, palette| {
         let _ = accounts_view::render_account_editor_window(ui, palette, &mut state, &settings);
     });
     assert_no_overlapping_text(&editor_out, "account-editor-with-error");
@@ -1006,8 +1008,12 @@ fn accounts_view_and_editor_modal_have_no_overlaps_and_show_full_error() {
 
     let editor_text = all_visible_text_joined(&editor_out);
     assert!(
-        editor_text.contains("Last Error Details") && editor_text.contains("invalid_grant"),
-        "expected full error details inside Account Edit dialog, got:\n{editor_text}"
+        editor_text.contains("Last Error Details")
+            && editor_text.contains("invalid_grant")
+            && editor_text.contains("Threshold Notifications")
+            && editor_text.contains("5-hour")
+            && editor_text.contains("Weekly"),
+        "expected full error details & per-quota notification sliders inside Account Edit dialog, got:\n{editor_text}"
     );
 }
 
@@ -1021,9 +1027,9 @@ fn aws_editor_shows_live_monthly_cost_across_default_manual_and_custom_intervals
     let settings = AppSettings::default(); // aws_default_policy = ManualOnly, cap = 60
 
     // 1. Inherit (Default -> Manual only) explicitly shows $0.00/mo automatically
-    let mut state_default = AccountEditorState::from_account(aws_acc, None);
+    let mut state_default = AccountEditorState::from_account(aws_acc, None, 80.0);
     state_default.refresh_policy = RefreshPolicy::Inherit;
-    let default_out = render_settled_raw(540.0, 620.0, true, |ui, palette| {
+    let default_out = render_settled_raw(540.0, 760.0, true, |ui, palette| {
         let _ =
             accounts_view::render_account_editor_window(ui, palette, &mut state_default, &settings);
     });
@@ -1031,15 +1037,17 @@ fn aws_editor_shows_live_monthly_cost_across_default_manual_and_custom_intervals
     assert_no_horizontal_overflow(&default_out, 540.0, "aws-editor-default");
     let default_txt = all_visible_text_joined(&default_out);
     assert!(
-        default_txt.contains("$0.00/mo automatically") && default_txt.contains("Manual only"),
-        "AWS Default policy must clearly reveal its resolved Manual cost, got:\n{default_txt}"
+        default_txt.contains("$0.00/mo automatically")
+            && default_txt.contains("Manual only")
+            && default_txt.contains("Remove Account"),
+        "AWS Default policy must reveal resolved Manual cost and Remove Account button, got:\n{default_txt}"
     );
 
     // 2. Custom 30-minute schedule shows ~$14.40/mo and cap warning
-    let mut state_30m = AccountEditorState::from_account(aws_acc, None);
+    let mut state_30m = AccountEditorState::from_account(aws_acc, None, 80.0);
     state_30m.refresh_policy = RefreshPolicy::Interval { seconds: 1_800 };
     for dark in [true, false] {
-        let out = render_settled_raw(540.0, 640.0, dark, |ui, palette| {
+        let out = render_settled_raw(540.0, 760.0, dark, |ui, palette| {
             let _ =
                 accounts_view::render_account_editor_window(ui, palette, &mut state_30m, &settings);
         });
@@ -1144,11 +1152,16 @@ fn insights_and_settings_views_have_no_overlaps_or_overflow() {
         monthly_cap: 60,
     };
     let update_state = UpdateUiState::default();
-    let settings_out = render_settled(1040.0, 1200.0, true, |ui, palette| {
+    let settings_out = render_settled(1040.0, 1400.0, true, |ui, palette| {
         let _ = settings_view::render_settings(ui, palette, &settings, &aws_usage, &update_state);
     });
     assert_no_overlapping_text(&settings_out, "settings-view");
     assert_no_horizontal_overflow(&settings_out, 1040.0, "settings-view");
+    let settings_txt = all_visible_text_joined(&settings_out);
+    assert!(
+        settings_txt.contains("Desktop Notifications") && settings_txt.contains("Send Test"),
+        "Settings must render Desktop Notifications card with Send Test button, got:\n{settings_txt}"
+    );
 
     // Verify visual left-to-right order of segmented controls inside Sides (never reversed by RTL)
     let stexts = collect_visible_text(&settings_out);
@@ -1201,6 +1214,7 @@ fn long_account_labels_and_emails_never_overlap_or_overflow() {
         copilot_custom_limit: None,
         refresh_policy: RefreshPolicy::Inherit,
         monthly_budget_usd: None,
+        notifications: Default::default(),
         created_at: now,
         updated_at: now,
     }];
@@ -1230,6 +1244,7 @@ fn long_account_labels_and_emails_never_overlap_or_overflow() {
     let fetching = HashSet::new();
 
     // Dashboard at narrow 2-column width (820px)
+    let settings = AppSettings::default();
     let mut filter = DashboardFilter::All;
     let mut search = String::new();
     let dash_out = render_settled(820.0, 600.0, true, |ui, palette| {
@@ -1238,6 +1253,7 @@ fn long_account_labels_and_emails_never_overlap_or_overflow() {
             palette,
             &accounts,
             &snapshots,
+            &settings,
             None,
             &aws_usage,
             false,
@@ -1269,8 +1285,6 @@ fn long_account_labels_and_emails_never_overlap_or_overflow() {
     assert_no_horizontal_overflow(&hud_out, hud::HUD_WIDTH, "long-label-hud");
 
     // Accounts list view with long label
-    let settings = AppSettings::default();
-    let mut editor = None;
     let mut confirm_delete = None;
     let acc_out = render_settled(820.0, 600.0, true, |ui, palette| {
         let _ = accounts_view::render_accounts(
@@ -1279,7 +1293,6 @@ fn long_account_labels_and_emails_never_overlap_or_overflow() {
             &accounts,
             &snapshots,
             &settings,
-            &mut editor,
             &mut confirm_delete,
             false,
         );

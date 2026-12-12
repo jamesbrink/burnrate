@@ -44,33 +44,33 @@ impl Palette {
     pub(crate) fn dark() -> Self {
         Self {
             is_dark: true,
-            bg_root: Color32::from_rgb(20, 21, 25),
-            bg_sidebar: Color32::from_rgb(26, 28, 33),
-            bg_card: Color32::from_rgb(33, 36, 43),
-            bg_card_hover: Color32::from_rgb(40, 44, 53),
-            bg_elevated: Color32::from_rgb(43, 47, 56),
-            bg_segment: Color32::from_rgb(28, 30, 36),
+            bg_root: Color32::from_rgb(19, 20, 24),
+            bg_sidebar: Color32::from_rgb(25, 27, 32),
+            bg_card: Color32::from_rgb(32, 35, 42),
+            bg_card_hover: Color32::from_rgb(39, 43, 52),
+            bg_elevated: Color32::from_rgb(42, 46, 55),
+            bg_segment: Color32::from_rgb(27, 29, 35),
             bg_segment_active: Color32::from_rgb(52, 57, 68),
             track: Color32::from_rgb(52, 57, 68),
-            border: Color32::from_rgb(50, 55, 66),
-            border_subtle: Color32::from_rgb(42, 46, 55),
-            border_strong: Color32::from_rgb(74, 81, 96),
-            fg: Color32::from_rgb(242, 244, 248),
-            fg_soft: Color32::from_rgb(176, 184, 198),
-            fg_faint: Color32::from_rgb(146, 155, 171),
-            accent: Color32::from_rgb(96, 172, 255),
-            accent_btn: Color32::from_rgb(14, 114, 232),
+            border: Color32::from_rgb(52, 57, 69),
+            border_subtle: Color32::from_rgb(42, 46, 56),
+            border_strong: Color32::from_rgb(76, 84, 99),
+            fg: Color32::from_rgb(245, 247, 250),
+            fg_soft: Color32::from_rgb(194, 202, 216),
+            fg_faint: Color32::from_rgb(164, 173, 188),
+            accent: Color32::from_rgb(136, 196, 255),
+            accent_btn: Color32::from_rgb(8, 94, 202),
             accent_fg: Color32::WHITE,
-            accent_soft: Color32::from_rgba_unmultiplied(96, 172, 255, 34),
-            ember: Color32::from_rgb(255, 138, 82),
-            ok: Color32::from_rgb(52, 211, 153),
-            ok_bg: Color32::from_rgba_unmultiplied(52, 211, 153, 28),
-            warn: Color32::from_rgb(251, 196, 56),
-            warn_bg: Color32::from_rgba_unmultiplied(251, 196, 56, 30),
-            crit: Color32::from_rgb(255, 128, 128),
-            crit_bg: Color32::from_rgba_unmultiplied(255, 112, 112, 30),
-            info: Color32::from_rgb(112, 178, 255),
-            info_bg: Color32::from_rgba_unmultiplied(112, 178, 255, 28),
+            accent_soft: Color32::from_rgba_unmultiplied(96, 172, 255, 26),
+            ember: Color32::from_rgb(255, 168, 118),
+            ok: Color32::from_rgb(84, 226, 174),
+            ok_bg: Color32::from_rgba_unmultiplied(52, 211, 153, 24),
+            warn: Color32::from_rgb(255, 208, 86),
+            warn_bg: Color32::from_rgba_unmultiplied(251, 196, 56, 26),
+            crit: Color32::from_rgb(255, 174, 178),
+            crit_bg: Color32::from_rgba_unmultiplied(255, 96, 104, 24),
+            info: Color32::from_rgb(138, 196, 255),
+            info_bg: Color32::from_rgba_unmultiplied(112, 178, 255, 24),
             card_shadow: Shadow {
                 offset: [0, 2],
                 blur: 10,
@@ -94,22 +94,22 @@ impl Palette {
             border: Color32::from_rgb(223, 227, 234),
             border_subtle: Color32::from_rgb(234, 237, 242),
             border_strong: Color32::from_rgb(196, 203, 214),
-            fg: Color32::from_rgb(17, 24, 39),
-            fg_soft: Color32::from_rgb(66, 75, 90),
-            fg_faint: Color32::from_rgb(89, 98, 114),
-            accent: Color32::from_rgb(0, 98, 214),
-            accent_btn: Color32::from_rgb(0, 102, 224),
+            fg: Color32::from_rgb(15, 23, 42),
+            fg_soft: Color32::from_rgb(54, 63, 78),
+            fg_faint: Color32::from_rgb(76, 85, 100),
+            accent: Color32::from_rgb(0, 78, 184),
+            accent_btn: Color32::from_rgb(0, 82, 190),
             accent_fg: Color32::WHITE,
-            accent_soft: Color32::from_rgba_unmultiplied(0, 102, 224, 24),
-            ember: Color32::from_rgb(186, 56, 12),
-            ok: Color32::from_rgb(11, 118, 66),
-            ok_bg: Color32::from_rgba_unmultiplied(16, 148, 82, 20),
-            warn: Color32::from_rgb(146, 82, 0),
-            warn_bg: Color32::from_rgba_unmultiplied(220, 140, 10, 24),
-            crit: Color32::from_rgb(194, 30, 34),
-            crit_bg: Color32::from_rgba_unmultiplied(214, 38, 42, 20),
-            info: Color32::from_rgb(0, 98, 214),
-            info_bg: Color32::from_rgba_unmultiplied(0, 102, 224, 20),
+            accent_soft: Color32::from_rgba_unmultiplied(0, 102, 224, 16),
+            ember: Color32::from_rgb(164, 44, 8),
+            ok: Color32::from_rgb(6, 102, 54),
+            ok_bg: Color32::from_rgba_unmultiplied(16, 148, 82, 16),
+            warn: Color32::from_rgb(122, 66, 0),
+            warn_bg: Color32::from_rgba_unmultiplied(220, 140, 10, 18),
+            crit: Color32::from_rgb(168, 18, 26),
+            crit_bg: Color32::from_rgba_unmultiplied(214, 38, 42, 16),
+            info: Color32::from_rgb(0, 78, 184),
+            info_bg: Color32::from_rgba_unmultiplied(0, 102, 224, 16),
             card_shadow: Shadow {
                 offset: [0, 1],
                 blur: 6,
@@ -258,6 +258,12 @@ pub(crate) fn apply_theme(ctx: &egui::Context, palette: Palette) {
     visuals.widgets.active.fg_stroke = Stroke::new(1.0, palette.fg);
     visuals.widgets.active.corner_radius = CornerRadius::same(8);
 
+    visuals.widgets.open.bg_fill = palette.bg_elevated;
+    visuals.widgets.open.weak_bg_fill = palette.bg_elevated;
+    visuals.widgets.open.bg_stroke = Stroke::new(1.0, palette.border_strong);
+    visuals.widgets.open.fg_stroke = Stroke::new(1.0, palette.fg);
+    visuals.widgets.open.corner_radius = CornerRadius::same(8);
+
     let mut style = (*ctx.global_style()).clone();
     style.visuals = visuals;
     // Prevent I-beam text-selection cursor on ordinary non-editable UI labels.
@@ -324,11 +330,11 @@ mod tests {
         (hi + 0.05) / (lo + 0.05)
     }
 
-    fn assert_wcag_aa(mode: &str, name: &str, fg: Color32, bg: Color32) {
+    fn assert_min_contrast(mode: &str, name: &str, fg: Color32, bg: Color32, min_ratio: f64) {
         let ratio = contrast_ratio(fg, bg);
         assert!(
-            ratio >= 4.5,
-            "[{mode}] {name} contrast ratio {ratio:.2}:1 is below WCAG 2.1 AA (4.5:1) (fg={fg:?}, bg={bg:?})"
+            ratio >= min_ratio,
+            "[{mode}] {name} contrast ratio {ratio:.2}:1 is below required {min_ratio:.1}:1 (fg={fg:?}, bg={bg:?})"
         );
     }
 
@@ -341,58 +347,88 @@ mod tests {
                 ("bg_card", p.bg_card),
                 ("bg_elevated", p.bg_elevated),
             ];
-            let text_colors = [
-                ("fg", p.fg),
-                ("fg_soft", p.fg_soft),
-                ("fg_faint", p.fg_faint),
-                ("accent", p.accent),
-                ("ember", p.ember),
-                ("ok", p.ok),
-                ("warn", p.warn),
-                ("crit", p.crit),
-                ("info", p.info),
-            ];
+            let semantic_min = if p.is_dark { 7.0 } else { 5.8 };
 
             for (sname, surface) in surfaces {
-                for (tname, fg) in text_colors {
-                    assert_wcag_aa(mode, &format!("{tname} on {sname}"), fg, surface);
+                assert_min_contrast(mode, &format!("fg on {sname}"), p.fg, surface, 10.0);
+                assert_min_contrast(
+                    mode,
+                    &format!("fg_soft on {sname}"),
+                    p.fg_soft,
+                    surface,
+                    7.0,
+                );
+                assert_min_contrast(
+                    mode,
+                    &format!("fg_faint on {sname}"),
+                    p.fg_faint,
+                    surface,
+                    5.2,
+                );
+                for (tname, fg) in [
+                    ("accent", p.accent),
+                    ("ember", p.ember),
+                    ("ok", p.ok),
+                    ("warn", p.warn),
+                    ("crit", p.crit),
+                    ("info", p.info),
+                ] {
+                    assert_min_contrast(
+                        mode,
+                        &format!("{tname} on {sname}"),
+                        fg,
+                        surface,
+                        semantic_min,
+                    );
                 }
             }
 
-            // Primary button text on accent_btn background
-            assert_wcag_aa(mode, "accent_fg on accent_btn", p.accent_fg, p.accent_btn);
+            // Primary button text on accent_btn background (strict >= 5.5:1)
+            assert_min_contrast(
+                mode,
+                "accent_fg on accent_btn",
+                p.accent_fg,
+                p.accent_btn,
+                5.5,
+            );
 
-            // Alpha-blended pill backgrounds over bg_card and bg_root
+            // Alpha-blended pill backgrounds over bg_card and bg_root (WCAG AAA 7.0:1 in dark, >= 6.0:1 in light)
+            let pill_min = if p.is_dark { 7.0 } else { 6.0 };
             for (sname, base) in [("bg_card", p.bg_card), ("bg_root", p.bg_root)] {
-                assert_wcag_aa(
+                assert_min_contrast(
                     mode,
                     &format!("ok on ok_bg/{sname}"),
                     p.ok,
                     composite_over(p.ok_bg, base),
+                    pill_min,
                 );
-                assert_wcag_aa(
+                assert_min_contrast(
                     mode,
                     &format!("warn on warn_bg/{sname}"),
                     p.warn,
                     composite_over(p.warn_bg, base),
+                    pill_min,
                 );
-                assert_wcag_aa(
+                assert_min_contrast(
                     mode,
                     &format!("crit on crit_bg/{sname}"),
                     p.crit,
                     composite_over(p.crit_bg, base),
+                    pill_min,
                 );
-                assert_wcag_aa(
+                assert_min_contrast(
                     mode,
                     &format!("info on info_bg/{sname}"),
                     p.info,
                     composite_over(p.info_bg, base),
+                    pill_min,
                 );
-                assert_wcag_aa(
+                assert_min_contrast(
                     mode,
                     &format!("accent on accent_soft/{sname}"),
                     p.accent,
                     composite_over(p.accent_soft, base),
+                    pill_min,
                 );
             }
         }

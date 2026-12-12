@@ -206,6 +206,34 @@ impl ProviderKind {
         matches!(self, Self::Aws | Self::AnthropicApi | Self::OpenAiApi) || self.is_local_harness()
     }
 
+    pub fn default_notification_buckets(self) -> &'static [(&'static str, &'static str)] {
+        match self {
+            Self::ClaudeCode => &[("session-5h", "5-hour"), ("weekly", "Weekly")],
+            Self::Codex => &[("codex-primary", "5-hour"), ("codex-secondary", "Weekly")],
+            Self::Antigravity => &[
+                ("gemini-5h", "Gemini · 5-hour"),
+                ("gemini-weekly", "Gemini · Weekly"),
+                ("3p-weekly", "Claude / GPT · Weekly"),
+            ],
+            Self::Copilot => &[("copilot-premium-mtd", "Premium requests")],
+            Self::Nous => &[("subscription-credits", "Subscription credits")],
+            Self::OpenRouter => &[("credits", "Credits")],
+            Self::Aws => &[("aws-mtd", "AWS month-to-date")],
+            // Unbounded balance-only providers only get per-bucket rules when a
+            // live bounded limit bucket (e.g. Runpod spend limit) is present.
+            Self::Runpod | Self::DeepSeek => &[],
+            Self::AnthropicApi => &[("anthropic-mtd", "API month-to-date")],
+            Self::OpenAiApi => &[("openai-mtd", "API month-to-date")],
+            Self::GeminiCli
+            | Self::Pi
+            | Self::Omp
+            | Self::OpenCode
+            | Self::Cline
+            | Self::RooCode
+            | Self::OpenClaw => &[("local-mtd", "Month-to-date (local)")],
+        }
+    }
+
     pub fn secret_hint(self) -> &'static str {
         match self {
             Self::ClaudeCode => "Long-lived token (`claude setup-token` / sk-ant-oat01-...)",
@@ -421,6 +449,15 @@ pub struct AppSettings {
     /// Remaining-quota percentage at or below which status becomes Exhausted/Critical. Default: 5%.
     #[serde(default = "default_critical_threshold")]
     pub critical_threshold_pct: f64,
+    /// Master global switch for desktop threshold & error notifications. Default: true.
+    #[serde(default = "default_true")]
+    pub notifications_enabled: bool,
+    /// Default usage percentage (`1..=100`, e.g. 80% used) that triggers a notification.
+    #[serde(default = "default_notification_threshold_pct")]
+    pub default_notification_threshold_pct: f64,
+    /// Global switch for notifying when an account session expires or errors. Default: true.
+    #[serde(default = "default_true")]
+    pub notify_on_errors: bool,
 }
 
 impl Default for AppSettings {
@@ -438,6 +475,92 @@ impl Default for AppSettings {
             aws_monthly_request_cap: default_aws_monthly_cap(),
             warning_threshold_pct: default_warning_threshold(),
             critical_threshold_pct: default_critical_threshold(),
+            notifications_enabled: true,
+            default_notification_threshold_pct: default_notification_threshold_pct(),
+            notify_on_errors: true,
+        }
+    }
+}
+
+/// Per-quota-type (bucket/window) notification threshold override for an account.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BucketNotificationRule {
+    /// Matches `UsageBucketSnapshot.id`, `window`, or `label` (case-insensitive).
+    pub bucket_key: String,
+    /// Display label shown in the Accounts UI (e.g., `"5-hour"`, `"Weekly"`).
+    pub label: String,
+    /// Whether notifications are enabled for this specific quota type.
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Usage percentage (`1..=100`, e.g., `80.0`) at or above which to notify.
+    #[serde(default = "default_notification_threshold_pct")]
+    pub threshold_used_pct: f64,
+}
+
+/// Per-account notification preferences (account toggle, optional threshold override,
+/// error toggle, and per-quota-type rules such as 5-hour vs Weekly).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountNotificationConfig {
+    /// Per-account master switch (effective when global notifications are enabled).
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Optional per-account default usage % threshold (`None` inherits Settings default).
+    #[serde(default)]
+    pub default_threshold_used_pct: Option<f64>,
+    /// Notify when this account enters an Error state (e.g. session expired).
+    #[serde(default = "default_true")]
+    pub notify_on_error: bool,
+    /// Per-bucket / per-window rules (e.g., 5-hour, Weekly, Credits, model buckets).
+    #[serde(default)]
+    pub bucket_rules: Vec<BucketNotificationRule>,
+}
+
+impl Default for AccountNotificationConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            default_threshold_used_pct: None,
+            notify_on_error: true,
+            bucket_rules: Vec::new(),
+        }
+    }
+}
+
+impl AccountNotificationConfig {
+    /// Resolves `(enabled, threshold_used_pct)` for a specific usage bucket.
+    /// Returns `(false, ...)` if account-level notifications are disabled.
+    pub fn effective_rule_for_bucket(
+        &self,
+        bucket: &UsageBucketSnapshot,
+        global_default_pct: f64,
+    ) -> (bool, f64) {
+        if !self.enabled {
+            return (
+                false,
+                self.default_threshold_used_pct
+                    .unwrap_or(global_default_pct)
+                    .clamp(1.0, 100.0),
+            );
+        }
+        let found = self.bucket_rules.iter().find(|r| {
+            r.bucket_key.eq_ignore_ascii_case(&bucket.id)
+                || bucket
+                    .window
+                    .as_deref()
+                    .is_some_and(|w| r.bucket_key.eq_ignore_ascii_case(w))
+                || r.label.eq_ignore_ascii_case(&bucket.label)
+        });
+        if let Some(rule) = found {
+            (rule.enabled, rule.threshold_used_pct.clamp(1.0, 100.0))
+        } else {
+            (
+                true,
+                self.default_threshold_used_pct
+                    .unwrap_or(global_default_pct)
+                    .clamp(1.0, 100.0),
+            )
         }
     }
 }
@@ -478,6 +601,9 @@ pub struct AccountConfig {
     /// Optional monthly USD budget for spend-based providers (Anthropic API, OpenAI API, local harnesses).
     #[serde(default)]
     pub monthly_budget_usd: Option<f64>,
+    /// Per-account and per-quota-type threshold notification preferences.
+    #[serde(default)]
+    pub notifications: AccountNotificationConfig,
     #[serde(default)]
     pub order_index: Option<i64>,
     pub created_at: DateTime<Utc>,
@@ -524,6 +650,8 @@ pub struct AccountInput {
     pub refresh_policy: RefreshPolicy,
     #[serde(default)]
     pub monthly_budget_usd: Option<f64>,
+    #[serde(default)]
+    pub notifications: AccountNotificationConfig,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -558,6 +686,8 @@ pub struct AccountView {
     pub refresh_policy: RefreshPolicy,
     #[serde(default)]
     pub monthly_budget_usd: Option<f64>,
+    #[serde(default)]
+    pub notifications: AccountNotificationConfig,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -623,6 +753,10 @@ impl AwsApiUsageStats {
 
 fn default_true() -> bool {
     true
+}
+
+fn default_notification_threshold_pct() -> f64 {
+    80.0
 }
 
 fn default_tray_scale() -> f64 {

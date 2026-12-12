@@ -8,7 +8,10 @@ use std::{
     collections::HashSet,
     fs,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use anyhow::{Result, anyhow};
@@ -23,6 +26,7 @@ use crate::{
         LocalUsageReport, LoginComplete, LoginFailed, LoginMethod, LoginProgress, ProviderKind,
         RefreshPolicy, SecretStorageMode, UsageSnapshot,
     },
+    notifications::{self, NotificationEvaluator},
     providers::{
         self, FetchMode, ProviderClient,
         login::{self, LoginManager, LoginOutcome},
@@ -56,6 +60,8 @@ pub(crate) struct AppState {
     provider_client: ProviderClient,
     login_manager: LoginManager,
     local_usage: tokio::sync::Mutex<Option<LocalUsageReport>>,
+    notifier: Mutex<NotificationEvaluator>,
+    notifications_dispatch_enabled: AtomicBool,
 }
 
 impl AppState {
@@ -76,7 +82,16 @@ impl AppState {
             provider_client: ProviderClient::new(),
             login_manager: LoginManager::new(),
             local_usage: tokio::sync::Mutex::new(None),
+            notifier: Mutex::new(NotificationEvaluator::new()),
+            notifications_dispatch_enabled: AtomicBool::new(false),
         }))
+    }
+
+    /// Enables live desktop notification dispatch (called only by the GUI shell,
+    /// keeping `burnrate debug` and tests completely silent).
+    pub(crate) fn enable_desktop_notifications(&self) {
+        self.notifications_dispatch_enabled
+            .store(true, Ordering::Relaxed);
     }
 
     pub(crate) fn list_accounts(&self) -> Vec<AccountView> {
@@ -160,8 +175,10 @@ impl AppState {
                     && (prev.aws_profile != account.aws_profile
                         || prev.aws_region != account.aws_region)
             });
-            let aws_label_changed = previous.as_ref().is_some_and(|prev| {
-                account.provider == ProviderKind::Aws && prev.label != account.label
+            let aws_meta_changed = previous.as_ref().is_some_and(|prev| {
+                account.provider == ProviderKind::Aws
+                    && (prev.label != account.label
+                        || prev.aws_monthly_budget_usd != account.aws_monthly_budget_usd)
             });
 
             if !account.provider.supports_manual_secret() {
@@ -175,10 +192,19 @@ impl AppState {
 
             if aws_identity_changed {
                 let _ = self.config_store.delete_cached_snapshot(&account.id);
-            } else if aws_label_changed
+            } else if aws_meta_changed
                 && let Ok(Some(mut cached)) = self.config_store.load_cached_snapshot(&account.id)
             {
                 cached.snapshot.label = account.label.clone();
+                // Patch AWS monthly budget in-place at $0.00 API cost so budget
+                // edits reflect immediately without forcing a billable fetch.
+                let new_budget = account.aws_monthly_budget_usd;
+                for bucket in &mut cached.snapshot.usage_buckets {
+                    if bucket.id == "aws-mtd" {
+                        bucket.limit = new_budget;
+                        bucket.remaining = new_budget.map(|b| (b - bucket.used).max(0.0));
+                    }
+                }
                 let _ = self.config_store.save_cached_snapshot(
                     &account.id,
                     &cached.snapshot,
@@ -281,6 +307,7 @@ impl AppState {
         snapshots.sort_by_key(|(index, _)| *index);
         let snapshots: Vec<UsageSnapshot> = snapshots.into_iter().map(|(_, s)| s).collect();
         self.persist_discovered_emails(&snapshots);
+        self.evaluate_and_dispatch_notifications(&snapshots);
         snapshots
     }
 
@@ -308,7 +335,24 @@ impl AppState {
             )
             .await;
         self.persist_discovered_emails(std::slice::from_ref(&snapshot));
+        self.evaluate_and_dispatch_notifications(std::slice::from_ref(&snapshot));
         Ok(snapshot)
+    }
+
+    fn evaluate_and_dispatch_notifications(&self, snapshots: &[UsageSnapshot]) {
+        if !self.notifications_dispatch_enabled.load(Ordering::Relaxed) {
+            return;
+        }
+        let (accounts, settings) = {
+            let guard = self.config.lock().expect("config lock");
+            (guard.accounts.clone(), guard.settings.clone())
+        };
+        let alerts = self
+            .notifier
+            .lock()
+            .expect("notifier lock")
+            .evaluate(&accounts, snapshots, &settings);
+        notifications::dispatch_notifications(alerts);
     }
 
     pub(crate) async fn dashboard(&self, mode: FetchMode) -> DashboardState {
@@ -331,17 +375,22 @@ impl AppState {
     pub(crate) fn initial_cached_dashboard(&self) -> DashboardState {
         let accounts = self.list_accounts();
         let settings = self.settings();
-        let enabled = self
-            .config
-            .lock()
-            .expect("config lock")
-            .enabled_accounts_ordered();
+        let (all_accounts, enabled) = {
+            let guard = self.config.lock().expect("config lock");
+            (guard.accounts.clone(), guard.enabled_accounts_ordered())
+        };
         let mut snapshots = Vec::new();
         for account in &enabled {
             if let Ok(Some(persisted)) = self.config_store.load_cached_snapshot(&account.id) {
                 snapshots.push(persisted.snapshot);
             }
         }
+        // Seed deduplication state from persisted startup snapshots so launching
+        // Burnrate never re-spams alerts for already-crossed windows or errors.
+        self.notifier
+            .lock()
+            .expect("notifier lock")
+            .seed_from_cached(&all_accounts, &snapshots, &settings);
         let tray_summary = tray::summarize(&snapshots);
         DashboardState {
             accounts,
@@ -531,6 +580,7 @@ impl AppState {
                 copilot_custom_limit: None,
                 refresh_policy: RefreshPolicy::Inherit,
                 monthly_budget_usd: None,
+                notifications: Default::default(),
                 order_index: None,
                 created_at: now,
                 updated_at: now,

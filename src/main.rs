@@ -5,6 +5,7 @@ mod debug;
 mod insights;
 mod key_store;
 mod models;
+mod notifications;
 mod providers;
 mod state;
 mod storage;

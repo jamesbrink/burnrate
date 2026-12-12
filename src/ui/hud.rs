@@ -21,7 +21,7 @@ use crate::models::{
 
 use super::{
     format,
-    theme::{Palette, provider_accent},
+    theme::{Palette, provider_accent_for_theme},
     widgets,
 };
 
@@ -390,8 +390,9 @@ fn render_compact_hud_row(
     let primary = format::pick_primary_bucket(&buckets);
 
     let mut toggle_clicked = false;
+    let mut fetch_btn_rect: Option<egui::Rect> = None;
     // Compact 1-line summary row
-    Frame::NONE
+    let row_resp = Frame::NONE
         .fill(if is_expanded {
             palette.bg_elevated
         } else {
@@ -457,23 +458,7 @@ fn render_compact_hud_row(
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 6.0;
 
-                        let chev = if is_expanded { "▾" } else { "▸" };
-                        if ui
-                            .add(
-                                egui::Button::new(
-                                    RichText::new(chev).size(11.0).color(palette.fg_soft),
-                                )
-                                .fill(Color32::TRANSPARENT)
-                                .stroke(Stroke::NONE)
-                                .min_size(Vec2::new(18.0, 18.0)),
-                            )
-                            .on_hover_text(if is_expanded {
-                                "Collapse details"
-                            } else {
-                                "Expand details"
-                            })
-                            .clicked()
-                        {
+                        if paint_disclosure_chevron(ui, palette, is_expanded) {
                             clicked = true;
                         }
 
@@ -481,7 +466,9 @@ fn render_compact_hud_row(
 
                         if snapshot.status == SnapshotStatus::ManualPending {
                             let btn_label = if is_fetching { "…" } else { "Fetch" };
-                            if compact_header_btn(ui, palette, btn_label, !is_fetching).clicked() {
+                            let resp = compact_header_btn(ui, palette, btn_label, !is_fetching);
+                            fetch_btn_rect = Some(resp.rect);
+                            if resp.clicked() {
                                 action = Some(HudAction::RefreshSingleAccount(
                                     snapshot.account_id.clone(),
                                 ));
@@ -554,6 +541,15 @@ fn render_compact_hud_row(
             );
             toggle_clicked = left_toggle || right_toggle;
         });
+    // Allow clicking anywhere on the HUD row (outside the Manual Fetch button)
+    // to expand/collapse cleanly without stealing tooltips from child widgets.
+    let pointer_over_fetch = fetch_btn_rect.is_some_and(|r| ui.rect_contains_pointer(r));
+    if !pointer_over_fetch && ui.rect_contains_pointer(row_resp.response.rect) {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        if !toggle_clicked && action.is_none() && ui.input(|i| i.pointer.primary_clicked()) {
+            toggle_clicked = true;
+        }
+    }
     if toggle_clicked {
         toggle_expanded(expanded_id, &snapshot.account_id);
     }
@@ -599,7 +595,8 @@ fn render_compact_hud_row(
                     if let Some(usage) = local {
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 6.0;
-                            let accent = provider_accent(snapshot.provider);
+                            let accent =
+                                provider_accent_for_theme(snapshot.provider, palette.is_dark);
                             widgets::sparkline(
                                 ui,
                                 palette,
@@ -750,6 +747,51 @@ fn toggle_expanded(expanded_id: &mut Option<String>, id: &str) {
 fn micro_provider_badge(ui: &mut Ui, provider: ProviderKind) {
     let (rect, _) = ui.allocate_exact_size(Vec2::splat(22.0), Sense::hover());
     super::provider_icons::paint_provider_badge(ui, provider, rect, CornerRadius::same(6));
+}
+
+/// Crisp, macOS-style vector disclosure chevron (`>` / `v`) with a comfortable
+/// `22×22px` hit target and hover highlight so users never squint at tiny glyphs.
+fn paint_disclosure_chevron(ui: &mut Ui, palette: Palette, is_expanded: bool) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(22.0), Sense::click());
+    let resp = resp
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(if is_expanded {
+            "Collapse details"
+        } else {
+            "Expand details"
+        });
+    let painter = ui.painter();
+    if resp.hovered() {
+        let hover_fill = if is_expanded {
+            palette.bg_segment_active
+        } else {
+            palette.bg_elevated
+        };
+        painter.rect_filled(rect, CornerRadius::same(6), hover_fill);
+    }
+    let color = if resp.hovered() || is_expanded {
+        palette.fg
+    } else {
+        palette.fg_soft
+    };
+    let stroke = Stroke::new(1.85, color);
+    let c = rect.center();
+    if is_expanded {
+        // Downward chevron `v` (9px wide × 5px tall)
+        let left = Pos2::new(c.x - 4.5, c.y - 2.2);
+        let tip = Pos2::new(c.x, c.y + 2.6);
+        let right = Pos2::new(c.x + 4.5, c.y - 2.2);
+        painter.line_segment([left, tip], stroke);
+        painter.line_segment([tip, right], stroke);
+    } else {
+        // Rightward chevron `>` (5px wide × 9px tall)
+        let top = Pos2::new(c.x - 2.2, c.y - 4.5);
+        let tip = Pos2::new(c.x + 2.6, c.y);
+        let bottom = Pos2::new(c.x - 2.2, c.y + 4.5);
+        painter.line_segment([top, tip], stroke);
+        painter.line_segment([tip, bottom], stroke);
+    }
+    resp.clicked()
 }
 
 fn status_dot(ui: &mut Ui, palette: Palette, status: SnapshotStatus) {

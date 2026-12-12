@@ -8,8 +8,8 @@ use egui::{
 };
 
 use crate::models::{
-    AccountView, AwsApiUsageStats, LocalUsageReport, ProviderCategory, SnapshotStatus,
-    UsageSnapshot,
+    AccountView, AppSettings, AwsApiUsageStats, LocalUsageReport, ProviderCategory, RefreshPolicy,
+    SnapshotStatus, UsageSnapshot,
 };
 
 use super::{format, theme::Palette, widgets};
@@ -41,6 +41,7 @@ pub(crate) fn render_dashboard(
     palette: Palette,
     accounts: &[AccountView],
     snapshots: &[UsageSnapshot],
+    settings: &AppSettings,
     local_usage: Option<&LocalUsageReport>,
     aws_usage: &AwsApiUsageStats,
     busy: bool,
@@ -430,6 +431,7 @@ pub(crate) fn render_dashboard(
                                     palette,
                                     snap,
                                     account_meta,
+                                    settings,
                                     is_fetching,
                                     is_dragging,
                                 );
@@ -456,6 +458,7 @@ pub(crate) fn render_dashboard(
                     palette,
                     snap,
                     account_meta,
+                    settings,
                     is_fetching,
                     is_dragging,
                 );
@@ -586,6 +589,7 @@ fn render_dashboard_card(
     palette: Palette,
     snapshot: &UsageSnapshot,
     account: Option<&AccountView>,
+    settings: &AppSettings,
     is_fetching: bool,
     is_dragging: bool,
 ) -> (egui::Rect, bool, Option<DashboardAction>) {
@@ -774,20 +778,13 @@ fn render_dashboard_card(
                     }
                 }
             });
-            if ui
-                .interact(
-                    body_resp.response.rect,
-                    ui.make_persistent_id((
-                        "dashboard_card_body_click",
-                        snapshot.account_id.as_str(),
-                    )),
-                    egui::Sense::click(),
-                )
-                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                .clicked()
-                && !is_dragging
-            {
-                action = Some(DashboardAction::OpenDetail(snapshot.account_id.clone()));
+            // Open Account Detail when clicking anywhere in the card body WITHOUT
+            // registering an overlapping widget that would swallow child hover tooltips!
+            if !is_dragging && !drag_started && ui.rect_contains_pointer(body_resp.response.rect) {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                if ui.input(|i| i.pointer.primary_clicked()) && action.is_none() {
+                    action = Some(DashboardAction::OpenDetail(snapshot.account_id.clone()));
+                }
             }
 
             // Subtle divider line
@@ -812,8 +809,13 @@ fn render_dashboard_card(
                         if let Some(acc) = account
                             && snapshot.provider.is_billable()
                         {
+                            let policy_text = if acc.refresh_policy == RefreshPolicy::Inherit {
+                                format!("Default ({})", settings.aws_default_policy.label())
+                            } else {
+                                acc.refresh_policy.label()
+                            };
                             ui.label(
-                                RichText::new(format!("· {}", acc.refresh_policy.label()))
+                                RichText::new(format!("· {policy_text}"))
                                     .size(11.0)
                                     .color(palette.warn),
                             );

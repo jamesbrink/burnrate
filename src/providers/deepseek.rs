@@ -189,6 +189,7 @@ mod tests {
             copilot_custom_limit: None,
             refresh_policy: RefreshPolicy::Inherit,
             monthly_budget_usd: None,
+            notifications: Default::default(),
             order_index: None,
             created_at: Utc::now(),
             updated_at: Utc::now(),

@@ -13,6 +13,7 @@ use super::{accounts_view::aws_refresh_policy_editor, format, theme::Palette, wi
 pub(crate) enum SettingsAction {
     SaveSettings(AppSettings),
     CheckForUpdates,
+    SendTestNotification,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -221,18 +222,53 @@ pub(crate) fn render_settings(
                             .color(palette.fg_faint),
                         );
                         ui.add_space(2.0);
-                        let global_default = draft.aws_default_policy;
-                        if aws_refresh_policy_editor(
+                        // Keep a local draft in egui memory so exploring intervals & units
+                        // shows live monthly cost safely without firing billable AWS calls
+                        // until the user explicitly clicks Apply AWS Schedule!
+                        let aws_draft_id = egui::Id::unique("settings_aws_policy_draft");
+                        let mut aws_draft = ui
+                            .ctx()
+                            .data(|d| d.get_temp::<crate::models::RefreshPolicy>(aws_draft_id))
+                            .unwrap_or(draft.aws_default_policy);
+                        let aws_draft_before = aws_draft;
+                        let _ = aws_refresh_policy_editor(
                             ui,
                             palette,
                             "settings_aws_default_policy",
-                            &mut draft.aws_default_policy,
+                            &mut aws_draft,
                             false,
-                            global_default,
+                            aws_draft_before,
                             1,
                             draft.aws_monthly_request_cap,
-                        ) {
-                            changed = true;
+                        );
+                        if aws_draft != draft.aws_default_policy {
+                            ui.add_space(4.0);
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 8.0;
+                                if widgets::primary_button(ui, palette, "Apply AWS Schedule")
+                                    .clicked()
+                                {
+                                    draft.aws_default_policy = aws_draft;
+                                    changed = true;
+                                    ui.ctx().data_mut(|d| {
+                                        d.remove::<crate::models::RefreshPolicy>(aws_draft_id);
+                                    });
+                                } else if widgets::subtle_button(ui, palette, "Reset", true)
+                                    .clicked()
+                                {
+                                    ui.ctx().data_mut(|d| {
+                                        d.remove::<crate::models::RefreshPolicy>(aws_draft_id);
+                                    });
+                                } else {
+                                    ui.ctx().data_mut(|d| {
+                                        d.insert_temp(aws_draft_id, aws_draft);
+                                    });
+                                }
+                            });
+                        } else {
+                            ui.ctx().data_mut(|d| {
+                                d.remove::<crate::models::RefreshPolicy>(aws_draft_id);
+                            });
                         }
                     });
 
@@ -300,7 +336,114 @@ pub(crate) fn render_settings(
 
             ui.add_space(12.0);
 
-            // 3. Quota Alert Thresholds
+            // 3. Desktop Notifications
+            widgets::card_frame(palette).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 8.0;
+                    Sides::new().shrink_left().show(
+                        ui,
+                        |ui| {
+                            ui.label(
+                                RichText::new("Desktop Notifications")
+                                    .size(15.0)
+                                    .strong()
+                                    .color(palette.fg),
+                            );
+                        },
+                        |ui| {
+                            if widgets::subtle_button(
+                                ui,
+                                palette,
+                                "Send Test",
+                                draft.notifications_enabled,
+                            )
+                            .on_hover_text("Send a sample desktop notification right now")
+                            .clicked()
+                            {
+                                action = Some(SettingsAction::SendTestNotification);
+                            }
+                        },
+                    );
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(
+                                "Notify when any account reaches its quota threshold (e.g. 80% of 5-hour or Weekly) or loses authentication. Fine-tune per account & per quota type in Accounts → Edit.",
+                            )
+                            .size(11.5)
+                            .color(palette.fg_soft),
+                        )
+                        .wrap(),
+                    );
+                    if ui
+                        .checkbox(
+                            &mut draft.notifications_enabled,
+                            "Enable desktop notifications globally",
+                        )
+                        .changed()
+                    {
+                        changed = true;
+                    }
+                    ui.add_enabled_ui(draft.notifications_enabled, |ui| {
+                        ui.spacing_mut().item_spacing.y = 8.0;
+                        let notif_slider_id = egui::Id::unique("settings_notif_threshold_draft");
+                        let mut notif_val = ui
+                            .ctx()
+                            .data(|d| d.get_temp::<f64>(notif_slider_id))
+                            .unwrap_or(draft.default_notification_threshold_pct);
+                        let used_pct = notif_val.round() as u32;
+                        let left_pct = 100u32.saturating_sub(used_pct);
+                        Sides::new().shrink_left().show(
+                            ui,
+                            |ui| {
+                                ui.vertical(|ui| {
+                                    ui.spacing_mut().item_spacing.y = 1.0;
+                                    ui.label("Default usage alert threshold");
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "Notifies at {used_pct}% used ({left_pct}% remaining)"
+                                        ))
+                                        .size(11.0)
+                                        .color(palette.fg_faint),
+                                    );
+                                });
+                            },
+                            |ui| {
+                                let resp = ui.add(
+                                    Slider::new(&mut notif_val, 50.0..=100.0)
+                                        .step_by(5.0)
+                                        .suffix("% used"),
+                                );
+                                if resp.dragged() {
+                                    ui.ctx().data_mut(|d| d.insert_temp(notif_slider_id, notif_val));
+                                } else if resp.drag_stopped() || resp.lost_focus() || resp.changed()
+                                {
+                                    ui.ctx().data_mut(|d| d.remove::<f64>(notif_slider_id));
+                                    if (notif_val - draft.default_notification_threshold_pct).abs()
+                                        > 0.01
+                                    {
+                                        draft.default_notification_threshold_pct = notif_val;
+                                        changed = true;
+                                    }
+                                }
+                            },
+                        );
+                        if ui
+                            .checkbox(
+                                &mut draft.notify_on_errors,
+                                "Notify when an account session expires or errors",
+                            )
+                            .changed()
+                        {
+                            changed = true;
+                        }
+                    });
+                });
+            });
+
+            ui.add_space(12.0);
+
+            // 4. Quota Alert Thresholds
             widgets::card_frame(palette).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.vertical(|ui| {
@@ -311,23 +454,35 @@ pub(crate) fn render_settings(
                             .strong()
                             .color(palette.fg),
                     );
+                    let warn_slider_id = egui::Id::unique("settings_warn_threshold_draft");
+                    let crit_slider_id = egui::Id::unique("settings_crit_threshold_draft");
+                    let mut warn_val = ui
+                        .ctx()
+                        .data(|d| d.get_temp::<f64>(warn_slider_id))
+                        .unwrap_or(draft.warning_threshold_pct);
+                    let mut crit_val = ui
+                        .ctx()
+                        .data(|d| d.get_temp::<f64>(crit_slider_id))
+                        .unwrap_or(draft.critical_threshold_pct);
                     Sides::new().shrink_left().show(
                         ui,
                         |ui| {
                             ui.label("Warning when remaining ≤");
                         },
                         |ui| {
-                            if ui
-                                .add(
-                                    Slider::new(&mut draft.warning_threshold_pct, 5.0..=50.0)
-                                        .suffix("%"),
-                                )
-                                .changed()
-                            {
-                                if draft.critical_threshold_pct > draft.warning_threshold_pct {
-                                    draft.critical_threshold_pct = draft.warning_threshold_pct;
+                            let resp =
+                                ui.add(Slider::new(&mut warn_val, 5.0..=50.0).suffix("%"));
+                            if resp.dragged() {
+                                ui.ctx().data_mut(|d| d.insert_temp(warn_slider_id, warn_val));
+                            } else if resp.drag_stopped() || resp.lost_focus() || resp.changed() {
+                                ui.ctx().data_mut(|d| d.remove::<f64>(warn_slider_id));
+                                if (warn_val - draft.warning_threshold_pct).abs() > 0.01 {
+                                    draft.warning_threshold_pct = warn_val;
+                                    if draft.critical_threshold_pct > draft.warning_threshold_pct {
+                                        draft.critical_threshold_pct = draft.warning_threshold_pct;
+                                    }
+                                    changed = true;
                                 }
-                                changed = true;
                             }
                         },
                     );
@@ -337,17 +492,19 @@ pub(crate) fn render_settings(
                             ui.label("Critical when remaining ≤");
                         },
                         |ui| {
-                            if ui
-                                .add(
-                                    Slider::new(&mut draft.critical_threshold_pct, 1.0..=30.0)
-                                        .suffix("%"),
-                                )
-                                .changed()
-                            {
-                                if draft.critical_threshold_pct > draft.warning_threshold_pct {
-                                    draft.warning_threshold_pct = draft.critical_threshold_pct;
+                            let resp =
+                                ui.add(Slider::new(&mut crit_val, 1.0..=30.0).suffix("%"));
+                            if resp.dragged() {
+                                ui.ctx().data_mut(|d| d.insert_temp(crit_slider_id, crit_val));
+                            } else if resp.drag_stopped() || resp.lost_focus() || resp.changed() {
+                                ui.ctx().data_mut(|d| d.remove::<f64>(crit_slider_id));
+                                if (crit_val - draft.critical_threshold_pct).abs() > 0.01 {
+                                    draft.critical_threshold_pct = crit_val;
+                                    if draft.critical_threshold_pct > draft.warning_threshold_pct {
+                                        draft.warning_threshold_pct = draft.critical_threshold_pct;
+                                    }
+                                    changed = true;
                                 }
-                                changed = true;
                             }
                         },
                     );

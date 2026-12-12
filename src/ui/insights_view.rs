@@ -6,7 +6,7 @@ use crate::models::{LocalUsageReport, ProviderLocalUsage};
 
 use super::{
     format,
-    theme::{Palette, provider_accent},
+    theme::{Palette, provider_accent_for_theme},
     widgets,
 };
 
@@ -202,7 +202,7 @@ pub(crate) fn render_insights(
 }
 
 fn render_provider_insights_card(ui: &mut Ui, palette: Palette, usage: &ProviderLocalUsage) {
-    let accent = provider_accent(usage.provider);
+    let accent = provider_accent_for_theme(usage.provider, palette.is_dark);
     widgets::card_frame(palette).show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.vertical(|ui| {

@@ -54,6 +54,7 @@ impl AppConfig {
                 copilot_custom_limit: account.copilot_custom_limit,
                 refresh_policy: account.refresh_policy,
                 monthly_budget_usd: account.monthly_budget_usd,
+                notifications: account.notifications.clone(),
                 created_at: account.created_at,
                 updated_at: account.updated_at,
             })
@@ -136,6 +137,7 @@ impl AppConfig {
             account.copilot_custom_limit = input.copilot_custom_limit;
             account.refresh_policy = input.refresh_policy;
             account.monthly_budget_usd = input.monthly_budget_usd;
+            account.notifications = input.notifications;
             account.updated_at = now;
             return account.clone();
         }
@@ -161,6 +163,7 @@ impl AppConfig {
             copilot_custom_limit: input.copilot_custom_limit,
             refresh_policy: input.refresh_policy,
             monthly_budget_usd: input.monthly_budget_usd,
+            notifications: input.notifications,
             order_index: None,
             created_at: now,
             updated_at: now,
@@ -344,6 +347,7 @@ pub(crate) fn default_auto_account(
         copilot_custom_limit: None,
         refresh_policy: RefreshPolicy::Inherit,
         monthly_budget_usd: None,
+        notifications: Default::default(),
         order_index: None,
         created_at: now,
         updated_at: now,
