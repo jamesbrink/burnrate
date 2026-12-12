@@ -93,6 +93,7 @@ pub(crate) struct BurnrateApp {
     main_visible: bool,
     hud_open: bool,
     hud_had_focus: bool,
+    hud_window_configured: bool,
     hud_anchor: Option<Pos2>,
     hud_max_height: f32,
     hud_last_height: f32,
@@ -177,6 +178,7 @@ impl BurnrateApp {
             main_visible: !start_hidden,
             hud_open: false,
             hud_had_focus: false,
+            hud_window_configured: false,
             hud_anchor: None,
             hud_max_height: 740.0,
             hud_last_height: 0.0,
@@ -400,12 +402,9 @@ impl BurnrateApp {
         self.hud_max_height = max_h;
         self.hud_last_height = 0.0;
         self.hud_had_focus = false;
+        self.hud_window_configured = false;
         self.hud_open = true;
-        // Only activate the app when the main window is hidden; otherwise activating
-        // pulls a background Dashboard window in front of other apps behind the HUD.
-        if !self.main_visible {
-            tray::activate_app();
-        }
+        tray::set_hud_open_flag(true);
         ctx.request_repaint();
     }
 
@@ -413,6 +412,8 @@ impl BurnrateApp {
         if self.hud_open {
             self.hud_open = false;
             self.hud_had_focus = false;
+            self.hud_window_configured = false;
+            tray::set_hud_open_flag(false);
             self.hud_last_closed_at = Some(Instant::now());
             ctx.request_repaint();
         }
@@ -445,6 +446,7 @@ impl BurnrateApp {
         while let Ok(action) = self.tray_rx.try_recv() {
             match action {
                 TrayAction::ToggleHud { anchor } => self.toggle_hud(ctx, anchor),
+                TrayAction::DismissHud => self.close_hud(ctx),
                 TrayAction::OpenDashboard => {
                     self.close_hud(ctx);
                     self.show_main_window(ctx, None);
@@ -608,6 +610,7 @@ impl BurnrateApp {
             .with_decorations(false)
             .with_transparent(true)
             .with_always_on_top()
+            .with_active(false)
             .with_resizable(false)
             .with_taskbar(false);
         if let Some(pos) = self.hud_anchor {
@@ -655,6 +658,10 @@ impl BurnrateApp {
                 &mut self.hud_expanded_id,
             );
         });
+
+        if !self.hud_window_configured {
+            self.hud_window_configured = tray::configure_macos_hud_window();
+        }
 
         if hud_focused == Some(true) {
             self.hud_had_focus = true;

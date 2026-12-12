@@ -1,7 +1,10 @@
 //! Native system tray (`tray-icon` + `muda`), macOS Dock/Activation policy,
 //! and tray summary aggregation.
 
-use std::sync::mpsc::Sender;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    mpsc::Sender,
+};
 
 use anyhow::{Context, Result};
 use chrono::Utc;
@@ -24,9 +27,16 @@ pub(crate) struct TrayClickAnchor {
     pub icon_bottom_y_px: f64,
 }
 
+static HUD_IS_OPEN: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn set_hud_open_flag(open: bool) {
+    HUD_IS_OPEN.store(open, Ordering::Relaxed);
+}
+
 #[derive(Debug, Clone)]
 pub(crate) enum TrayAction {
     ToggleHud { anchor: Option<TrayClickAnchor> },
+    DismissHud,
     OpenDashboard,
     RefreshFree,
     CheckUpdates,
@@ -35,6 +45,8 @@ pub(crate) enum TrayAction {
 
 pub(crate) struct TrayHandle {
     tray: TrayIcon,
+    #[cfg(target_os = "macos")]
+    _outside_click_monitor: Option<objc2::rc::Retained<objc2::runtime::AnyObject>>,
 }
 
 impl TrayHandle {
@@ -110,6 +122,8 @@ impl TrayHandle {
             })
             .ok();
 
+        let tx_menu = action_tx.clone();
+        let wake_menu = wake.clone();
         std::thread::Builder::new()
             .name("burnrate-tray-menu".to_string())
             .spawn(move || {
@@ -124,14 +138,21 @@ impl TrayHandle {
                         _ => None,
                     };
                     if let Some(action) = action {
-                        let _ = action_tx.send(action);
-                        wake();
+                        let _ = tx_menu.send(action);
+                        wake_menu();
                     }
                 }
             })
             .ok();
 
-        Ok(Self { tray })
+        #[cfg(target_os = "macos")]
+        let outside_click_monitor = install_macos_outside_click_monitor(action_tx, wake);
+
+        Ok(Self {
+            tray,
+            #[cfg(target_os = "macos")]
+            _outside_click_monitor: outside_click_monitor,
+        })
     }
 
     pub(crate) fn update_summary(&self, summary: &TraySummary) {
@@ -340,6 +361,64 @@ pub(crate) fn configure_macos_cmd_q_hides_to_tray() -> bool {
 
 #[cfg(not(target_os = "macos"))]
 pub(crate) fn configure_macos_cmd_q_hides_to_tray() -> bool {
+    true
+}
+
+/// Installs a permission-free AppKit global mouse-down monitor that fires ONLY
+/// for clicks in OTHER apps, dismissing the non-activating Burnrate HUD without
+/// ever stealing focus from the user's active window.
+#[cfg(target_os = "macos")]
+fn install_macos_outside_click_monitor(
+    action_tx: Sender<TrayAction>,
+    wake: std::sync::Arc<dyn Fn() + Send + Sync>,
+) -> Option<objc2::rc::Retained<objc2::runtime::AnyObject>> {
+    use std::ptr::NonNull;
+
+    use block2::RcBlock;
+    use objc2_app_kit::{NSEvent, NSEventMask};
+
+    let mask =
+        NSEventMask::LeftMouseDown | NSEventMask::RightMouseDown | NSEventMask::OtherMouseDown;
+    let block = RcBlock::new(move |_event: NonNull<NSEvent>| {
+        if HUD_IS_OPEN.load(Ordering::Relaxed) {
+            let _ = action_tx.send(TrayAction::DismissHud);
+            wake();
+        }
+    });
+    NSEvent::addGlobalMonitorForEventsMatchingMask_handler(mask, &block)
+}
+
+/// Configures the borderless HUD window on macOS so it floats over all Spaces
+/// and fullscreen apps via `orderFrontRegardless` without activating Burnrate
+/// or defocusing the user's current foreground application.
+#[cfg(target_os = "macos")]
+pub(crate) fn configure_macos_hud_window() -> bool {
+    use objc2::MainThreadMarker;
+    use objc2_app_kit::{NSApplication, NSWindowCollectionBehavior};
+    use objc2_foundation::NSString;
+
+    let Some(mtm) = MainThreadMarker::new() else {
+        return false;
+    };
+    let app = NSApplication::sharedApplication(mtm);
+    let target_title = NSString::from_str("Burnrate HUD");
+    let windows = app.windows();
+    for window in windows.iter() {
+        if window.title().isEqualToString(&target_title) {
+            window.setCollectionBehavior(
+                NSWindowCollectionBehavior::CanJoinAllSpaces
+                    | NSWindowCollectionBehavior::FullScreenAuxiliary
+                    | NSWindowCollectionBehavior::Transient,
+            );
+            window.orderFrontRegardless();
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn configure_macos_hud_window() -> bool {
     true
 }
 

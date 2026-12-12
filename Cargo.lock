@@ -929,6 +929,7 @@ dependencies = [
  "aws-sdk-sts",
  "aws-types",
  "base64",
+ "block2 0.6.2",
  "chrono",
  "claudex",
  "dirs",
