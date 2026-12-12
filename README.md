@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="icons/128x128@2x.png" alt="Burnrate logo" width="84" height="84" />
+</p>
+
 # Burnrate
 
 [![CI](https://github.com/jamesbrink/burnrate/actions/workflows/ci.yml/badge.svg)](https://github.com/jamesbrink/burnrate/actions/workflows/ci.yml)
@@ -38,7 +42,7 @@ Native **egui** desktop and system-tray usage monitor for modern AI coding harne
 - **Zero-Config Auto-Discovery**: automatically discovers installed harnesses and environment API keys across macOS and Linux (`~/.claude`, `~/.codex`, `~/.gemini`, `~/.copilot`, `~/.hermes`, `~/.pi`, `~/.omp`, `~/.local/share/opencode`, `$XDG_CONFIG_HOME`, etc.), with first-run Dashboard launch.
 - **OS Keyring Secret Storage**: stores API keys and manual tokens in the OS keyring by default, with an explicit plaintext fallback.
 - **Keyboard Shortcuts**: `⌘/Ctrl+1–4` switch views, `⌘/Ctrl+N` Add Account, `⌘/Ctrl+F` search Dashboard, `⌘/Ctrl+R` refresh, `⌘/Ctrl+,` Settings, `⌘/Ctrl+W`/`Q` hide to menu bar.
-- **Native GitHub Releases Update Checker**: checks Stable or Nightly releases with inline changelog preview.
+- **Optional GitHub Releases Update Checker**: checks Stable or Nightly releases with inline changelog preview; disable background checks via **Settings → Automatically check for updates on launch** or `BURNRATE_NO_UPDATE_CHECK=1`, or compile out the updater completely with `cargo install burnrate --no-default-features`.
 - **Headless Diagnostics CLI**: `burnrate debug <env|detect|load|snapshot|insights|aws-budget>`.
 
 ## Install & Run

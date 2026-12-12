@@ -113,7 +113,11 @@ pub(crate) fn render_insights(
             format::format_tokens(report.total_month_input_tokens),
             format::format_tokens(report.total_month_output_tokens)
         );
-        let today_sub = format!("{} sessions", report.total_today_sessions);
+        let today_sub = format!(
+            "{} session{}",
+            report.total_today_sessions,
+            if report.total_today_sessions == 1 { "" } else { "s" }
+        );
         let today_str = format::format_usd(report.total_today_cost_usd);
         let week_str = format::format_usd(report.total_week_cost_usd);
         let mtd_str = format::format_usd(report.total_month_cost_usd);

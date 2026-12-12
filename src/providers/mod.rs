@@ -116,20 +116,35 @@ impl ProviderClient {
 
         // Enforce the hard monthly AWS Cost Explorer request cap BEFORE making any AWS API call
         // and pass the exact remaining allowance into `aws::fetch_with_budget` so paginated
-        // responses can never overshoot the displayed maximum.
+        // responses can never overshoot the displayed maximum. Fails closed if usage accounting
+        // cannot be read from SQLite.
         let mut aws_remaining_budget: Option<u32> = None;
         if account.provider == ProviderKind::Aws && settings.aws_monthly_request_cap > 0 {
             let month_key = storage::current_month_key();
-            if let Ok(stats) =
-                store.aws_api_usage_for_month(&month_key, settings.aws_monthly_request_cap)
-            {
-                if stats.cap_reached() {
+            match store.aws_api_usage_for_month(&month_key, settings.aws_monthly_request_cap) {
+                Ok(stats) => {
+                    if stats.cap_reached() {
+                        let msg = format!(
+                            "Monthly AWS Cost Explorer request cap reached ({}/{} requests = ${:.2} in {}). Raise the cap in Settings → Cost Safety to fetch again.",
+                            stats.requests_used,
+                            stats.monthly_cap,
+                            stats.estimated_cost_usd(),
+                            stats.month_key
+                        );
+                        if let Ok(Some(persisted)) = store.load_cached_snapshot(&account.id) {
+                            let mut stale = persisted.snapshot;
+                            stale.status = SnapshotStatus::Stale;
+                            stale.message = Some(msg);
+                            return apply_thresholds(stale, settings);
+                        }
+                        return error_snapshot(account, anyhow!(msg));
+                    }
+                    aws_remaining_budget =
+                        Some(stats.monthly_cap.saturating_sub(stats.requests_used));
+                }
+                Err(err) => {
                     let msg = format!(
-                        "Monthly AWS Cost Explorer request cap reached ({}/{} requests = ${:.2} in {}). Raise the cap in Settings → Cost Safety to fetch again.",
-                        stats.requests_used,
-                        stats.monthly_cap,
-                        stats.estimated_cost_usd(),
-                        stats.month_key
+                        "Blocked billable AWS Cost Explorer fetch because monthly cap accounting is unavailable: {err}"
                     );
                     if let Ok(Some(persisted)) = store.load_cached_snapshot(&account.id) {
                         let mut stale = persisted.snapshot;
@@ -139,7 +154,6 @@ impl ProviderClient {
                     }
                     return error_snapshot(account, anyhow!(msg));
                 }
-                aws_remaining_budget = Some(stats.monthly_cap.saturating_sub(stats.requests_used));
             }
         }
 
@@ -343,6 +357,11 @@ fn apply_thresholds(mut snapshot: UsageSnapshot, settings: &AppSettings) -> Usag
 
     let mut any_recomputed = false;
     for bucket in &mut snapshot.usage_buckets {
+        // Never escalate Day-1 linear extrapolations (`local-projected`) into Warning/Critical.
+        if bucket.id.eq_ignore_ascii_case("local-projected") {
+            bucket.status = SnapshotStatus::Healthy;
+            continue;
+        }
         if let (Some(limit), Some(remaining)) = (bucket.limit, bucket.remaining)
             && limit > 0.0
         {
@@ -358,7 +377,15 @@ fn apply_thresholds(mut snapshot: UsageSnapshot, settings: &AppSettings) -> Usag
         }
     }
     if any_recomputed && !snapshot.usage_buckets.is_empty() {
-        snapshot.status = overall_status(&snapshot.usage_buckets);
+        let scored: Vec<_> = snapshot
+            .usage_buckets
+            .iter()
+            .filter(|b| !b.id.eq_ignore_ascii_case("local-projected"))
+            .cloned()
+            .collect();
+        if !scored.is_empty() {
+            snapshot.status = overall_status(&scored);
+        }
     }
     snapshot
 }

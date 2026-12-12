@@ -210,8 +210,13 @@ pub(crate) fn render_hud_with_height(
                             right = Some(HudAction::OpenDashboard);
                         }
                         let refresh_label = if busy { "…" } else { "Refresh" };
+                        let refresh_tip = if cfg!(target_os = "macos") {
+                            "Refresh free providers (⌘R · AWS stays safe)"
+                        } else {
+                            "Refresh free providers (Ctrl+R · AWS stays safe)"
+                        };
                         if compact_header_btn(ui, palette, refresh_label, !busy)
-                            .on_hover_text("Refresh free providers (⌘R · AWS stays safe)")
+                            .on_hover_text(refresh_tip)
                             .clicked()
                         {
                             right = Some(HudAction::RefreshAllFree);
@@ -778,14 +783,12 @@ fn render_compact_hud_row(
                     Sides::new().shrink_left().show(
                         ui,
                         |ui| {
-                            ui.label(
-                                RichText::new(format!(
-                                    "Updated {}",
-                                    format::format_ago(snapshot.fetched_at)
-                                ))
-                                .size(10.5)
-                                .color(palette.fg_faint),
-                            );
+                            let freshness = if snapshot.status == SnapshotStatus::ManualPending {
+                                "Not fetched yet".to_string()
+                            } else {
+                                format!("Updated {}", format::format_ago(snapshot.fetched_at))
+                            };
+                            ui.label(RichText::new(freshness).size(10.5).color(palette.fg_faint));
                         },
                         |ui| {
                             // RTL right slot: add rightmost button first ->
@@ -941,12 +944,16 @@ fn hud_health_chip(
         .iter()
         .filter(|s| s.status == SnapshotStatus::Stale)
         .count();
+    let pending = snapshots
+        .iter()
+        .filter(|s| s.status == SnapshotStatus::ManualPending)
+        .count();
     let enabled_count = accounts.iter().filter(|a| a.enabled).count();
 
     let (text, fg, bg) = if errors > 0 {
         (format!("{errors} Err"), palette.crit, palette.crit_bg)
     } else if exhausted > 0 {
-        (format!("{exhausted} Full"), palette.crit, palette.crit_bg)
+        (format!("{exhausted} Crit"), palette.crit, palette.crit_bg)
     } else if warnings > 0 {
         (format!("{warnings} Low"), palette.warn, palette.warn_bg)
     } else if stale > 0 {
@@ -956,6 +963,8 @@ fn hud_health_chip(
         (lbl.to_string(), palette.info, palette.info_bg)
     } else if snapshots.is_empty() {
         ("Empty".to_string(), palette.fg_soft, palette.bg_elevated)
+    } else if pending == snapshots.len() {
+        ("Pending".to_string(), palette.info, palette.info_bg)
     } else {
         ("All OK".to_string(), palette.ok, palette.ok_bg)
     };

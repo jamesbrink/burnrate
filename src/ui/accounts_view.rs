@@ -341,6 +341,8 @@ pub(crate) fn render_accounts(
             }
 
             let mut left_open_clicked = false;
+            let mut grip_rect = egui::Rect::NOTHING;
+            let mut right_controls_rect = egui::Rect::NOTHING;
             let card_resp = frame.show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 Sides::new().shrink_left().show(
@@ -354,6 +356,7 @@ pub(crate) fn render_accounts(
                                 is_being_dragged,
                                 ("account_drag_grip", account.id.as_str()),
                             );
+                            grip_rect = grip_resp.rect;
                             if grip_resp.drag_started() {
                                 started_drag_id = Some(account.id.clone());
                             }
@@ -457,16 +460,21 @@ pub(crate) fn render_accounts(
                         // Sides lays out right slot right-to-left, so add rightmost control first
                         // to render visually left-to-right as:
                         // [usage bar / error pill] [✓] [Re-auth] [Edit] [Remove].
-                        ui.horizontal(|ui| {
+                        let right_resp = ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 5.0;
                             if confirm_delete_id.as_deref() == Some(account.id.as_str()) {
                                 // RTL right slot: add rightmost button first -> renders [Keep] [Confirm Remove]
                                 let is_managed_logout = account.config_dir.is_some()
                                     && account.provider.supports_browser_login();
+                                let confirm_lbl = if is_managed_logout {
+                                    "Confirm Sign Out"
+                                } else {
+                                    "Confirm Remove"
+                                };
                                 if ui
                                     .add(
                                         egui::Button::new(
-                                            RichText::new("Confirm Remove")
+                                            RichText::new(confirm_lbl)
                                                 .size(12.0)
                                                 .strong()
                                                 .color(palette.crit),
@@ -488,17 +496,24 @@ pub(crate) fn render_accounts(
                                     *confirm_delete_id = None;
                                 }
                             } else {
-                                if ui
-                                    .add(
-                                        egui::Button::new(
-                                            RichText::new("Remove").size(12.0).color(palette.crit),
-                                        )
-                                        .fill(palette.bg_elevated)
-                                        .stroke(Stroke::new(1.0, palette.border))
-                                        .corner_radius(CornerRadius::same(7)),
+                                let is_managed_logout = account.config_dir.is_some()
+                                    && account.provider.supports_browser_login();
+                                let remove_btn = ui.add(
+                                    egui::Button::new(
+                                        RichText::new("Remove").size(12.0).color(palette.crit),
                                     )
-                                    .clicked()
-                                {
+                                    .fill(palette.bg_elevated)
+                                    .stroke(Stroke::new(1.0, palette.border))
+                                    .corner_radius(CornerRadius::same(7)),
+                                );
+                                let remove_btn = if is_managed_logout {
+                                    remove_btn.on_hover_text(
+                                        "Signs out and removes this isolated account",
+                                    )
+                                } else {
+                                    remove_btn
+                                };
+                                if remove_btn.clicked() {
                                     *confirm_delete_id = Some(account.id.clone());
                                 }
                                 if widgets::subtle_button(ui, palette, "Edit", true).clicked() {
@@ -541,12 +556,23 @@ pub(crate) fn render_accounts(
                                 }
                             }
                         });
+                        right_controls_rect = right_resp.response.rect;
                     },
                 );
             });
             let hovered_now = ui.rect_contains_pointer(card_resp.response.rect);
             ui.ctx()
                 .data_mut(|d| d.insert_temp(row_hover_id, hovered_now));
+            if hovered_now
+                && dragging_from_idx.is_none()
+                && !ui.rect_contains_pointer(grip_rect)
+                && !ui.rect_contains_pointer(right_controls_rect)
+            {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                if ui.input(|i| i.pointer.primary_clicked()) {
+                    left_open_clicked = true;
+                }
+            }
             if left_open_clicked && action.is_none() {
                 action = Some(AccountsAction::OpenDetail(account.id.clone()));
             }
@@ -880,6 +906,7 @@ pub(crate) fn render_account_editor_window(
             );
         });
 
+    let mut body_consumed_enter = false;
     egui::CentralPanel::default()
         .frame(
             Frame::NONE
@@ -890,17 +917,25 @@ pub(crate) fn render_account_editor_window(
             ScrollArea::vertical()
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
-                    if let Some(modal_action) = render_editor_body(ui, palette, state, settings) {
+                    let (modal_action, enter_consumed) =
+                        render_editor_body(ui, palette, state, settings);
+                    body_consumed_enter = enter_consumed;
+                    if let Some(modal_action) = modal_action {
+                        // Opening Settings should preserve the unsaved editor draft!
+                        if !matches!(modal_action, AccountsAction::OpenSettings) {
+                            close_window = true;
+                        }
                         action = Some(modal_action);
-                        close_window = true;
                     }
                 });
         });
 
-    // Support pressing Return to save (when no popup is open and not confirming delete).
+    // Support pressing Return to save (when no popup is open, not confirming delete,
+    // and Enter wasn't consumed by an inline sub-control like adding an AWS category).
     if !save_clicked
         && !cancel_clicked
         && !confirming
+        && !body_consumed_enter
         && !egui::Popup::is_any_open(ui.ctx())
         && ui.input(|i| i.key_pressed(egui::Key::Enter))
     {
@@ -1081,8 +1116,9 @@ pub(super) fn render_editor_body(
     palette: Palette,
     state: &mut AccountEditorState,
     settings: &AppSettings,
-) -> Option<AccountsAction> {
+) -> (Option<AccountsAction>, bool) {
     let mut quick_action = None;
+    let mut enter_consumed = false;
 
     // Show full raw error diagnostics when drilling into an errored account.
     if let Some(raw_err) = &state.last_snapshot_error {
@@ -1166,12 +1202,16 @@ pub(super) fn render_editor_body(
                         }
                     });
                 if state.provider != prev {
-                    state.label = state.provider.display_name().to_string();
-                    if state.provider == ProviderKind::Aws {
-                        state.refresh_policy = RefreshPolicy::ManualOnly;
-                    } else {
-                        state.refresh_policy = RefreshPolicy::Inherit;
+                    if state.label.trim().is_empty() || state.label == prev.display_name() {
+                        state.label = state.provider.display_name().to_string();
                     }
+                    // Never carry over another provider's API key / endpoint into the new provider.
+                    state.secret_input.clear();
+                    state.endpoint_override.clear();
+                    state.reveal_secret = false;
+                    // Inherit resolves safely to Settings' AWS default (ManualOnly) while keeping
+                    // new AWS accounts enrolled in the global AWS schedule.
+                    state.refresh_policy = RefreshPolicy::Inherit;
                     state.notifications.bucket_rules.clear();
                     seed_notification_buckets(
                         &mut state.notifications,
@@ -1383,6 +1423,15 @@ pub(super) fn render_editor_body(
         for (i, cat) in state.aws_categories.iter_mut().enumerate() {
             ui.horizontal(|ui| {
                 ui.checkbox(&mut cat.enabled, &cat.label);
+                if let AwsCostFilter::Dimension { values, .. } = &cat.filter
+                    && !values.is_empty()
+                {
+                    ui.label(
+                        RichText::new(format!("({})", values.join(", ")))
+                            .size(11.0)
+                            .color(palette.fg_faint),
+                    );
+                }
                 if ui.small_button("×").clicked() {
                     remove_idx = Some(i);
                 }
@@ -1392,17 +1441,22 @@ pub(super) fn render_editor_body(
             state.aws_categories.remove(i);
         }
         ui.horizontal(|ui| {
-            ui.add(
+            let lbl_resp = ui.add(
                 egui::TextEdit::singleline(&mut state.new_cat_label)
                     .hint_text("Label (e.g. Bedrock)")
                     .desired_width(130.0),
             );
-            ui.add(
+            let svc_resp = ui.add(
                 egui::TextEdit::singleline(&mut state.new_cat_service)
                     .hint_text("AWS Service (e.g. Amazon Bedrock)")
                     .desired_width(190.0),
             );
-            if ui.small_button("+ Add").clicked()
+            let enter_in_cat = (lbl_resp.lost_focus() || svc_resp.lost_focus())
+                && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            if enter_in_cat {
+                enter_consumed = true;
+            }
+            if (ui.small_button("+ Add").clicked() || enter_in_cat)
                 && !state.new_cat_label.trim().is_empty()
                 && !state.new_cat_service.trim().is_empty()
             {
@@ -1539,7 +1593,7 @@ pub(super) fn render_editor_body(
         ui.add(egui::Label::new(RichText::new(err).color(palette.crit)).wrap());
     }
 
-    quick_action
+    (quick_action, enter_consumed)
 }
 
 /// Seeds `notifications.bucket_rules` with real live buckets from `snapshot` (or
@@ -1589,14 +1643,19 @@ fn seed_notification_buckets(
                 });
             }
         }
-    } else if notifications.bucket_rules.is_empty() {
+    } else {
         for &(key, label) in provider.default_notification_buckets() {
-            notifications.bucket_rules.push(BucketNotificationRule {
-                bucket_key: key.to_string(),
-                label: label.to_string(),
-                enabled: true,
-                threshold_used_pct: fallback_pct,
+            let exists = notifications.bucket_rules.iter().any(|r| {
+                r.bucket_key.eq_ignore_ascii_case(key) || r.label.eq_ignore_ascii_case(label)
             });
+            if !exists {
+                notifications.bucket_rules.push(BucketNotificationRule {
+                    bucket_key: key.to_string(),
+                    label: label.to_string(),
+                    enabled: true,
+                    threshold_used_pct: fallback_pct,
+                });
+            }
         }
     }
 }

@@ -122,7 +122,6 @@ impl NotificationEvaluator {
                         let window_rolled = match (prev.reset_at, bucket.reset_at) {
                             (Some(prev_r), Some(curr_r)) => {
                                 (curr_r - prev_r).num_seconds() > RESET_ROLLOVER_MIN_ADVANCE_SECS
-                                    || prev_r <= wall_now
                             }
                             (Some(prev_r), None) => prev_r <= wall_now,
                             _ => false,
@@ -222,7 +221,8 @@ impl NotificationEvaluator {
     }
 }
 
-/// Computes `0..=100` percentage used for any bounded quota/budget bucket.
+/// Computes `0..=100` percentage used for any bounded quota/budget bucket
+/// (including remaining-balance USD/credit buckets such as Nous Portal).
 pub(crate) fn bucket_used_pct(bucket: &UsageBucketSnapshot) -> Option<f64> {
     if bucket.unit == "%" {
         let used = if bucket.used > 0.0 || bucket.remaining.is_none() {
@@ -233,7 +233,9 @@ pub(crate) fn bucket_used_pct(bucket: &UsageBucketSnapshot) -> Option<f64> {
         return Some(used.clamp(0.0, 100.0));
     }
     let limit = bucket.limit.filter(|l| *l > 0.0)?;
-    let used = if bucket.unit == "credits" {
+    let is_remaining_balance =
+        bucket.unit == "credits" || (bucket.used <= 0.0 && bucket.remaining.is_some());
+    let used = if is_remaining_balance {
         if let Some(rem) = bucket.remaining {
             (limit - rem).max(0.0)
         } else {
@@ -969,5 +971,46 @@ mod tests {
         );
         let general = build_notification_identifier(None);
         assert_eq!(parse_notification_identifier(&general), None);
+    }
+
+    #[test]
+    fn nous_remaining_usd_triggers_alert_and_expired_reset_at_does_not_spam() {
+        let mut eval = NotificationEvaluator::new();
+        let acc = make_account("nous-1", AccountNotificationConfig::default());
+        let settings = AppSettings::default(); // default threshold = 80% used
+        let past_reset = Utc::now() - ChronoDuration::minutes(5);
+        let snap = make_snapshot(
+            "nous-1",
+            vec![UsageBucketSnapshot {
+                id: "subscription-credits".to_string(),
+                label: "Subscription".to_string(),
+                window: None,
+                used: 0.0,
+                limit: Some(100.0),
+                remaining: Some(10.0), // 90% consumed!
+                unit: "USD".to_string(),
+                reset_at: Some(past_reset),
+                status: SnapshotStatus::Warning,
+            }],
+            SnapshotStatus::Warning,
+        );
+
+        let first = eval.evaluate(
+            std::slice::from_ref(&acc),
+            std::slice::from_ref(&snap),
+            &settings,
+        );
+        assert_eq!(
+            first.len(),
+            1,
+            "Nous 90%-consumed USD bucket must fire alert"
+        );
+
+        // Polling again with the exact same expired `reset_at` must NOT re-fire!
+        let second = eval.evaluate(&[acc], &[snap], &settings);
+        assert!(
+            second.is_empty(),
+            "Identical expired reset_at must not spam duplicate alerts"
+        );
     }
 }

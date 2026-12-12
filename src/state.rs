@@ -58,6 +58,7 @@ pub(crate) enum BackendEvent {
         error: String,
     },
     TestNotificationResult(Result<(), String>),
+    #[cfg(feature = "updater")]
     UpdateChecked {
         manual: bool,
         result: Result<Option<crate::models::UpdateInfo>, String>,
@@ -219,7 +220,19 @@ impl AppState {
                     if bucket.id == "aws-mtd" {
                         bucket.limit = new_budget;
                         bucket.remaining = new_budget.map(|b| (b - bucket.used).max(0.0));
+                        if new_budget.is_none() {
+                            bucket.status = crate::models::SnapshotStatus::Healthy;
+                        }
                     }
+                }
+                if new_budget.is_none()
+                    && matches!(
+                        cached.snapshot.status,
+                        crate::models::SnapshotStatus::Warning
+                            | crate::models::SnapshotStatus::Exhausted
+                    )
+                {
+                    cached.snapshot.status = crate::models::SnapshotStatus::Healthy;
                 }
                 let _ = self.config_store.save_cached_snapshot(
                     &account.id,

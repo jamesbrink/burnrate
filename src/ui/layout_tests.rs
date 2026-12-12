@@ -1189,6 +1189,7 @@ fn insights_and_settings_views_have_no_overlaps_or_overflow() {
             &aws_usage,
             &update_state,
             false,
+            false,
             None,
         );
     });
@@ -1220,6 +1221,7 @@ fn insights_and_settings_views_have_no_overlaps_or_overflow() {
         sx("Light"),
         sx("Dark")
     );
+    #[cfg(feature = "updater")]
     assert!(
         sx("Stable") < sx("Nightly"),
         "Settings Update Channel options must read left-to-right: Stable ({:.1}) < Nightly ({:.1})",
@@ -1445,5 +1447,51 @@ fn stale_and_loading_states_never_falsely_report_healthy() {
     assert!(
         hud_loading_txt.contains("Checking") && !hud_loading_txt.contains("All OK"),
         "HUD must show loading state when snapshots are not yet loaded, got:\n{hud_loading_txt}"
+    );
+
+    // 3. Single ManualPending (unfetched AWS) account must NOT report "All Healthy" / "All OK"
+    let mut pending_snap = snapshots[0].clone();
+    pending_snap.status = SnapshotStatus::ManualPending;
+    pending_snap.usage_buckets.clear();
+    let pending_snaps = vec![pending_snap];
+    let hud_pending = render_settled_raw(hud::HUD_WIDTH, 260.0, true, |ui, palette| {
+        let _ = hud::render_hud(
+            ui,
+            palette,
+            None,
+            &one_acc,
+            &pending_snaps,
+            None,
+            None,
+            false,
+            &fetching,
+            &mut expanded,
+        );
+    });
+    let hud_pending_txt = all_visible_text_joined(&hud_pending);
+    assert!(
+        hud_pending_txt.contains("Pending") && !hud_pending_txt.contains("All OK"),
+        "HUD must show 'Pending' instead of 'All OK' for unfetched ManualPending account, got:\n{hud_pending_txt}"
+    );
+    let dash_pending = render_settled(1040.0, 600.0, true, |ui, palette| {
+        let _ = dashboard::render_dashboard(
+            ui,
+            palette,
+            &one_acc,
+            &pending_snaps,
+            &settings,
+            None,
+            &aws_usage,
+            false,
+            &fetching,
+            &mut filter,
+            &mut search,
+            false,
+        );
+    });
+    let dash_pending_txt = all_visible_text_joined(&dash_pending);
+    assert!(
+        dash_pending_txt.contains("Not Fetched") && !dash_pending_txt.contains("All Healthy"),
+        "Dashboard must show 'Not Fetched' instead of 'All Healthy' for unfetched account, got:\n{dash_pending_txt}"
     );
 }

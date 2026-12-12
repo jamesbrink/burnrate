@@ -52,6 +52,7 @@ Under **Settings → Alerts & Desktop Notifications**, configure:
 | Variable                             | Purpose                                                      |
 | ------------------------------------ | ------------------------------------------------------------ |
 | `BURNRATE_CONFIG_DIR`                | Override the config directory.                               |
+| `BURNRATE_NO_UPDATE_CHECK`           | Set to `1` to disable automatic GitHub update checks on launch. |
 | `HERMES_HOME`                        | Selected Hermes home/profile for Nous credential fallback.   |
 | `HERMES_SHARED_AUTH_DIR`             | Directory containing Hermes’s shared `nous_auth.json`.       |
 | `BURNRATE_CLAUDE_BIN` / `CLAUDE_BIN` | Path to the `claude` CLI if it isn't in a standard location. |

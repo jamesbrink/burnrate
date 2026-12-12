@@ -426,6 +426,7 @@ pub enum UpdateChannel {
 }
 
 impl UpdateChannel {
+    #[cfg_attr(not(feature = "updater"), allow(dead_code))]
     pub fn label(self) -> &'static str {
         match self {
             Self::Stable => "Stable",
@@ -477,6 +478,9 @@ pub struct AppSettings {
     /// Global switch for notifying when an account session expires or errors. Default: true.
     #[serde(default = "default_true")]
     pub notify_on_errors: bool,
+    /// Whether to automatically check GitHub Releases for updates on launch. Default: true.
+    #[serde(default = "default_true")]
+    pub auto_check_updates: bool,
     /// What to display next to the menu-bar icon (macOS). Default: StatusBadge.
     #[serde(default)]
     pub menubar_display: MenuBarDisplay,
@@ -500,6 +504,7 @@ impl Default for AppSettings {
             notifications_enabled: true,
             default_notification_threshold_pct: default_notification_threshold_pct(),
             notify_on_errors: true,
+            auto_check_updates: true,
             menubar_display: MenuBarDisplay::default(),
         }
     }

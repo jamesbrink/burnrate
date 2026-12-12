@@ -106,6 +106,9 @@ pub(crate) fn toggle_switch(ui: &mut Ui, palette: Palette, on: &mut bool) -> Res
         *on = !*on;
         resp.mark_changed();
     }
+    resp.widget_info(|| {
+        egui::WidgetInfo::selected(egui::Role::CheckBox, ui.is_enabled(), *on, "Enabled")
+    });
     resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
     let how_on = ui.ctx().animate_bool_responsive(resp.id, *on);
     let bg = if *on {
@@ -120,8 +123,8 @@ pub(crate) fn toggle_switch(ui: &mut Ui, palette: Palette, on: &mut bool) -> Res
         rect,
         radius,
         Stroke::new(
-            1.0,
-            if *on {
+            if resp.has_focus() { 2.0 } else { 1.0 },
+            if resp.has_focus() || *on {
                 palette.accent
             } else {
                 palette.border_strong

@@ -16,6 +16,12 @@ Pure Rust — zero Node.js or WebView toolchain required:
 cargo install burnrate
 ```
 
+To omit the GitHub Releases update checker entirely (for package-manager builds or offline preference):
+
+```sh
+cargo install burnrate --no-default-features
+```
+
 ## With Nix
 
 The repository is a flake exposing the package for `x86_64-linux`,

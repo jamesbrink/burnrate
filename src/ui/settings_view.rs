@@ -3,15 +3,18 @@
 
 use egui::{ComboBox, RichText, ScrollArea, Slider, Ui, containers::Sides};
 
+#[cfg(feature = "updater")]
+use crate::models::UpdateChannel;
 use crate::models::{
     AccountView, AppSettings, AwsApiUsageStats, AwsCostFilter, MenuBarDisplay, ProviderKind,
-    RefreshPolicy, ThemePreference, UpdateChannel, UpdateInfo, format_duration_short,
+    RefreshPolicy, ThemePreference, UpdateInfo, format_duration_short,
 };
 
 use super::{accounts_view::aws_refresh_policy_editor, format, theme::Palette, widgets};
 
 pub(crate) enum SettingsAction {
     SaveSettings(AppSettings),
+    #[cfg(feature = "updater")]
     CheckForUpdates,
     SendTestNotification,
     ToggleOpenAtLogin(bool),
@@ -19,9 +22,12 @@ pub(crate) enum SettingsAction {
 
 #[derive(Debug, Clone, Default)]
 pub(crate) struct UpdateUiState {
+    #[cfg_attr(not(feature = "updater"), allow(dead_code))]
     pub checking: bool,
     pub available: Option<UpdateInfo>,
+    #[cfg_attr(not(feature = "updater"), allow(dead_code))]
     pub up_to_date_note: Option<String>,
+    #[cfg_attr(not(feature = "updater"), allow(dead_code))]
     pub error: Option<String>,
 }
 
@@ -34,9 +40,10 @@ pub(crate) fn render_settings(
     aws_usage: &AwsApiUsageStats,
     update_state: &UpdateUiState,
     open_at_login: bool,
+    sending_test_notif: bool,
     test_notif_feedback: Option<&Result<String, String>>,
-) -> Option<SettingsAction> {
-    let mut action = None;
+) -> Vec<SettingsAction> {
+    let mut actions: Vec<SettingsAction> = Vec::new();
     let mut draft = settings.clone();
     let mut changed = false;
 
@@ -157,7 +164,7 @@ pub(crate) fn render_settings(
                         .checkbox(&mut login_draft, "Open Burnrate automatically at login")
                         .changed()
                     {
-                        action = Some(SettingsAction::ToggleOpenAtLogin(login_draft));
+                        actions.push(SettingsAction::ToggleOpenAtLogin(login_draft));
                     }
 
                     if cfg!(target_os = "macos")
@@ -435,16 +442,21 @@ pub(crate) fn render_settings(
                             );
                         },
                         |ui| {
+                            let test_lbl = if sending_test_notif {
+                                "Sending…"
+                            } else {
+                                "Send Test"
+                            };
                             if widgets::subtle_button(
                                 ui,
                                 palette,
-                                "Send Test",
-                                draft.notifications_enabled,
+                                test_lbl,
+                                draft.notifications_enabled && !sending_test_notif,
                             )
                             .on_hover_text("Send a sample desktop notification right now")
                             .clicked()
                             {
-                                action = Some(SettingsAction::SendTestNotification);
+                                actions.push(SettingsAction::SendTestNotification);
                             }
                         },
                     );
@@ -469,7 +481,9 @@ pub(crate) fn render_settings(
                         changed = true;
                     }
 
-                    if let Some(feedback) = test_notif_feedback {
+                    if draft.notifications_enabled
+                        && let Some(feedback) = test_notif_feedback
+                    {
                         let (msg, col) = match feedback {
                             Ok(ok) => (ok.as_str(), palette.ok),
                             Err(err) => (err.as_str(), palette.crit),
@@ -633,7 +647,8 @@ pub(crate) fn render_settings(
 
             ui.add_space(12.0);
 
-            // 4. Updates
+            // 4. Updates (compiled out when built with `--no-default-features`)
+            #[cfg(feature = "updater")]
             widgets::card_frame(palette).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.vertical(|ui| {
@@ -669,10 +684,32 @@ pub(crate) fn render_settings(
                             )
                             .clicked()
                             {
-                                action = Some(SettingsAction::CheckForUpdates);
+                                actions.push(SettingsAction::CheckForUpdates);
                             }
                         },
                     );
+
+                    if ui
+                        .checkbox(
+                            &mut draft.auto_check_updates,
+                            "Automatically check for updates on launch",
+                        )
+                        .on_hover_text(
+                            "Uncheck to disable background GitHub release checks (or set BURNRATE_NO_UPDATE_CHECK=1). Manual Check for Updates stays available.",
+                        )
+                        .changed()
+                    {
+                        changed = true;
+                    }
+                    if std::env::var_os("BURNRATE_NO_UPDATE_CHECK").is_some() {
+                        ui.label(
+                            RichText::new(
+                                "Automatic checks are currently suppressed by BURNRATE_NO_UPDATE_CHECK.",
+                            )
+                            .size(11.0)
+                            .color(palette.fg_faint),
+                        );
+                    }
 
                     Sides::new().shrink_left().show(
                         ui,
@@ -745,13 +782,15 @@ pub(crate) fn render_settings(
                     }
                 });
             });
+            #[cfg(not(feature = "updater"))]
+            let _ = update_state;
         });
 
     if changed {
-        action = Some(SettingsAction::SaveSettings(draft));
+        actions.insert(0, SettingsAction::SaveSettings(draft));
     }
 
-    action
+    actions
 }
 
 fn total_inherited_aws_requests(accounts: &[AccountView]) -> u32 {
@@ -781,6 +820,7 @@ fn total_inherited_aws_requests(accounts: &[AccountView]) -> u32 {
     total.max(1)
 }
 
+#[cfg(feature = "updater")]
 fn truncate_at_word(text: &str, max_chars: usize) -> String {
     let trimmed = text.trim();
     if trimmed.chars().count() <= max_chars {

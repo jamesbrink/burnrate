@@ -16,6 +16,7 @@ use crate::models::{MenuBarDisplay, SnapshotStatus, TraySummary, UsageSnapshot};
 const MENU_TOGGLE_HUD: &str = "toggle-hud";
 const MENU_OPEN_DASHBOARD: &str = "open-dashboard";
 const MENU_REFRESH: &str = "refresh";
+#[cfg(feature = "updater")]
 const MENU_CHECK_UPDATES: &str = "check-updates";
 const MENU_QUIT: &str = "quit";
 
@@ -35,11 +36,16 @@ pub(crate) fn set_hud_open_flag(open: bool) {
 
 #[derive(Debug, Clone)]
 pub(crate) enum TrayAction {
-    ToggleHud { anchor: Option<TrayClickAnchor> },
+    ToggleHud {
+        anchor: Option<TrayClickAnchor>,
+    },
     DismissHud,
     OpenDashboard,
-    OpenFromNotification { account_id: Option<String> },
+    OpenFromNotification {
+        account_id: Option<String>,
+    },
     RefreshFree,
+    #[cfg(feature = "updater")]
     CheckUpdates,
     Quit,
 }
@@ -59,6 +65,7 @@ impl TrayHandle {
         let open_dashboard =
             MenuItem::with_id(MENU_OPEN_DASHBOARD, "Open Dashboard & Settings", true, None);
         let refresh = MenuItem::with_id(MENU_REFRESH, "Refresh Providers", true, None);
+        #[cfg(feature = "updater")]
         let check_updates = MenuItem::with_id(MENU_CHECK_UPDATES, "Check for Updates…", true, None);
         let separator = PredefinedMenuItem::separator();
         let quit = MenuItem::with_id(MENU_QUIT, "Quit Burnrate", true, None);
@@ -67,6 +74,7 @@ impl TrayHandle {
         menu.append(&toggle_hud)?;
         menu.append(&open_dashboard)?;
         menu.append(&refresh)?;
+        #[cfg(feature = "updater")]
         menu.append(&check_updates)?;
         menu.append(&separator)?;
         menu.append(&quit)?;
@@ -134,6 +142,7 @@ impl TrayHandle {
                         MENU_TOGGLE_HUD => Some(TrayAction::ToggleHud { anchor: None }),
                         MENU_OPEN_DASHBOARD => Some(TrayAction::OpenDashboard),
                         MENU_REFRESH => Some(TrayAction::RefreshFree),
+                        #[cfg(feature = "updater")]
                         MENU_CHECK_UPDATES => Some(TrayAction::CheckUpdates),
                         MENU_QUIT => Some(TrayAction::Quit),
                         _ => None,
@@ -224,6 +233,10 @@ pub(crate) fn summarize_with_display(
         .iter()
         .filter(|s| s.status == SnapshotStatus::Stale)
         .count();
+    let pending_count = snapshots
+        .iter()
+        .filter(|s| s.status == SnapshotStatus::ManualPending)
+        .count();
 
     let status = if error_count > 0 {
         SnapshotStatus::Error
@@ -235,18 +248,45 @@ pub(crate) fn summarize_with_display(
         SnapshotStatus::Stale
     } else if snapshots.is_empty() {
         SnapshotStatus::NotConfigured
+    } else if pending_count == snapshots.len() {
+        SnapshotStatus::ManualPending
     } else {
         SnapshotStatus::Healthy
     };
 
+    let plural = |n: usize, singular: &str, plural: &str| {
+        if n == 1 {
+            format!("{n} {singular}")
+        } else {
+            format!("{n} {plural}")
+        }
+    };
     let label = match status {
         SnapshotStatus::Healthy => "Burnrate: all quotas healthy".to_string(),
-        SnapshotStatus::Warning => format!("Burnrate: {warning_count} low quota"),
-        SnapshotStatus::Exhausted => format!("Burnrate: {exhausted_count} exhausted"),
-        SnapshotStatus::Error => format!("Burnrate: {error_count} auth/refresh error"),
-        SnapshotStatus::Stale => format!("Burnrate: {stale_count} stale reading"),
+        SnapshotStatus::Warning => {
+            format!(
+                "Burnrate: {}",
+                plural(warning_count, "low quota", "low quotas")
+            )
+        }
+        SnapshotStatus::Exhausted => format!("Burnrate: {exhausted_count} critical"),
+        SnapshotStatus::Error => {
+            format!(
+                "Burnrate: {}",
+                plural(error_count, "refresh error", "refresh errors")
+            )
+        }
+        SnapshotStatus::Stale => {
+            format!(
+                "Burnrate: {}",
+                plural(stale_count, "stale reading", "stale readings")
+            )
+        }
         SnapshotStatus::NotConfigured => "Burnrate: no enabled accounts".to_string(),
-        SnapshotStatus::ManualPending => "Burnrate: manual fetch pending".to_string(),
+        SnapshotStatus::ManualPending => format!(
+            "Burnrate: {} awaiting fetch",
+            plural(pending_count, "account", "accounts")
+        ),
     };
 
     let menubar_title = match display {
@@ -266,15 +306,24 @@ pub(crate) fn summarize_with_display(
             if error_count > 0 {
                 Some(format!("!{error_count}"))
             } else {
-                // Find the lowest remaining % across active percentage buckets
+                // Find the lowest remaining % across ALL bounded buckets (skipping local-projected).
                 let worst_rem = snapshots
                     .iter()
+                    .filter(|s| {
+                        !matches!(
+                            s.status,
+                            SnapshotStatus::ManualPending | SnapshotStatus::NotConfigured
+                        )
+                    })
                     .flat_map(|s| s.usage_buckets.iter())
-                    .filter(|b| b.unit == "%")
-                    .filter_map(|b| b.remaining.or_else(|| Some((100.0 - b.used).max(0.0))))
+                    .filter(|b| !b.id.eq_ignore_ascii_case("local-projected"))
+                    .filter_map(|b| {
+                        crate::notifications::bucket_used_pct(b)
+                            .map(|used| (100.0 - used).clamp(0.0, 100.0))
+                    })
                     .fold(f64::INFINITY, f64::min);
                 if worst_rem.is_finite() {
-                    Some(format!("{:.0}%", worst_rem.clamp(0.0, 100.0)))
+                    Some(format!("{:.0}% left", worst_rem.clamp(0.0, 100.0)))
                 } else if critical_count > 0 {
                     Some(format!("!{critical_count}"))
                 } else if warning_count > 0 {
@@ -550,23 +599,25 @@ pub(crate) fn compute_hud_placement(
     let zoom = zoom_factor.max(0.5);
     let hud_width_pt = hud_width * zoom;
 
-    // Prefer the screen matching the tray icon anchor when available, else the mouse screen.
-    let target_screen = anchor
-        .and_then(|a| {
-            screens.iter().find(|screen| {
-                let f = screen.frame();
-                let s = screen.backingScaleFactor().max(1.0);
-                let ax = a.icon_center_x_px / s;
-                ax >= f.origin.x - 8.0 && ax <= f.origin.x + f.size.width + 8.0
-            })
+    // Prefer the screen containing the live mouse cursor (handles vertically stacked
+    // multi-monitor setups cleanly), then the tray icon anchor X/Y, then mainScreen.
+    let target_screen = screens
+        .iter()
+        .find(|screen| {
+            let f = screen.frame();
+            mouse.x >= f.origin.x
+                && mouse.x <= f.origin.x + f.size.width
+                && mouse.y >= f.origin.y
+                && mouse.y <= f.origin.y + f.size.height
         })
         .or_else(|| {
-            screens.iter().find(|screen| {
-                let f = screen.frame();
-                mouse.x >= f.origin.x
-                    && mouse.x <= f.origin.x + f.size.width
-                    && mouse.y >= f.origin.y
-                    && mouse.y <= f.origin.y + f.size.height
+            anchor.and_then(|a| {
+                screens.iter().find(|screen| {
+                    let f = screen.frame();
+                    let s = screen.backingScaleFactor().max(1.0);
+                    let ax = a.icon_center_x_px / s;
+                    ax >= f.origin.x - 8.0 && ax <= f.origin.x + f.size.width + 8.0
+                })
             })
         })
         .or_else(|| NSScreen::mainScreen(mtm))

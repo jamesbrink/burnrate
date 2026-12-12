@@ -20,7 +20,7 @@ use crate::{
     },
 };
 
-const LATEST_SCHEMA_VERSION: i64 = 5;
+const LATEST_SCHEMA_VERSION: i64 = 6;
 
 #[derive(Debug, Clone)]
 pub(crate) struct PersistedSnapshot {
@@ -416,6 +416,18 @@ fn run_migrations(conn: &mut Connection) -> Result<()> {
         )?;
         tx.commit()?;
     }
+    if version < 6 {
+        let tx = conn.transaction()?;
+        tx.execute_batch(
+            r#"
+            ALTER TABLE app_settings ADD COLUMN auto_check_updates INTEGER NOT NULL DEFAULT 1
+                CHECK (auto_check_updates IN (0, 1));
+
+            PRAGMA user_version = 6;
+            "#,
+        )?;
+        tx.commit()?;
+    }
     Ok(())
 }
 
@@ -477,7 +489,8 @@ fn load_settings(conn: &Connection) -> Result<AppSettings> {
                 notifications_enabled,
                 default_notification_threshold_pct,
                 notify_on_errors,
-                menubar_display
+                menubar_display,
+                auto_check_updates
             FROM app_settings
             WHERE id = 1
             "#,
@@ -500,6 +513,7 @@ fn load_settings(conn: &Connection) -> Result<AppSettings> {
                     row.get::<_, f64>(13)?,
                     row.get::<_, i64>(14)?,
                     row.get::<_, String>(15)?,
+                    row.get::<_, i64>(16)?,
                 ))
             },
         )
@@ -522,6 +536,7 @@ fn load_settings(conn: &Connection) -> Result<AppSettings> {
         default_notification_threshold_pct,
         notify_on_errors,
         menubar_display,
+        auto_check_updates,
     )) = row
     else {
         return Ok(AppSettings::default());
@@ -544,6 +559,7 @@ fn load_settings(conn: &Connection) -> Result<AppSettings> {
         notifications_enabled: int_to_bool(notifications_enabled),
         default_notification_threshold_pct: default_notification_threshold_pct.clamp(1.0, 100.0),
         notify_on_errors: int_to_bool(notify_on_errors),
+        auto_check_updates: int_to_bool(auto_check_updates),
         menubar_display: from_wire(&menubar_display).unwrap_or_default(),
     })
 }
@@ -682,9 +698,10 @@ fn save_config_tx(tx: &Transaction<'_>, config: &AppConfig) -> Result<()> {
             notifications_enabled,
             default_notification_threshold_pct,
             notify_on_errors,
-            menubar_display
+            menubar_display,
+            auto_check_updates
         )
-        VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
+        VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
         ON CONFLICT(id) DO UPDATE SET
             hide_from_dock = excluded.hide_from_dock,
             start_in_tray = excluded.start_in_tray,
@@ -701,7 +718,8 @@ fn save_config_tx(tx: &Transaction<'_>, config: &AppConfig) -> Result<()> {
             notifications_enabled = excluded.notifications_enabled,
             default_notification_threshold_pct = excluded.default_notification_threshold_pct,
             notify_on_errors = excluded.notify_on_errors,
-            menubar_display = excluded.menubar_display
+            menubar_display = excluded.menubar_display,
+            auto_check_updates = excluded.auto_check_updates
         "#,
         params![
             bool_to_int(config.settings.hide_from_dock),
@@ -720,6 +738,7 @@ fn save_config_tx(tx: &Transaction<'_>, config: &AppConfig) -> Result<()> {
             config.settings.default_notification_threshold_pct,
             bool_to_int(config.settings.notify_on_errors),
             to_wire(&config.settings.menubar_display)?,
+            bool_to_int(config.settings.auto_check_updates),
         ],
     )?;
 

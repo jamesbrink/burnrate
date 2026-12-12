@@ -14,6 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Claude long-lived token & Codex device auth**: Support for `claude setup-token` (`sk-ant-oat01-...`) and `codex login --device-auth`.
 - **AWS Cost Safety controls**: `Manual Only` safe default, persistent SQLite snapshot cache across restarts (schema v5), hard per-page monthly Cost Explorer request cap (default 60 req/mo = `$0.60`), and live monthly cost estimator for custom schedules (`30m`..`7d`).
 - **Desktop threshold & error notifications**: Global master toggle + per-account, per-quota threshold sliders (`5-hour`, `Weekly`, `Credits`, `Monthly Budget`) with reset-window deduplication; native macOS `UNUserNotificationCenter` with Burnrate app icon and click-to-open account routing, plus Linux `notify-send --icon`.
+- **Optional updater controls (#58)**: Added `auto_check_updates` toggle in Settings, `BURNRATE_NO_UPDATE_CHECK=1` env var, and compile-time `updater` Cargo feature (`--no-default-features` strips all update-checking code).
 - **Live menu-bar readout & desktop polish**: Configurable menu-bar display (`Icon Only`, `Status Badge`, `Worst Quota %`), transparent rounded non-activating HUD popover, dedicated Account Detail & Insights page, drag-and-drop card/row reordering, Open at Login, true Hide Dock icon mode on macOS, Apple HIG dialogs, keyboard shortcuts (`⌘1–4`, `⌘N`, `⌘F`, `⌘R`, `⌘,`), and headless egui layout regression tests.
 
 ## [0.1.17](https://github.com/jamesbrink/burnrate/compare/v0.1.16...v0.1.17) - 2026-09-18

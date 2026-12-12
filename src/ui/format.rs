@@ -176,6 +176,8 @@ pub(crate) fn format_ago(ts: DateTime<Utc>) -> String {
     let secs = Utc::now().signed_duration_since(ts).num_seconds().max(0);
     if secs < 45 {
         "just now".to_string()
+    } else if secs < 60 {
+        "<1m ago".to_string()
     } else if secs < 3_600 {
         format!("{}m ago", secs / 60)
     } else if secs < 86_400 {
@@ -200,7 +202,8 @@ pub(crate) fn display_buckets(snapshot: &UsageSnapshot) -> Vec<&UsageBucketSnaps
 }
 
 /// Pick the most urgent / informative bucket to represent an account on a
-/// single compact row (Exhausted > Error > Warning > lowest remaining %).
+/// single compact row (Exhausted > Error > Warning > lowest remaining ratio;
+/// preserves the first bucket on ties so MTD / primary buckets win over auxiliary ones).
 pub(crate) fn pick_primary_bucket<'a>(
     buckets: &[&'a UsageBucketSnapshot],
 ) -> Option<&'a UsageBucketSnapshot> {
@@ -214,15 +217,35 @@ pub(crate) fn pick_primary_bucket<'a>(
             _ => 0,
         }
     }
-    buckets.iter().copied().max_by(|a, b| {
-        rank(a.status).cmp(&rank(b.status)).then_with(|| {
-            let a_rem = a.remaining.unwrap_or(f64::INFINITY);
-            let b_rem = b.remaining.unwrap_or(f64::INFINITY);
-            b_rem
-                .partial_cmp(&a_rem)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        })
-    })
+    fn rem_ratio(b: &UsageBucketSnapshot) -> f64 {
+        crate::notifications::bucket_used_pct(b)
+            .map(|used| (100.0 - used).clamp(0.0, 100.0))
+            .unwrap_or(f64::INFINITY)
+    }
+    let candidates: Vec<&'a UsageBucketSnapshot> = buckets
+        .iter()
+        .copied()
+        .filter(|b| !b.id.eq_ignore_ascii_case("local-projected"))
+        .collect();
+    let pool = if candidates.is_empty() {
+        buckets
+    } else {
+        &candidates
+    };
+    let mut best: Option<&'a UsageBucketSnapshot> = None;
+    for &b in pool {
+        match best {
+            None => best = Some(b),
+            Some(cur) => {
+                let better = rank(b.status) > rank(cur.status)
+                    || (rank(b.status) == rank(cur.status) && rem_ratio(b) < rem_ratio(cur));
+                if better {
+                    best = Some(b);
+                }
+            }
+        }
+    }
+    best
 }
 
 /// Distill noisy HTTP/JSON/CLI error strings into a clean, concise one-line
@@ -252,9 +275,14 @@ pub(crate) fn concise_error_message(raw: &str) -> String {
     {
         return "Access denied — check credentials or account permissions.".to_string();
     }
-    if lower.contains("429") || lower.contains("too many requests") || lower.contains("rate limit")
+    if lower.contains("429 ")
+        || lower.contains("(429")
+        || lower.contains("http 429")
+        || lower.contains("status 429")
+        || lower.contains("too many requests")
+        || lower.contains("rate limit")
     {
-        return "Rate limited — will retry automatically.".to_string();
+        return "Rate limited — retry shortly.".to_string();
     }
     if lower.contains("timed out") || lower.contains("timeout") {
         return "Request timed out — check network or provider CLI.".to_string();
@@ -316,7 +344,12 @@ pub(crate) fn hud_error_badge(raw: &str) -> String {
     {
         return "Access denied".to_string();
     }
-    if lower.contains("429") || lower.contains("too many requests") || lower.contains("rate limit")
+    if lower.contains("429 ")
+        || lower.contains("(429")
+        || lower.contains("http 429")
+        || lower.contains("status 429")
+        || lower.contains("too many requests")
+        || lower.contains("rate limit")
     {
         return "Rate limited".to_string();
     }
@@ -377,6 +410,21 @@ pub(crate) fn format_compact_bucket_value(bucket: &UsageBucketSnapshot) -> Strin
     }
     if unit.eq_ignore_ascii_case("USD/hr") {
         return format!("${:.2}/hr", bucket.used);
+    }
+    if unit.eq_ignore_ascii_case("credits") {
+        if let Some(rem) = bucket.remaining {
+            return format!("{:.0} cr left", rem);
+        }
+        if let Some(limit) = bucket.limit {
+            return format!("{:.0}/{:.0} cr", bucket.used, limit);
+        }
+        return format!("{:.0} cr", bucket.used);
+    }
+    if bucket.limit.is_none()
+        && bucket.used <= 0.0
+        && let Some(rem) = bucket.remaining
+    {
+        return format!("{:.2} {}", rem, short_unit(unit));
     }
     if let Some(limit) = bucket.limit {
         format!("{:.0}/{:.0} {}", bucket.used, limit, short_unit(unit))
@@ -456,7 +504,7 @@ mod tests {
         );
         assert_eq!(
             concise_error_message("API error 429 Too Many Requests"),
-            "Rate limited — will retry automatically."
+            "Rate limited — retry shortly."
         );
         assert_eq!(
             concise_error_message("Provider returned 500: {\"internal\":\"trace\"}"),

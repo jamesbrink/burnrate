@@ -30,9 +30,9 @@ independent VitePress documentation site).
 - `config.rs` — In-memory `AppConfig`, account ordering (`order_index`),
   `merge_detected`, and isolated managed CLI directories (`<config_dir>/cli/<provider>/<id>`).
 - `storage.rs` — SQLite persistence (`rusqlite =0.39.0`, WAL, foreign keys,
-  `0600` file hardening, schema v5 with seamless migrations from v1–v4 and legacy
+  `0600` file hardening, schema v6 with seamless migrations from v1–v5 and legacy
   `accounts.json`). Stores:
-  - `app_settings` (refresh intervals, theme, menu-bar display mode, thresholds, desktop notification defaults, AWS defaults & monthly cap)
+  - `app_settings` (refresh intervals, theme, menu-bar display mode, auto-update toggle, thresholds, desktop notification defaults, AWS defaults & monthly cap)
   - `accounts` (including per-account `notifications_json`) & `aws_categories`
   - `snapshot_cache` (persisted snapshots so app restarts never re-poll billable AWS Cost Explorer!)
   - `aws_api_usage` (per-month `YYYY-MM` count of billable AWS Cost Explorer API requests)

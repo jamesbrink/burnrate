@@ -12,6 +12,7 @@ mod state;
 mod storage;
 mod tray;
 mod ui;
+#[cfg(feature = "updater")]
 mod updater;
 
 use std::sync::Arc;

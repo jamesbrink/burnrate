@@ -246,10 +246,11 @@ fn derive_service_category(
         .groups
         .iter()
         .filter(|group| {
-            group
-                .keys
-                .first()
-                .is_some_and(|service| wanted.iter().any(|value| service == value))
+            group.keys.first().is_some_and(|service| {
+                wanted
+                    .iter()
+                    .any(|value| service.eq_ignore_ascii_case(value))
+            })
         })
         .map(|group| group.amount)
         .sum();
