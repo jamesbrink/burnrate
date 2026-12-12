@@ -1,5 +1,4 @@
 #!/usr/bin/env sh
 set -eu
 
-npm run build
-cargo build --release
+cargo build --release "$@"
