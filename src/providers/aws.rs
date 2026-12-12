@@ -42,34 +42,95 @@ struct CostGroup {
 }
 
 #[derive(Debug)]
+pub(crate) struct AwsFetchOutcome {
+    pub snapshot: UsageSnapshot,
+    pub billable_requests: u32,
+}
+
+#[derive(Debug)]
 pub(crate) struct AwsFetchError {
     error: anyhow::Error,
-    cost_explorer_attempted: bool,
+    billable_requests: u32,
 }
 
 impl AwsFetchError {
     fn before_cost_explorer(error: anyhow::Error) -> Self {
         Self {
             error,
-            cost_explorer_attempted: false,
+            billable_requests: 0,
         }
     }
 
-    fn after_cost_explorer(error: anyhow::Error) -> Self {
+    fn after_cost_explorer(error: anyhow::Error, billable_requests: u32) -> Self {
         Self {
             error,
-            cost_explorer_attempted: true,
+            billable_requests: billable_requests.max(1),
         }
     }
 
-    pub(crate) fn into_parts(self) -> (anyhow::Error, bool) {
-        (self.error, self.cost_explorer_attempted)
+    pub(crate) fn into_parts(self) -> (anyhow::Error, u32) {
+        (self.error, self.billable_requests)
     }
+}
+
+/// Estimate the minimum number of billable Cost Explorer requests (`$0.01` each)
+/// a single fetch of `account` will issue (1 for the account-wide SERVICE query
+/// plus 1 per enabled non-SERVICE category).
+pub(crate) fn estimate_requests(account: &AccountConfig) -> u32 {
+    let extra: u32 = enabled_categories(account)
+        .iter()
+        .filter(|cat| {
+            if cat.id == "all-aws" {
+                return false;
+            }
+            !matches!(
+                &cat.filter,
+                AwsCostFilter::Dimension { key, values }
+                    if key.eq_ignore_ascii_case("SERVICE")
+                        && values.iter().any(|v| !v.trim().is_empty())
+            )
+        })
+        .count() as u32;
+    1 + extra
+}
+
+/// Discover AWS profile names from `~/.aws/config` and `~/.aws/credentials`
+/// (pure local file read — zero AWS API calls).
+pub(crate) fn discover_aws_profiles() -> Vec<String> {
+    let Some(home) = dirs::home_dir() else {
+        return Vec::new();
+    };
+    let mut profiles = std::collections::BTreeSet::new();
+    for (file, strip_profile_prefix) in [
+        (home.join(".aws/config"), true),
+        (home.join(".aws/credentials"), false),
+    ] {
+        let Ok(contents) = std::fs::read_to_string(&file) else {
+            continue;
+        };
+        for line in contents.lines() {
+            let trimmed = line.trim();
+            if let Some(inner) = trimmed.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+                let name = if strip_profile_prefix {
+                    inner
+                        .trim()
+                        .strip_prefix("profile ")
+                        .unwrap_or(inner.trim())
+                } else {
+                    inner.trim()
+                };
+                if !name.is_empty() && !name.starts_with("sso-session ") {
+                    profiles.insert(name.to_string());
+                }
+            }
+        }
+    }
+    profiles.into_iter().collect()
 }
 
 pub(crate) async fn fetch(
     account: &AccountConfig,
-) -> std::result::Result<UsageSnapshot, AwsFetchError> {
+) -> std::result::Result<AwsFetchOutcome, AwsFetchError> {
     let shared_config = sdk_config(account).await;
     let identity = caller_identity(&shared_config)
         .await
@@ -92,8 +153,9 @@ pub(crate) async fn fetch(
     )
     .await
     .context("AWS Cost Explorer GetCostAndUsage failed for all AWS spend")
-    .map_err(AwsFetchError::after_cost_explorer)?;
+    .map_err(|err| AwsFetchError::after_cost_explorer(err, 1))?;
 
+    let mut requests_made = overall.pages as u32;
     let categories = enabled_categories(account);
     let mut category_results = Vec::new();
     for category in &categories {
@@ -101,22 +163,22 @@ pub(crate) async fn fetch(
             category_results.push((category, result));
             continue;
         }
-        let filter =
-            category_filter_expression(category).map_err(AwsFetchError::after_cost_explorer)?;
+        let filter = category_filter_expression(category)
+            .map_err(|err| AwsFetchError::after_cost_explorer(err, requests_made))?;
         let group_by = group_definition(category.group_by.as_ref());
         let result = query_cost(&client, period.clone(), filter, group_by)
             .await
             .with_context(|| format!("AWS Cost Explorer failed for category '{}'", category.label))
-            .map_err(AwsFetchError::after_cost_explorer)?;
+            .map_err(|err| AwsFetchError::after_cost_explorer(err, requests_made + 1))?;
+        requests_made += result.pages as u32;
         category_results.push((category, result));
     }
 
-    Ok(snapshot_from_costs(
-        account,
-        &identity,
-        overall,
-        &category_results,
-    ))
+    let snapshot = snapshot_from_costs(account, &identity, overall, &category_results);
+    Ok(AwsFetchOutcome {
+        snapshot,
+        billable_requests: requests_made,
+    })
 }
 
 /// Reuse the account-wide SERVICE grouping for category filters whose only
@@ -555,6 +617,8 @@ mod tests {
             }],
             copilot_plan: None,
             copilot_custom_limit: None,
+            refresh_policy: crate::models::RefreshPolicy::Inherit,
+            monthly_budget_usd: None,
             order_index: None,
             created_at: Utc::now(),
             updated_at: Utc::now(),
@@ -863,14 +927,14 @@ mod tests {
 
     #[test]
     fn fetch_errors_record_whether_a_billable_request_was_attempted() {
-        let (error, attempted) =
+        let (error, requests) =
             AwsFetchError::before_cost_explorer(anyhow!("STS failed")).into_parts();
-        assert!(!attempted);
+        assert_eq!(requests, 0);
         assert_eq!(error.to_string(), "STS failed");
 
-        let (error, attempted) =
-            AwsFetchError::after_cost_explorer(anyhow!("Cost Explorer failed")).into_parts();
-        assert!(attempted);
+        let (error, requests) =
+            AwsFetchError::after_cost_explorer(anyhow!("Cost Explorer failed"), 2).into_parts();
+        assert_eq!(requests, 2);
         assert_eq!(error.to_string(), "Cost Explorer failed");
     }
 

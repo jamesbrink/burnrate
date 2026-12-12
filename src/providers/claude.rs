@@ -148,11 +148,33 @@ pub(crate) fn detect() -> Option<AccountConfig> {
     let base = std::env::var("CLAUDE_CONFIG_DIR")
         .map(PathBuf::from)
         .ok()
-        .or_else(|| dirs::home_dir().map(|home| home.join(".claude")))?;
+        .or_else(|| {
+            let home_claude = dirs::home_dir().map(|home| home.join(".claude"));
+            if home_claude.as_ref().is_some_and(|p| p.exists()) {
+                return home_claude;
+            }
+            let xdg_claude = std::env::var("XDG_CONFIG_HOME")
+                .map(PathBuf::from)
+                .ok()
+                .map(|xdg| xdg.join("claude"));
+            if xdg_claude.as_ref().is_some_and(|p| p.exists()) {
+                return xdg_claude;
+            }
+            home_claude
+        })?;
+
+    if env_present("CLAUDE_CODE_OAUTH_TOKEN") && !base.exists() {
+        return Some(default_auto_account(
+            "claude-code-local",
+            ProviderKind::ClaudeCode,
+            "Claude Code",
+            PathBuf::from("env:CLAUDE_CODE_OAUTH_TOKEN"),
+        ));
+    }
 
     #[cfg(target_os = "macos")]
     {
-        if base.exists() || std::env::var("CLAUDE_CODE_OAUTH_TOKEN").is_ok() {
+        if base.exists() || env_present("CLAUDE_CODE_OAUTH_TOKEN") {
             return Some(default_auto_account(
                 "claude-code-local",
                 ProviderKind::ClaudeCode,
@@ -207,11 +229,49 @@ pub(crate) async fn fetch(http: &Client, account: &AccountConfig) -> Result<Usag
 }
 
 async fn fetch_oauth_usage(http: &Client, account: &AccountConfig) -> Result<ClaudeOAuthUsage> {
-    let mut email = None;
-    if should_check_claude_auth(account) {
-        email = ensure_claude_code_auth(account.cli_config_dir()).await?;
+    // 1. Direct manual long-lived setup token (`claude setup-token` / sk-ant-oat01-...)
+    // stored explicitly by the user in Burnrate's keyring or plaintext storage.
+    if let Some(manual_token) = crate::key_store::get_secret(account)? {
+        return fetch_usage_with_bearer(
+            http,
+            account,
+            &manual_token,
+            None,
+            None,
+            account.email.clone(),
+        )
+        .await;
     }
-    let mut loaded = read_credentials(account).await?;
+
+    // 2. Auto-detected or managed CLI credentials (Keychain / `.credentials.json`),
+    // falling back cleanly to `CLAUDE_CODE_OAUTH_TOKEN` if present in the environment.
+    let mut email = None;
+    let loaded = match read_credentials(account).await {
+        Ok(loaded) => {
+            if should_check_claude_auth(account) {
+                email = ensure_claude_code_auth(account.cli_config_dir()).await?;
+            }
+            loaded
+        }
+        Err(cred_err) => {
+            if let Ok(env_token) = std::env::var("CLAUDE_CODE_OAUTH_TOKEN")
+                && !env_token.trim().is_empty()
+            {
+                return fetch_usage_with_bearer(
+                    http,
+                    account,
+                    env_token.trim(),
+                    None,
+                    None,
+                    account.email.clone(),
+                )
+                .await;
+            }
+            return Err(cred_err);
+        }
+    };
+
+    let mut loaded = loaded;
     let now = now_millis();
     validate_oauth_credentials(&loaded.parsed.claude_ai_oauth)?;
     match refresh_decision(account, &loaded.parsed.claude_ai_oauth, now) {
@@ -222,14 +282,6 @@ async fn fetch_oauth_usage(http: &Client, account: &AccountConfig) -> Result<Cla
         RefreshDecision::Refresh => {
             match refresh_oauth_credentials(http, &oauth_token_endpoint()?, &loaded).await {
                 Ok(refreshed) => loaded = refreshed,
-                // The exchange never went through (network error, 4xx/5xx), so
-                // the stored refresh token is untouched. Inside the pre-expiry
-                // margin the current token still works: keep it and let the
-                // next poll retry, so a transient token-endpoint failure (e.g.
-                // a 429) never interrupts usage reporting early. A failure
-                // *after* a successful exchange is never retried away — the
-                // single-use refresh token is consumed, the account is
-                // stranded, and the error must surface.
                 Err(failure)
                     if !failure.token_consumed
                         && loaded.parsed.claude_ai_oauth.expires_at > now => {}
@@ -244,13 +296,32 @@ async fn fetch_oauth_usage(http: &Client, account: &AccountConfig) -> Result<Cla
     }
     let oauth = loaded.parsed.claude_ai_oauth;
 
+    fetch_usage_with_bearer(
+        http,
+        account,
+        &oauth.access_token,
+        oauth.subscription_type,
+        oauth.rate_limit_tier,
+        email.or_else(|| account.email.clone()),
+    )
+    .await
+}
+
+async fn fetch_usage_with_bearer(
+    http: &Client,
+    account: &AccountConfig,
+    bearer_token: &str,
+    subscription_type: Option<String>,
+    rate_limit_tier: Option<String>,
+    email: Option<String>,
+) -> Result<ClaudeOAuthUsage> {
     let resp = http
         .get(endpoint(
             account,
             "BURNRATE_CLAUDE_USAGE_URL",
             DEFAULT_USAGE_ENDPOINT,
         )?)
-        .bearer_auth(&oauth.access_token)
+        .bearer_auth(bearer_token)
         .header("anthropic-beta", ANTHROPIC_BETA)
         .header("Accept", "application/json, text/plain, */*")
         .header("Content-Type", "application/json")
@@ -280,8 +351,8 @@ async fn fetch_oauth_usage(http: &Client, account: &AccountConfig) -> Result<Cla
     let usage = parse_usage_data(&value)?;
 
     Ok(ClaudeOAuthUsage {
-        subscription_type: oauth.subscription_type,
-        rate_limit_tier: oauth.rate_limit_tier,
+        subscription_type,
+        rate_limit_tier,
         usage,
         email,
     })
@@ -1304,6 +1375,8 @@ mod tests {
             aws_categories: Vec::new(),
             copilot_plan: None,
             copilot_custom_limit: None,
+            refresh_policy: crate::models::RefreshPolicy::Inherit,
+            monthly_budget_usd: None,
             order_index: None,
             created_at: Utc::now(),
             updated_at: Utc::now(),

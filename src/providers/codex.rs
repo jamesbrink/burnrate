@@ -72,7 +72,20 @@ pub(crate) fn detect() -> Option<AccountConfig> {
     let base = std::env::var("CODEX_HOME")
         .map(PathBuf::from)
         .ok()
-        .or_else(|| dirs::home_dir().map(|home| home.join(".codex")))?;
+        .or_else(|| {
+            let home_codex = dirs::home_dir().map(|home| home.join(".codex"));
+            if home_codex.as_ref().is_some_and(|p| p.exists()) {
+                return home_codex;
+            }
+            let xdg = std::env::var("XDG_CONFIG_HOME")
+                .map(PathBuf::from)
+                .ok()
+                .map(|d| d.join("codex"));
+            if xdg.as_ref().is_some_and(|p| p.exists()) {
+                return xdg;
+            }
+            home_codex
+        })?;
 
     if !base.exists() {
         return None;
@@ -733,6 +746,8 @@ mod tests {
             aws_categories: Vec::new(),
             copilot_plan: None,
             copilot_custom_limit: None,
+            refresh_policy: crate::models::RefreshPolicy::Inherit,
+            monthly_budget_usd: None,
             order_index: None,
             created_at: Utc::now(),
             updated_at: Utc::now(),
