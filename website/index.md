@@ -5,8 +5,8 @@ hero:
   name: Burnrate
   text: Know your burn before it knows you.
   tagline: >-
-    A menu-bar monitor for Claude Code, Codex, GitHub Copilot, Nous Portal, OpenRouter, Runpod, and AWS —
-    quotas, credits, spend, and subscription limits, all in one glance.
+    A pure-Rust menu-bar monitor for 18 AI coding harnesses, API providers, and cloud billing —
+    Claude Code, Codex, Antigravity, Copilot, Nous, OpenRouter, Runpod, DeepSeek, AWS, and claudex local insights in one glance.
   image:
     src: /screenshots/tray.png
     alt: Burnrate menu-bar popover with live quota meters for each account
@@ -20,36 +20,29 @@ hero:
 
 features:
   - icon: 🔥
-    title: Seven providers, one glance
+    title: 18 providers, one glance
     details:
-      Claude Code, Codex, GitHub Copilot, Nous Portal, OpenRouter, Runpod, and AWS Cost Explorer side by
-      side — remaining quota, credits, spend, and reset timers.
+      Claude Code, Codex, Antigravity, GitHub Copilot, Nous Portal, OpenRouter, Runpod, DeepSeek, Anthropic/OpenAI Admin APIs, AWS Cost Explorer, and 7 local agent harnesses side by side.
   - icon: 👥
-    title: True multi-account
+    title: True multi-account & device auth
     details:
-      Sign in extra Claude Code and Codex accounts from the app via browser
-      OAuth. Each account is isolated in its own CLI config dir and labeled
-      with its email.
-  - icon: 📊
-    title: Real subscription buckets
-    details: The same 5-hour, weekly, and model-specific windows the providers
-      enforce — plus Codex plan rate limits read straight from the app server.
-  - icon: 🔐
-    title: Keyring-first secrets
+      Sign in extra Claude Code, Codex, and Antigravity accounts via browser OAuth, Codex --device-auth, or long-lived claude setup-token. Each account stays isolated in its own CLI dir.
+  - icon: 🔔
+    title: Smart quota & error notifications
     details:
-      API keys live in the OS keyring by default. Plaintext storage only when
-      you explicitly opt in, per account.
+      Per-account, per-quota threshold sliders (5-hour, weekly, credits, budgets) and session-expired alerts with native macOS UNUserNotificationCenter click-to-open and Linux notify-send icons.
+  - icon: 🛡️
+    title: Cost-safe AWS controls
+    details:
+      AWS Cost Explorer defaults to Manual-only, persists snapshots in SQLite across restarts, previews monthly API cost for custom schedules, and enforces a hard per-page monthly request cap.
   - icon: ⚡
-    title: Native and lightweight
+    title: Pure Rust + egui native app
     details:
-      Tauri 2 app with a translucent macOS popover that follows the system
-      appearance, hides from the Dock, and refreshes quietly every five
-      minutes.
-  - icon: 🔄
-    title: Automatic updates
+      Zero WebView, zero Node.js runtime — fast GPU-rendered egui interface with native SF Pro typography, live menu-bar readout, non-activating HUD popover, and Hide Dock icon mode.
+  - icon: 📊
+    title: Cross-harness Local Insights
     details:
-      Signature-verified one-click updates on macOS, with selectable Stable
-      and Nightly channels.
+      Embedded claudex 0.16 indexes all 11 local agent session sources for today, 7-day, month-to-date, and projected API-equivalent burn with interactive 14-day charts.
 ---
 
 <span class="br-kicker">Every quota · One popover</span>

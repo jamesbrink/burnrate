@@ -2,53 +2,39 @@
 
 ## First launch
 
-On first launch Burnrate auto-detects existing **Claude Code** and **Codex**
-accounts from their local CLI config (`~/.claude`, `~/.codex` /
-`CODEX_HOME`). If you already use either CLI, your account shows up with its
-email and usage — nothing to configure.
+On your very first launch, Burnrate opens the **Dashboard** automatically and auto-discovers installed harnesses and credentials across macOS and Linux (`~/.claude`, `~/.codex`, `~/.gemini`, `~/.copilot`, `~/.hermes`, `~/.pi`, `~/.omp`, `~/.local/share/opencode`, and API key environment variables). On subsequent launches it starts silently in the menu bar / system tray (configurable in **Settings**).
 
-The tray icon appears in the menu bar; left-click for the usage popover,
-right-click for Preferences, Refresh, and Quit.
+Left-click the tray icon for the compact **Quick HUD** popover; click any account card (or **Details** in the HUD) to open its full **Account Detail & Insights** page.
 
 ## Adding accounts
 
-Open **Preferences** (tray right-click, or the gear in the popover header)
-and use **Add account**:
+Open **Accounts** (`⌘3` / `Ctrl+3`) and click **+ Add Account** (`⌘N` / `Ctrl+N`), or run **Detect Local**:
 
-- **Sign in with browser** (Claude Code, Codex) — Burnrate shells out to the
-  official `claude` / `codex` CLI, opens your browser, and reads back the
-  resulting email and usage. For Claude Code, copy the authentication code
-  shown in the browser at the end and paste it into the login dialog.
-- **Manual token** (Claude Code, Codex) — paste an existing OAuth token
-  instead of signing in.
-- **API key** (OpenRouter, Runpod) — paste the provider API key.
-- **Hermes-backed** (Nous Portal) — auto-detected from your Hermes login; no
-  sign-in inside Burnrate. See the [Nous Portal page](/providers/nous-portal).
-- **AWS** — pick a credential profile (or leave blank for the default
-  chain). See the [AWS provider page](/providers/aws).
+- **Sign in with browser** (Claude Code, Codex, Antigravity) — launches the official CLI in an isolated per-account config directory and reads back your email and live quota windows.
+- **Device Auth** (Codex) — runs `codex login --device-auth` with one-click code copy for headless or secondary sign-in.
+- **Long-lived token / Manual token** — supports `claude setup-token` (`sk-ant-oat01-...`) and manual OAuth tokens.
+- **API keys** (OpenRouter, Runpod, DeepSeek, Anthropic Admin API, OpenAI Admin API) — stored in the OS keyring by default.
+- **Hermes-backed** (Nous Portal) — auto-detected read-only from Hermes auth files. See [Nous Portal](/providers/nous-portal).
+- **AWS Cost Explorer** — pick from locally discovered `~/.aws` profiles with Manual-only default and live monthly API cost preview. See [AWS](/providers/aws).
 
 ### Multiple accounts
 
-Extra Claude Code and Codex accounts are isolated in their own CLI config
-dirs under `<config-dir>/cli/<provider>/<id>`, so your first auto-detected
-account keeps using the shared terminal session (`~/.claude`, `~/.codex`)
-while additional accounts stay separate. Signing in the same email twice
-refreshes the existing account instead of creating a duplicate.
+Extra Claude Code and Codex accounts are isolated in their own CLI config dirs under `<config-dir>/cli/<provider>/<id>`, so your primary auto-detected account keeps using `~/.claude` / `~/.codex` while secondary accounts remain separate.
 
-### Re-authenticating
+### Re-authenticating & removing
 
-**Sign in again** (in an account's edit panel) re-authenticates that account
-in place. For the auto-detected account this refreshes your real `~/.claude`
-/ `~/.codex` session — it doubles as the fix for a stale or expired default
-login.
+- **Re-auth** (on errored cards, Account Detail, HUD drawers, or Accounts rows) refreshes that account's sign-in in place.
+- **Edit** opens a native dialog window where you can configure refresh schedule, monthly budget, per-quota notification sliders, or **Remove Account** / **Sign Out & Remove**.
 
-### Removing accounts
+## Reordering & keyboard shortcuts
 
-**Sign out** (or removing the account) clears only that managed account —
-running the CLI sign-out and deleting its isolated dir. It never touches
-your system session.
+Drag account cards by their grip handle in **Dashboard** or **Accounts** to reorder them — the order persists across Dashboard, Accounts, and the Quick HUD.
 
-## Reordering
-
-Drag account cards to reorder them — in the tray popover or the Preferences
-list. The order persists and is shared by both windows.
+| Shortcut | Action |
+| --- | --- |
+| `⌘/Ctrl+1` – `4` | Switch between Dashboard, Local Insights, Accounts, Settings |
+| `⌘/Ctrl+N` | Open Add Account dialog |
+| `⌘/Ctrl+F` | Focus Dashboard search |
+| `⌘/Ctrl+R` | Refresh free providers (or Local Insights when on Insights tab) |
+| `⌘/Ctrl+,` | Open Settings |
+| `⌘/Ctrl+W` / `Q` | Hide Dashboard to menu bar / system tray |

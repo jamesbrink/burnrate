@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Pure-Rust egui rewrite (`v0.2.0`)**: Replaced Tauri 2 + React WebView with native `eframe 0.38` + `egui 0.38` + `wgpu`, native OS typography (SF Pro on macOS), WCAG AAA/AA-verified Obsidian Ember Dark & Clean Slate Light themes, and real brand icons for all 18 providers.
+- **11 new providers & local harnesses**: Google Antigravity (`agy`), DeepSeek, Anthropic Admin API, OpenAI Admin API, plus `claudex 0.16` local harness tracking for Gemini CLI, Pi, OMP, OpenCode, Cline, Roo Code, and OpenClaw.
+- **Claude long-lived token & Codex device auth**: Support for `claude setup-token` (`sk-ant-oat01-...`) and `codex login --device-auth`.
+- **AWS Cost Safety controls**: `Manual Only` safe default, persistent SQLite snapshot cache across restarts (schema v5), hard per-page monthly Cost Explorer request cap (default 60 req/mo = `$0.60`), and live monthly cost estimator for custom schedules (`30m`..`7d`).
+- **Desktop threshold & error notifications**: Global master toggle + per-account, per-quota threshold sliders (`5-hour`, `Weekly`, `Credits`, `Monthly Budget`) with reset-window deduplication; native macOS `UNUserNotificationCenter` with Burnrate app icon and click-to-open account routing, plus Linux `notify-send --icon`.
+- **Live menu-bar readout & desktop polish**: Configurable menu-bar display (`Icon Only`, `Status Badge`, `Worst Quota %`), transparent rounded non-activating HUD popover, dedicated Account Detail & Insights page, drag-and-drop card/row reordering, Open at Login, true Hide Dock icon mode on macOS, Apple HIG dialogs, keyboard shortcuts (`⌘1–4`, `⌘N`, `⌘F`, `⌘R`, `⌘,`), and headless egui layout regression tests.
+
 ## [0.1.17](https://github.com/jamesbrink/burnrate/compare/v0.1.16...v0.1.17) - 2026-09-18
 
 ### Added

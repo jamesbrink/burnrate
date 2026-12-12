@@ -1,38 +1,21 @@
 ---
-applyTo: "src-ui/**/*.{ts,tsx}"
+applyTo: "src/ui/**/*.rs"
 ---
 
-# Frontend review
+# Native egui UI review
 
-React 18 + TypeScript, built with Vite, rendered inside Tauri webviews. Review
-changes under `src-ui/` with these priorities.
+Pure-Rust `egui 0.38` + `eframe 0.38` + `wgpu` interface under `src/ui/`. Review changes with these priorities.
 
-## Tauri boundary and mock mode
+## Layout, contrast & ergonomics
 
-- `api.ts` is the only file allowed to call `invoke()` / `listen()`. UI
-  components must go through its exported functions, not Tauri APIs directly.
-- Every `api.ts` function branches on `isTauri`. The non-Tauri branch must keep
-  returning realistic mock data so the UI and Vitest run without the Rust
-  backend. Flag a new IPC call that omits the mock fallback.
-- Event names must match the backend emitters: `burnrate-refresh-requested`,
-  `burnrate-dashboard-updated`, `burnrate-settings-updated`.
+- All views must render with zero overlapping text and zero horizontal overflow across narrow (`460px`–`640px`), standard (`820px`–`1040px`), dark, and light viewports (enforced by `src/ui/layout_tests.rs`).
+- All semantic colors and pills must pass `src/ui/theme.rs::tests::dark_and_light_palettes_meet_wcag_aa_contrast`.
+- Remember that `egui::containers::Sides::new().shrink_left()` lays out its right slot in right-to-left order: add right-slot controls rightmost-first so buttons read naturally left-to-right (e.g., Apple HIG dialog footers: `[Remove]` left, `[Cancel] [Save]` right).
+- Bounded quota progress bars must follow the unified **usage consumed** direction (`0%` empty → `100%` full/exhausted) via `format::bucket_bar_fraction`.
+- Keep concise user-facing error summaries on Dashboard/HUD/Accounts rows (`format::concise_error`), reserving raw technical diagnostics for expanded HUD drawers, Account Detail, and Edit Account.
 
-## Types and structure
+## Async & multi-viewport hygiene
 
-- `types.ts` mirrors the serde wire types in `src/models.rs`: fields are
-  camelCase, string-literal unions use kebab-case (e.g. `"claude-code"`,
-  `"not-configured"`). Flag drift from the Rust models.
-- Keep components focused. New UI sections should become their own component
-  rather than growing `App.tsx`.
-- Prefer strict typing; avoid `any` and non-null assertions on values that can be
-  null per `types.ts` (`quota`, `subscription`, `limit`, `remaining`, `resetAt`).
-- Remember the two-window split: `App.tsx` branches on the `?view=tray` query
-  param to render `TrayPanel` vs. the full Preferences UI.
-
-## Build and tests
-
-- The compiled bundle in `dist/` is committed and CI-enforced. A change to
-  `src-ui/` must be accompanied by a `dist/` rebuild — flag PRs that touch the UI
-  source without it.
-- Add or update Vitest tests for new behavior; UI coverage must stay at or above
-  80% (branches, functions, lines, statements).
+- Never call `runtime.block_on(...)` inside `BurnrateApp::ui` or `logic` — spawn async work on `self.runtime` and send `BackendEvent` back through `event_tx` + `wake_ui()`.
+- Keep `BurnrateApp::clear_color` transparent so borderless rounded viewports (`hud.rs`) never show opaque black backing corners.
+- Keep `HudAction`, `DashboardAction`, `AccountsAction`, `DetailAction`, and `SettingsAction` pure action enums returned by stateless view functions.

@@ -96,7 +96,7 @@ Fixes:
 - Building yourself? Sign it:
   `APPLE_SIGNING_IDENTITY="Developer ID Application: …" ./scripts/package-dmg`
   (run `security find-identity -v -p codesigning` to list identities).
-- Or switch the account to **plaintext** secret storage in Preferences to
+- Or switch the account to **plaintext** secret storage in **Accounts → Edit** to
   skip the keychain entirely.
 
 ## Provider CLI "failed to start" in a `.app` install
@@ -108,6 +108,7 @@ dirs) for `codex` / `claude`; if yours lives elsewhere, point at it:
 ```sh
 BURNRATE_CLAUDE_BIN=/path/to/claude
 BURNRATE_CODEX_BIN=/path/to/codex
+BURNRATE_AGY_BIN=/path/to/agy
 ```
 
 ## Claude Code shows a stale or missing subscription
@@ -142,11 +143,12 @@ The binary ships a hidden debug CLI that exercises the real detection,
 config, and fetch code paths without the GUI:
 
 ```sh
-burnrate debug env       # credential-override env vars + resolved provider CLIs
-burnrate debug detect    # run provider auto-detection (read-only)
-burnrate debug load      # full startup load: detect + merge + orphan GC
-burnrate debug snapshot  # fetch a usage snapshot for every enabled account
-burnrate debug insights  # collect claudex-backed local usage for local providers
+burnrate debug env        # credential-override env vars + resolved provider CLIs
+burnrate debug detect     # run provider auto-detection (read-only)
+burnrate debug load       # full startup load: detect + merge + orphan GC
+burnrate debug snapshot   # fetch scheduled usage snapshots (AWS ManualOnly stays safe)
+burnrate debug insights   # collect claudex-backed local usage for all 11 local harnesses
+burnrate debug aws-budget # report this month's Cost Explorer API call count and cap
 ```
 
 Each subcommand prints JSON, so it's easy to see exactly what the app would

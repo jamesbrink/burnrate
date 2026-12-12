@@ -31,11 +31,13 @@ Native **egui** desktop and system-tray usage monitor for modern AI coding harne
 
 ## Features
 
-- **Pure Rust + egui (`eframe` + `wgpu`)**: fast startup, low RAM footprint, native dark/light Obsidian Ember theme, custom vector quota meters, interactive 14-day sparklines & bar charts.
-- **System Tray + Quick HUD Popover + Full Dashboard**: left-click tray icon toggles a compact floating HUD popover; closing the Dashboard hides to the tray (and optionally hides from the macOS Dock).
-- **Cost-Safe AWS Controls**: configurable per-account refresh policies (`Manual Only` / `5m`..`7d`), global free-provider refresh interval, persistent SQLite snapshot cache, and hard monthly Cost Explorer API request cap.
-- **Zero-Config Auto-Discovery**: automatically finds installed harnesses and environment API keys across macOS and Linux (`~/.claude`, `~/.codex`, `~/.gemini`, `~/.copilot`, `~/.hermes`, `~/.pi`, `~/.omp`, `~/.local/share/opencode`, `$XDG_CONFIG_HOME`, etc.).
+- **Pure Rust + egui (`eframe` + `wgpu`)**: fast startup, native OS typography (SF Pro on macOS), WCAG-verified Obsidian Ember Dark & Clean Slate Light themes, real brand icons for all 18 providers, unified usage-consumed quota meters, and interactive 14-day bar charts.
+- **Menu Bar Live Readout + Transparent Quick HUD + Full Dashboard**: configurable menu-bar indicator (`Icon Only`, `Status Badge`, or `Worst Quota %`); left-click toggles a crisp non-activating HUD popover; clicking any account opens its dedicated **Account Detail & Insights** page; drag-and-drop reordering in both Dashboard and Accounts; optional **Hide Dock icon** (menu-bar only) and **Open at Login**.
+- **Desktop Threshold & Error Notifications**: global master switch plus per-account, per-quota sliders (`5-hour`, `Weekly`, `Credits`, `Monthly Budget`, etc.) and session-expired alerts with reset-window deduplication. Uses native macOS `UNUserNotificationCenter` (Burnrate app icon + click-to-open exact account) and Linux `notify-send --icon`.
+- **Cost-Safe AWS Controls**: Manual-only default, custom per-account schedule picker (`30m`..`7d`) with **live monthly API cost estimator**, persistent SQLite snapshot cache across restarts, and a **hard per-page monthly Cost Explorer request cap** (default 60 req/mo = `$0.60` max).
+- **Zero-Config Auto-Discovery**: automatically discovers installed harnesses and environment API keys across macOS and Linux (`~/.claude`, `~/.codex`, `~/.gemini`, `~/.copilot`, `~/.hermes`, `~/.pi`, `~/.omp`, `~/.local/share/opencode`, `$XDG_CONFIG_HOME`, etc.), with first-run Dashboard launch.
 - **OS Keyring Secret Storage**: stores API keys and manual tokens in the OS keyring by default, with an explicit plaintext fallback.
+- **Keyboard Shortcuts**: `⌘/Ctrl+1–4` switch views, `⌘/Ctrl+N` Add Account, `⌘/Ctrl+F` search Dashboard, `⌘/Ctrl+R` refresh, `⌘/Ctrl+,` Settings, `⌘/Ctrl+W`/`Q` hide to menu bar.
 - **Native GitHub Releases Update Checker**: checks Stable or Nightly releases with inline changelog preview.
 - **Headless Diagnostics CLI**: `burnrate debug <env|detect|load|snapshot|insights|aws-budget>`.
 
@@ -49,10 +51,10 @@ Or run from source:
 
 ```sh
 ./scripts/dev          # build & launch debug dev app + system tray
-./scripts/run-release  # build (signed) & launch optimized release app
+./scripts/run-release  # build signed Burnrate.app (macOS) / release binary & launch
 ./scripts/check        # cargo fmt --check + clippy -D warnings
-./scripts/test         # cargo test
-./scripts/build-app    # cargo build --release (signed on macOS)
+./scripts/test         # cargo test (150 unit + WCAG contrast + headless egui layout tests)
+./scripts/build-app    # cargo build --release (+ signed Burnrate.app on macOS)
 ./scripts/package-dmg  # macOS .app + .dmg bundle
 ```
 

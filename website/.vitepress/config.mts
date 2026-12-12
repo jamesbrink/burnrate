@@ -5,7 +5,7 @@ const SITE_URL = "https://jamesbrink.online/burnrate/";
 export default defineConfig({
   title: "Burnrate",
   description:
-    "Menu-bar usage monitor for Claude Code, Codex, GitHub Copilot, Nous Portal, OpenRouter, Runpod, and AWS — quotas, credits, spend, and subscription limits at a glance.",
+    "Pure-Rust egui menu-bar usage monitor for 18 AI coding harnesses, direct APIs, AWS Cost Explorer, and claudex local session insights.",
   base: "/burnrate/",
   lang: "en-US",
   cleanUrls: true,

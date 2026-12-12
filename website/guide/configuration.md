@@ -26,12 +26,26 @@ every launch. See
 [Troubleshooting](/guide/troubleshooting#keychain-re-prompts-on-every-launch).
 :::
 
-## Refresh cadence
+## Refresh cadence & AWS cost safety
 
-Burnrate refreshes accounts every five minutes in the background and caches
-successful snapshots for five minutes. AWS Cost Explorer snapshots are cached
-for 24 hours instead—even when you click manual refresh—because its data is
-delayed and every paginated API request is billable.
+- **Free providers** refresh on your global interval (configurable in **Settings**, default 5 minutes) and can also be overridden per account (`Manual Only` or custom interval).
+- **AWS Cost Explorer** defaults to **Manual Only** with a persistent SQLite snapshot cache across restarts. Global **Refresh** never polls billable AWS accounts; only an explicit single-account **Fetch ($0.01+)** or an opted-in custom schedule (`30m`..`7d` with live monthly cost preview) does. A hard monthly Cost Explorer API request cap (default `60 req/mo` = `$0.60`) is enforced before every paginated request.
+
+## Alerts & desktop notifications
+
+Under **Settings → Alerts & Desktop Notifications**, configure:
+
+- **Warning / Critical status colors** (in `% used`, default 80% / 95% used).
+- **Global desktop notifications toggle**, default alert threshold (`80% used`), **Send Test** with live OS delivery feedback, and error/session-expired alerts.
+- Per-account and per-quota overrides (`5-hour`, `Weekly`, `Credits`, `Monthly Budget`) live inside each account's **Edit Account** dialog.
+- On macOS `.app` installs, notifications use native `UNUserNotificationCenter` with Burnrate's app icon and open the exact account when clicked. On Linux, notifications use `notify-send --icon`.
+
+## Appearance, menu bar & startup
+
+- **Appearance**: System, Light, or Dark (Obsidian Ember / Clean Slate).
+- **Menu bar indicator**: `Icon Only`, `Status Badge` (`!1` / `⚠2` / `~`), or `Worst Quota` (`71%`).
+- **Open at Login**: creates a macOS LaunchAgent or Linux XDG autostart `.desktop` entry.
+- **Hide Dock icon (macOS)**: keeps Burnrate in menu-bar-only mode (`NSApplicationActivationPolicy::Accessory`) even while the Dashboard is open.
 
 ## Environment variables
 
@@ -42,6 +56,7 @@ delayed and every paginated API request is billable.
 | `HERMES_SHARED_AUTH_DIR`             | Directory containing Hermes’s shared `nous_auth.json`.       |
 | `BURNRATE_CLAUDE_BIN` / `CLAUDE_BIN` | Path to the `claude` CLI if it isn't in a standard location. |
 | `BURNRATE_CODEX_BIN` / `CODEX_BIN`   | Path to the `codex` CLI if it isn't in a standard location.  |
+| `BURNRATE_AGY_BIN` / `AGY_BIN`       | Path to the `agy` (Antigravity) CLI if not on `PATH`.        |
 | `BURNRATE_RUNPOD_REST_URL`           | Override the Runpod REST endpoint (development/proxies).     |
 | `BURNRATE_RUNPOD_GRAPHQL_URL`        | Override the Runpod GraphQL endpoint (development/proxies).  |
 

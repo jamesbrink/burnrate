@@ -5,14 +5,12 @@
 Download the bundle for your platform from
 [GitHub Releases](https://github.com/jamesbrink/burnrate/releases/latest):
 
-- **macOS** — `.dmg` (universal). Release builds are Developer ID-signed and
-  notarized.
-- **Linux** — `.AppImage`, `.deb`, and `.rpm`.
-- **Windows** — `.msi` installer.
+- **macOS** — `.dmg` (`Burnrate.app`). Release builds are Developer ID-signed.
+- **Linux** — standalone native binary (pure-Rust `ksni` tray, no GTK3/WebKitGTK required).
 
 ## From crates.io
 
-The crate ships the prebuilt UI, so a plain install works without Node:
+Pure Rust — zero Node.js or WebView toolchain required:
 
 ```sh
 cargo install burnrate
@@ -27,16 +25,14 @@ The repository is a flake exposing the package for `x86_64-linux`,
 nix run github:jamesbrink/burnrate
 ```
 
-## Automatic updates (macOS)
+## Update checker
 
-Native macOS installs update themselves: a dismissible banner and the tray's
-**Check for Updates…** entry offer a signature-verified one-click **Install &
-Restart**.
+Burnrate includes a built-in GitHub Releases update checker under **Settings → Updates** (and via the tray's **Check for Updates…** menu item), displaying inline release notes and a direct download link for your platform.
 
-Two channels are available under **Preferences → Updates**:
+Two channels are available:
 
 - **Stable** — tagged releases.
-- **Nightly** — a rolling pre-release built from `main` after CI passes.
+- **Nightly** — rolling pre-releases built from `main`.
 
 ::: tip Keychain and code signatures
 On macOS the keychain binds its "Always Allow" grant to the app's code

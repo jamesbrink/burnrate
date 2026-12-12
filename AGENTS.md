@@ -30,26 +30,30 @@ independent VitePress documentation site).
 - `config.rs` — In-memory `AppConfig`, account ordering (`order_index`),
   `merge_detected`, and isolated managed CLI directories (`<config_dir>/cli/<provider>/<id>`).
 - `storage.rs` — SQLite persistence (`rusqlite =0.39.0`, WAL, foreign keys,
-  `0600` file hardening, schema v3 with seamless migrations from v1/v2 and legacy
+  `0600` file hardening, schema v5 with seamless migrations from v1–v4 and legacy
   `accounts.json`). Stores:
-  - `app_settings` (refresh intervals, theme, thresholds, AWS defaults & monthly cap)
-  - `accounts` & `aws_categories`
+  - `app_settings` (refresh intervals, theme, menu-bar display mode, thresholds, desktop notification defaults, AWS defaults & monthly cap)
+  - `accounts` (including per-account `notifications_json`) & `aws_categories`
   - `snapshot_cache` (persisted snapshots so app restarts never re-poll billable AWS Cost Explorer!)
   - `aws_api_usage` (per-month `YYYY-MM` count of billable AWS Cost Explorer API requests)
+- `notifications.rs` — Deduplicating usage-threshold & error desktop notification engine (per-bucket rules, 5% hysteresis, reset-window re-arming, 6h error cooldown, startup cache seeding). Uses native `UNUserNotificationCenter` + click-to-open delegate on macOS `.app` bundles (with `osascript` fallback when unbundled) and `notify-send --icon` on Linux.
+- `autostart.rs` — Cross-platform "Open at Login" helper (macOS `~/Library/LaunchAgents/com.jamesbrink.burnrate.plist` and Linux `~/.config/autostart/burnrate.desktop`).
 - `key_store.rs` — OS keyring secret storage by default, explicit plaintext
   fallback, migration between modes, and an in-process read cache.
 - `state.rs` — `AppState` async controller (zero GUI coupling). Coordinates
   account CRUD, auto-detection, parallel snapshot fan-out, per-account forced
-  fetch, interactive login/device-auth orchestration, and detached `claudex`
-  insights collection.
+  fetch, interactive login/device-auth orchestration, desktop notification
+  evaluation, and detached `claudex` insights collection.
 - `insights.rs` — `claudex 0.16` local usage analytics across all 11 local
   session sources (`Claude`, `Codex`, `Copilot` + `CopilotVscode`, `Gemini`,
   `Pi`, `Omp`, `OpenCode`, `Cline`, `Roo`, `OpenClaw`), producing aggregate KPIs,
   a combined 14-day daily series, per-provider timelines, model distributions,
   and top projects. Local history is strictly provider-level (never per-account).
 - `tray.rs` — Native system tray (`tray-icon 0.28` + `muda 0.22`; uses pure-Rust
-  `ksni` on Linux so no GTK3 dep is needed), macOS Dock/Accessory activation
-  policy switching & unbundled Dock icon setup, and `summarize()`.
+  `ksni` on Linux so no GTK3 dep is needed), live menu-bar status title
+  (`IconOnly`, `StatusBadge`, `WorstQuota`), macOS Dock/Accessory activation
+  policy switching & unbundled Dock icon setup, transparent HUD window config,
+  and `summarize_with_display()`.
 - `updater.rs` — Pure-Rust GitHub Releases update checker (Stable & Nightly
   channels, semver comparison, release notes, platform download link selection).
 - `debug.rs` — Headless diagnostics CLI:
@@ -83,23 +87,39 @@ independent VitePress documentation site).
 
 ### Native egui UI (`src/ui/`)
 
-- `mod.rs` — `BurnrateApp` (`eframe::App` with `logic()` for background/hidden
-  tray & event wakeups and `ui()` for rendering). Manages the main Dashboard
-  window (sidebar navigation, `Cmd/Ctrl+R` refresh, `Cmd/Ctrl+,` settings,
-  close-to-tray) and the separate floating Tray HUD popover viewport.
-- `theme.rs` — Obsidian Ember Dark & Clean Slate Light themes, semantic status
-  palette, and per-provider accent colors.
+- `mod.rs` — `BurnrateApp` (`eframe::App` with transparent `clear_color()`,
+  `logic()` for background/hidden tray & event wakeups, and `ui()` for rendering).
+  Manages the main Dashboard window (sidebar with vector icons & alert badges,
+  `Cmd/Ctrl+1–4`, `Cmd/Ctrl+N`, `Cmd/Ctrl+F`, `Cmd/Ctrl+R`, `Cmd/Ctrl+,`,
+  close-to-tray), the separate borderless transparent Tray HUD popover viewport,
+  and native OS dialog viewports for Add/Edit Account and Interactive Login.
+- `theme.rs` — Obsidian Ember Dark & Clean Slate Light themes, native OS font
+  loading (`SFNS.ttf` on macOS, `Inter`/`DejaVuSans` on Linux), strict WCAG
+  AAA/AA contrast-tested semantic palette, and per-provider accent colors.
+- `provider_icons.rs` — Real embedded 64×64 PNG brand icons for all 18 providers.
 - `widgets.rs` — Custom-painted provider badges, status pills, quota progress
-  bars, inline sparklines, interactive 14-day daily bar charts, and KPI cards.
-- `format.rs` — Pure currency, token, bucket, countdown, and relative-time formatters.
-- `hud.rs` — Compact menu-bar HUD popover.
-- `dashboard.rs` — Main Dashboard with KPI strip, category/status filters, search,
-  and responsive 2-column quota cards with safe per-account AWS Fetch controls.
+  bars, macOS-style pill toggle switches, inline sparklines, interactive 14-day
+  daily bar charts with Y-axis scale/gridlines, and KPI cards.
+- `format.rs` — Pure currency, token, unified usage-consumed progress fractions,
+  bucket value/reset formatters, and concise error distillation.
+- `hud.rs` — Compact 456px transparent menu-bar HUD popover with auto-fit height,
+  expandable account drawers, and amber cost-aware AWS Fetch buttons.
+- `dashboard.rs` — Main Dashboard with conditional KPI strip, category/status
+  filters with counts, search, deterministic row-major 2-column drag-reorderable
+  quota cards, and safe per-account AWS Fetch controls.
+- `account_detail_view.rs` — Dedicated per-account detail & `claudex` insights
+  page with dynamic breadcrumbs, full error diagnostics, and configuration summary.
 - `insights_view.rs` — Cross-harness Local Insights dashboard & daily bar chart.
-- `accounts_view.rs` — Account ordering, enable/disable, Add/Edit modal, AWS
-  profile picker & category editor, and Interactive Login / Device-Auth modal.
-- `settings_view.rs` — Refresh schedules, AWS Cost Safety defaults & monthly cap,
-  Warning/Critical thresholds, appearance/tray behavior, and Updates checker.
+- `accounts_view.rs` — Drag-reorderable accounts list with inline usage bars &
+  error badges, Apple HIG Add/Edit Account dialog (categorized 18-provider picker,
+  AWS cost estimator & category editor, per-quota notification sliders), and
+  Interactive Login / Device-Auth window.
+- `settings_view.rs` — Appearance, Menu Bar Indicator, Open at Login, Hide Dock
+  icon, Refresh & AWS Cost Safety defaults/cap, unified Alerts & Desktop
+  Notifications card with live Send Test delivery feedback, and Updates checker.
+- `layout_tests.rs` — Headless multi-viewport egui geometry regression tests
+  asserting zero text overlap, zero horizontal overflow, disjoint card geometry,
+  HIG button ordering, and truthful stale/loading states.
 
 ## Cross-Cutting Invariants
 
