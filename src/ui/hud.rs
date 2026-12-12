@@ -239,17 +239,39 @@ fn render_hud_card(
                             ui.spacing_mut().item_spacing.y = 0.0;
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = 5.0;
-                                ui.label(
-                                    RichText::new(&snapshot.label)
-                                        .size(13.0)
-                                        .strong()
-                                        .color(palette.fg),
-                                );
+                                let plan_reserve =
+                                    snapshot.subscription.as_ref().map_or(0.0, |sub| {
+                                        ui.painter()
+                                            .layout_no_wrap(
+                                                sub.plan_label.clone(),
+                                                egui::FontId::proportional(10.5),
+                                                palette.accent,
+                                            )
+                                            .size()
+                                            .x
+                                            + 8.0
+                                    });
+                                let label_max_w = (ui.available_width() - plan_reserve).max(36.0);
+                                ui.scope(|ui| {
+                                    ui.set_max_width(label_max_w);
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(&snapshot.label)
+                                                .size(13.0)
+                                                .strong()
+                                                .color(palette.fg),
+                                        )
+                                        .truncate(),
+                                    );
+                                });
                                 if let Some(sub) = &snapshot.subscription {
-                                    ui.label(
-                                        RichText::new(&sub.plan_label)
-                                            .size(10.5)
-                                            .color(palette.accent),
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(&sub.plan_label)
+                                                .size(10.5)
+                                                .color(palette.accent),
+                                        )
+                                        .truncate(),
                                     );
                                 }
                             });
@@ -361,10 +383,37 @@ fn render_hud_card(
                     },
                 );
                 if let Some(msg) = &snapshot.message {
-                    ui.add(
-                        egui::Label::new(RichText::new(msg).size(11.0).color(palette.fg_soft))
-                            .wrap(),
-                    );
+                    Frame::NONE
+                        .fill(if snapshot.status == SnapshotStatus::Error {
+                            palette.crit_bg
+                        } else {
+                            palette.bg_elevated
+                        })
+                        .corner_radius(CornerRadius::same(7))
+                        .inner_margin(Margin::symmetric(8, 6))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.vertical(|ui| {
+                                ui.spacing_mut().item_spacing.y = 4.0;
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(msg).size(11.0).monospace().color(
+                                            if snapshot.status == SnapshotStatus::Error {
+                                                palette.crit
+                                            } else {
+                                                palette.fg_soft
+                                            },
+                                        ),
+                                    )
+                                    .wrap(),
+                                );
+                                if snapshot.status == SnapshotStatus::Error
+                                    && ui.small_button("Copy error").clicked()
+                                {
+                                    ui.ctx().copy_text(msg.clone());
+                                }
+                            });
+                        });
                 }
             } else if let Some(msg) = &snapshot.message
                 && matches!(
@@ -372,8 +421,13 @@ fn render_hud_card(
                     SnapshotStatus::Error | SnapshotStatus::ManualPending | SnapshotStatus::Stale
                 )
             {
-                ui.add(
-                    egui::Label::new(RichText::new(msg).size(11.0).color(
+                let concise = if snapshot.status == SnapshotStatus::Error {
+                    format::concise_error_message(msg)
+                } else {
+                    msg.clone()
+                };
+                let label_resp = ui.add(
+                    egui::Label::new(RichText::new(&concise).size(11.5).color(
                         if snapshot.status == SnapshotStatus::Error {
                             palette.crit
                         } else {
@@ -382,6 +436,9 @@ fn render_hud_card(
                     ))
                     .wrap(),
                 );
+                if snapshot.status == SnapshotStatus::Error && concise != *msg {
+                    label_resp.on_hover_text("Click ▸ to view full error details");
+                }
             }
         });
     });

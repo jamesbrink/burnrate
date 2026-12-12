@@ -54,6 +54,7 @@ pub(crate) struct AccountEditorState {
     pub copilot_custom_str: String,
     pub refresh_policy: RefreshPolicy,
     pub error: Option<String>,
+    pub last_snapshot_error: Option<String>,
     pub aws_profiles_cache: Vec<String>,
 }
 
@@ -77,11 +78,12 @@ impl AccountEditorState {
             copilot_custom_str: String::new(),
             refresh_policy: RefreshPolicy::Inherit,
             error: None,
+            last_snapshot_error: None,
             aws_profiles_cache: aws::discover_aws_profiles(),
         }
     }
 
-    pub(crate) fn from_account(acc: &AccountView) -> Self {
+    pub(crate) fn from_account(acc: &AccountView, last_snapshot_error: Option<String>) -> Self {
         let budget = if acc.provider == ProviderKind::Aws {
             acc.aws_monthly_budget_usd.or(acc.monthly_budget_usd)
         } else {
@@ -111,6 +113,7 @@ impl AccountEditorState {
                 .unwrap_or_default(),
             refresh_policy: acc.refresh_policy,
             error: None,
+            last_snapshot_error,
             aws_profiles_cache: aws::discover_aws_profiles(),
         }
     }
@@ -187,6 +190,7 @@ pub(crate) fn render_accounts(
     ui: &mut Ui,
     palette: Palette,
     accounts: &[AccountView],
+    snapshots: &[crate::models::UsageSnapshot],
     editor: &mut Option<AccountEditorState>,
     confirm_delete_id: &mut Option<String>,
     login_ui: &mut Option<ActiveLoginUi>,
@@ -258,12 +262,27 @@ pub(crate) fn render_accounts(
                                 ui.spacing_mut().item_spacing.y = 2.0;
                                 ui.horizontal(|ui| {
                                     ui.spacing_mut().item_spacing.x = 6.0;
-                                    ui.label(
-                                        RichText::new(&account.label)
-                                            .size(14.0)
-                                            .strong()
-                                            .color(palette.fg),
-                                    );
+                                    let mut badge_reserve = 0.0;
+                                    if account.auto_detected {
+                                        badge_reserve += 36.0;
+                                    }
+                                    if account.provider.is_billable() {
+                                        badge_reserve += 52.0;
+                                    }
+                                    let label_max_w =
+                                        (ui.available_width() - badge_reserve).max(48.0);
+                                    ui.scope(|ui| {
+                                        ui.set_max_width(label_max_w);
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(&account.label)
+                                                    .size(14.0)
+                                                    .strong()
+                                                    .color(palette.fg),
+                                            )
+                                            .truncate(),
+                                        );
+                                    });
                                     if account.auto_detected {
                                         ui.label(
                                             RichText::new("Auto")
@@ -367,7 +386,15 @@ pub(crate) fn render_accounts(
                                     });
                                 }
                                 if widgets::subtle_button(ui, palette, "Edit", true).clicked() {
-                                    *editor = Some(AccountEditorState::from_account(account));
+                                    let snap_err = snapshots
+                                        .iter()
+                                        .find(|s| {
+                                            s.account_id == account.id
+                                                && s.status == crate::models::SnapshotStatus::Error
+                                        })
+                                        .and_then(|s| s.message.clone());
+                                    *editor =
+                                        Some(AccountEditorState::from_account(account, snap_err));
                                 }
                                 if ui
                                     .small_button(RichText::new("Remove").color(palette.crit))
@@ -544,12 +571,53 @@ pub(crate) fn render_accounts(
     action
 }
 
-fn render_editor_body(
+pub(super) fn render_editor_body(
     ui: &mut Ui,
     palette: Palette,
     state: &mut AccountEditorState,
 ) -> Option<AccountsAction> {
     let mut quick_action = None;
+
+    // Show full raw error diagnostics when drilling into an errored account.
+    if let Some(raw_err) = &state.last_snapshot_error {
+        egui::Frame::NONE
+            .fill(palette.crit_bg)
+            .stroke(egui::Stroke::new(1.0, palette.crit))
+            .corner_radius(egui::CornerRadius::same(9))
+            .inner_margin(egui::Margin::same(10))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 5.0;
+                    Sides::new().shrink_left().show(
+                        ui,
+                        |ui| {
+                            ui.label(
+                                RichText::new("Last Error Details")
+                                    .size(12.0)
+                                    .strong()
+                                    .color(palette.crit),
+                            );
+                        },
+                        |ui| {
+                            if ui.small_button("Copy Error").clicked() {
+                                ui.ctx().copy_text(raw_err.clone());
+                            }
+                        },
+                    );
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(raw_err)
+                                .size(11.0)
+                                .monospace()
+                                .color(palette.fg),
+                        )
+                        .wrap(),
+                    );
+                });
+            });
+        ui.add_space(8.0);
+    }
 
     // Provider selector (locked when editing an existing account)
     ui.horizontal(|ui| {

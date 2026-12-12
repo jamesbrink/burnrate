@@ -143,6 +143,74 @@ pub(crate) fn display_buckets(snapshot: &UsageSnapshot) -> Vec<&UsageBucketSnaps
     snapshot.usage_buckets.iter().collect()
 }
 
+/// Distill noisy HTTP/JSON/CLI error strings into a clean, concise one-line
+/// summary for cards and the collapsed HUD. The full raw error remains
+/// accessible when expanding a HUD card or opening Account details.
+pub(crate) fn concise_error_message(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let lower = trimmed.to_ascii_lowercase();
+
+    if lower.contains("invalid_grant")
+        || lower.contains("refresh token expired")
+        || lower.contains("token is expired")
+        || lower.contains("token expired")
+        || lower.contains("401 unauthorized")
+        || lower.contains("rejected the access token")
+        || lower.contains("not signed in")
+    {
+        return "Session expired — sign in again to resume.".to_string();
+    }
+    if lower.contains("monthly aws cost explorer request cap reached") {
+        return "Monthly AWS request cap reached (Settings → Cost Safety).".to_string();
+    }
+    if lower.contains("accessdenied")
+        || lower.contains("403 forbidden")
+        || lower.contains("lack required read-only permissions")
+        || lower.contains("denied access")
+    {
+        return "Access denied — check credentials or account permissions.".to_string();
+    }
+    if lower.contains("429") || lower.contains("too many requests") || lower.contains("rate limit")
+    {
+        return "Rate limited — will retry automatically.".to_string();
+    }
+    if lower.contains("timed out") || lower.contains("timeout") {
+        return "Request timed out — check network or provider CLI.".to_string();
+    }
+    if lower.contains("missing ") && lower.contains("api key")
+        || lower.contains("no credential found")
+        || lower.contains("credentials not found")
+    {
+        return "Credentials missing — configure in Accounts.".to_string();
+    }
+    if lower.contains("failed to launch") || lower.contains("no such file or directory") {
+        return "Provider CLI not found on PATH.".to_string();
+    }
+    if lower.contains("keyring access was denied") {
+        return "Keychain access denied — restart Burnrate to retry.".to_string();
+    }
+    if lower.contains("error sending request")
+        || lower.contains("dns error")
+        || lower.contains("connection refused")
+    {
+        return "Network error — unable to reach provider.".to_string();
+    }
+
+    // Fallback: strip embedded JSON blobs and truncate cleanly.
+    let without_json = match trimmed.find('{') {
+        Some(idx) if idx > 8 => trimmed[..idx].trim().trim_end_matches(':').trim(),
+        _ => trimmed,
+    };
+    let single_line = without_json.lines().next().unwrap_or(without_json).trim();
+    if single_line.chars().count() > 110 {
+        let mut s: String = single_line.chars().take(107).collect();
+        s.push('…');
+        s
+    } else {
+        single_line.to_string()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -152,6 +220,7 @@ mod tests {
     fn formats_tokens_and_usd_cleanly() {
         assert_eq!(format_usd(0.0), "$0.00");
         assert_eq!(format_usd(12.345), "$12.35");
+        assert_eq!(format_usd(145.2), "$145.20");
         assert_eq!(format_usd(1250.4), "$1,250");
         assert_eq!(format_usd(53478.0), "$53,478");
         assert_eq!(format_tokens(950), "950");
@@ -174,5 +243,26 @@ mod tests {
         };
         assert_eq!(format_bucket_value(&pct), "75% left");
         assert!((bucket_bar_fraction(&pct).unwrap() - 0.75).abs() < 0.001);
+    }
+
+    #[test]
+    fn distills_noisy_oauth_and_http_errors_into_clean_summaries() {
+        let raw_claude = r#"Claude Code OAuth token refresh failed: Claude OAuth token refresh error (400 Bad Request): {"error": "invalid_grant", "error_description": "Refresh token expired"}. Run `claude auth login` to refresh Claude Code authentication."#;
+        assert_eq!(
+            concise_error_message(raw_claude),
+            "Session expired — sign in again to resume."
+        );
+        assert_eq!(
+            concise_error_message("Monthly AWS Cost Explorer request cap reached (60/60)"),
+            "Monthly AWS request cap reached (Settings → Cost Safety)."
+        );
+        assert_eq!(
+            concise_error_message("API error 429 Too Many Requests"),
+            "Rate limited — will retry automatically."
+        );
+        assert_eq!(
+            concise_error_message("Provider returned 500: {\"internal\":\"trace\"}"),
+            "Provider returned 500"
+        );
     }
 }

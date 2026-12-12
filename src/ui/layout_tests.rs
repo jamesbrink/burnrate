@@ -1,0 +1,1089 @@
+//! Headless egui geometry & layout regression tests.
+//!
+//! Renders real Burnrate views and widgets across narrow, desktop, dark, and
+//! light viewports using `egui::Context::run_ui` (settled over multiple frames)
+//! and inspects the emitted `epaint::Shape` bounding boxes to guarantee:
+//! - Zero overlapping text elements anywhere on screen
+//! - Zero horizontal overflow past the viewport edge
+//! - Compact, non-stretching `status_pill` widgets inside `Sides`
+//! - Disjoint 2-column / 1-column Dashboard card geometry
+//! - Concise user-facing errors on cards, with full technical details inside
+//!   the expanded HUD card and Account Edit modal.
+
+use std::collections::HashSet;
+
+use chrono::{Duration, Utc};
+use egui::{
+    CornerRadius, Frame, FullOutput, Margin, Pos2, RawInput, Rect, RichText, Shape, Stroke, Vec2,
+    containers::Sides,
+};
+
+use crate::models::{
+    AccountView, AppSettings, AwsApiUsageStats, LocalDailyUsage, LocalModelUsage, LocalProjectCost,
+    LocalUsageReport, ProviderKind, ProviderLocalUsage, RefreshPolicy, SecretStorageMode,
+    SnapshotStatus, SubscriptionPlan, SubscriptionSnapshot, UsageBucketSnapshot, UsageSnapshot,
+};
+
+use super::{
+    accounts_view::{self, AccountEditorState},
+    dashboard::{self, DashboardFilter},
+    hud, insights_view,
+    settings_view::{self, UpdateUiState},
+    theme::{self, Palette},
+    widgets,
+};
+
+const RAW_CLAUDE_OAUTH_ERROR: &str = r#"Claude Code OAuth token refresh failed: Claude OAuth token refresh error (400 Bad Request): {"error": "invalid_grant", "error_description": "Refresh token expired"}. Run `claude auth login` to refresh Claude Code authentication."#;
+
+#[derive(Debug, Clone)]
+struct PaintedText {
+    text: String,
+    rect: Rect,
+    visible_rect: Rect,
+}
+
+/// Runs `draw` across 3 frames in a headless egui context so `Sides`,
+/// `ScrollArea`, and widget sizing caches fully settle, then returns the final
+/// `FullOutput`.
+fn render_settled(
+    width: f32,
+    height: f32,
+    dark: bool,
+    mut draw: impl FnMut(&mut egui::Ui, Palette),
+) -> FullOutput {
+    let ctx = egui::Context::default();
+    let palette = if dark {
+        Palette::dark()
+    } else {
+        Palette::light()
+    };
+    theme::apply_theme(&ctx, palette);
+
+    let mut output = FullOutput::default();
+    for frame_idx in 0..3 {
+        output.textures_delta.clear();
+        let raw_input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(width, height))),
+            time: Some(frame_idx as f64 * 0.016),
+            ..Default::default()
+        };
+        output = ctx.run_ui(raw_input, |ui| {
+            egui::CentralPanel::default()
+                .frame(
+                    Frame::NONE
+                        .fill(palette.bg_root)
+                        .inner_margin(Margin::same(16)),
+                )
+                .show(ui, |ui| {
+                    draw(ui, palette);
+                });
+        });
+    }
+    output.textures_delta.clear();
+    output
+}
+
+/// Variant without outer CentralPanel padding, for exact-sized widgets or the
+/// 380px HUD viewport which draws its own root frame.
+fn render_settled_raw(
+    width: f32,
+    height: f32,
+    dark: bool,
+    mut draw: impl FnMut(&mut egui::Ui, Palette),
+) -> FullOutput {
+    let ctx = egui::Context::default();
+    let palette = if dark {
+        Palette::dark()
+    } else {
+        Palette::light()
+    };
+    theme::apply_theme(&ctx, palette);
+
+    let mut output = FullOutput::default();
+    for frame_idx in 0..3 {
+        output.textures_delta.clear();
+        let raw_input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(width, height))),
+            time: Some(frame_idx as f64 * 0.016),
+            ..Default::default()
+        };
+        output = ctx.run_ui(raw_input, |ui| {
+            egui::CentralPanel::default()
+                .frame(Frame::NONE)
+                .show(ui, |ui| {
+                    draw(ui, palette);
+                });
+        });
+    }
+    output.textures_delta.clear();
+    output
+}
+
+fn collect_shapes_recursive(shape: &Shape, clip_rect: Rect, out: &mut Vec<PaintedText>) {
+    match shape {
+        Shape::Text(text_shape) => {
+            let text = text_shape.galley.text().trim().to_string();
+            if text.is_empty() {
+                return;
+            }
+            let rect = text_shape.visual_bounding_rect();
+            let visible_rect = rect.intersect(clip_rect);
+            if visible_rect.width() > 1.0 && visible_rect.height() > 1.0 {
+                out.push(PaintedText {
+                    text,
+                    rect,
+                    visible_rect,
+                });
+            }
+        }
+        Shape::Vec(children) => {
+            for child in children {
+                collect_shapes_recursive(child, clip_rect, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_visible_text(output: &FullOutput) -> Vec<PaintedText> {
+    let mut texts = Vec::new();
+    for clipped in &output.shapes {
+        collect_shapes_recursive(&clipped.shape, clipped.clip_rect, &mut texts);
+    }
+    texts
+}
+
+/// Asserts that no two visible text elements intersect by more than 2px in both
+/// dimensions (catches `status_pill` header collisions, bucket label/value
+/// overlaps, and broken horizontal layouts).
+fn assert_no_overlapping_text(output: &FullOutput, label: &str) {
+    let texts = collect_visible_text(output);
+    assert!(
+        !texts.is_empty(),
+        "[{label}] expected painted text shapes, found none"
+    );
+
+    let mut violations = Vec::new();
+    for i in 0..texts.len() {
+        for j in (i + 1)..texts.len() {
+            let a = &texts[i];
+            let b = &texts[j];
+            let inter = a.visible_rect.intersect(b.visible_rect);
+            if inter.width() > 2.0 && inter.height() > 2.0 {
+                violations.push(format!(
+                    "  - {:?} ({:?}) overlaps {:?} ({:?}) by {:.1}x{:.1}px",
+                    a.text,
+                    a.visible_rect,
+                    b.text,
+                    b.visible_rect,
+                    inter.width(),
+                    inter.height()
+                ));
+            }
+        }
+    }
+
+    assert!(
+        violations.is_empty(),
+        "[{label}] detected {} overlapping text pair(s):\n{}",
+        violations.len(),
+        violations.join("\n")
+    );
+}
+
+/// Asserts that no visible text overflows past the left or right edge of the
+/// viewport (catches cards or buttons spilling off-screen horizontally).
+fn assert_no_horizontal_overflow(output: &FullOutput, viewport_width: f32, label: &str) {
+    let texts = collect_visible_text(output);
+    let mut overflows = Vec::new();
+    for item in &texts {
+        if item.rect.left() < -2.0 || item.rect.right() > viewport_width + 2.0 {
+            overflows.push(format!(
+                "  - {:?} has x=[{:.1}, {:.1}] outside viewport [0, {:.1}]",
+                item.text,
+                item.rect.left(),
+                item.rect.right(),
+                viewport_width
+            ));
+        }
+    }
+
+    assert!(
+        overflows.is_empty(),
+        "[{label}] detected {} horizontal text overflow(s):\n{}",
+        overflows.len(),
+        overflows.join("\n")
+    );
+}
+
+fn all_visible_text_joined(output: &FullOutput) -> String {
+    collect_visible_text(output)
+        .into_iter()
+        .map(|t| t.text)
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn sample_accounts_and_snapshots() -> (Vec<AccountView>, Vec<UsageSnapshot>) {
+    let now = Utc::now();
+
+    let make_acc =
+        |id: &str, provider: ProviderKind, label: &str, email: Option<&str>| AccountView {
+            id: id.to_string(),
+            provider,
+            label: label.to_string(),
+            enabled: true,
+            auto_detected: true,
+            credential_path: None,
+            endpoint_override: None,
+            secret_storage: SecretStorageMode::Keyring,
+            has_secret: true,
+            email: email.map(str::to_string),
+            config_dir: None,
+            aws_profile: (provider == ProviderKind::Aws).then(|| "prod".to_string()),
+            aws_region: (provider == ProviderKind::Aws).then(|| "us-east-1".to_string()),
+            aws_monthly_budget_usd: (provider == ProviderKind::Aws).then_some(500.0),
+            aws_categories: Vec::new(),
+            copilot_plan: None,
+            copilot_custom_limit: None,
+            refresh_policy: if provider == ProviderKind::Aws {
+                RefreshPolicy::ManualOnly
+            } else {
+                RefreshPolicy::Inherit
+            },
+            monthly_budget_usd: None,
+            created_at: now,
+            updated_at: now,
+        };
+
+    let accounts = vec![
+        make_acc(
+            "codex-1",
+            ProviderKind::Codex,
+            "Codex",
+            Some("brink.james@gmail.com"),
+        ),
+        make_acc(
+            "claude-1",
+            ProviderKind::ClaudeCode,
+            "Claude",
+            Some("brink.james@gmail.com"),
+        ),
+        make_acc(
+            "claude-2",
+            ProviderKind::ClaudeCode,
+            "Claude Secondary",
+            Some("dev.urandom.io@gmail.com"),
+        ),
+        make_acc("openrouter-1", ProviderKind::OpenRouter, "OpenRouter", None),
+        make_acc(
+            "antigravity-1",
+            ProviderKind::Antigravity,
+            "Antigravity",
+            Some("dev.urandom.io@gmail.com"),
+        ),
+        make_acc("runpod-1", ProviderKind::Runpod, "Runpod", None),
+        make_acc("aws-1", ProviderKind::Aws, "AWS Prod", None),
+        make_acc("pi-1", ProviderKind::Pi, "Pi", None),
+    ];
+
+    let snapshots = vec![
+        UsageSnapshot {
+            account_id: "codex-1".to_string(),
+            provider: ProviderKind::Codex,
+            label: "Codex".to_string(),
+            status: SnapshotStatus::Healthy,
+            email: Some("brink.james@gmail.com".to_string()),
+            subscription: Some(SubscriptionSnapshot {
+                plan: SubscriptionPlan::Pro,
+                plan_label: "Pro".to_string(),
+                rate_limit_tier: None,
+                extra_usage_enabled: None,
+                source: "codex".to_string(),
+            }),
+            usage_buckets: vec![UsageBucketSnapshot {
+                id: "weekly".to_string(),
+                label: "Weekly".to_string(),
+                window: Some("weekly".to_string()),
+                used: 29.0,
+                limit: Some(100.0),
+                remaining: Some(71.0),
+                unit: "%".to_string(),
+                reset_at: Some(now + Duration::days(5) + Duration::hours(13)),
+                status: SnapshotStatus::Healthy,
+            }],
+            quota: None,
+            message: None,
+            fetched_at: now - Duration::minutes(2),
+        },
+        UsageSnapshot {
+            account_id: "claude-1".to_string(),
+            provider: ProviderKind::ClaudeCode,
+            label: "Claude".to_string(),
+            status: SnapshotStatus::Error,
+            email: Some("brink.james@gmail.com".to_string()),
+            subscription: None,
+            usage_buckets: vec![],
+            quota: None,
+            message: Some(RAW_CLAUDE_OAUTH_ERROR.to_string()),
+            fetched_at: now,
+        },
+        UsageSnapshot {
+            account_id: "claude-2".to_string(),
+            provider: ProviderKind::ClaudeCode,
+            label: "Claude Secondary".to_string(),
+            status: SnapshotStatus::Error,
+            email: Some("dev.urandom.io@gmail.com".to_string()),
+            subscription: None,
+            usage_buckets: vec![],
+            quota: None,
+            message: Some(RAW_CLAUDE_OAUTH_ERROR.to_string()),
+            fetched_at: now,
+        },
+        UsageSnapshot {
+            account_id: "openrouter-1".to_string(),
+            provider: ProviderKind::OpenRouter,
+            label: "OpenRouter".to_string(),
+            status: SnapshotStatus::Exhausted,
+            email: None,
+            subscription: None,
+            usage_buckets: vec![UsageBucketSnapshot {
+                id: "credits".to_string(),
+                label: "Credits".to_string(),
+                window: None,
+                used: 145.20,
+                limit: Some(145.0),
+                remaining: Some(0.0),
+                unit: "USD".to_string(),
+                reset_at: None,
+                status: SnapshotStatus::Exhausted,
+            }],
+            quota: None,
+            message: None,
+            fetched_at: now - Duration::minutes(2),
+        },
+        UsageSnapshot {
+            account_id: "antigravity-1".to_string(),
+            provider: ProviderKind::Antigravity,
+            label: "Antigravity".to_string(),
+            status: SnapshotStatus::Healthy,
+            email: Some("dev.urandom.io@gmail.com".to_string()),
+            subscription: Some(SubscriptionSnapshot {
+                plan: SubscriptionPlan::Max,
+                plan_label: "Ultra".to_string(),
+                rate_limit_tier: None,
+                extra_usage_enabled: None,
+                source: "agy".to_string(),
+            }),
+            usage_buckets: vec![
+                UsageBucketSnapshot {
+                    id: "flash".to_string(),
+                    label: "Gemini 3 Flash".to_string(),
+                    window: None,
+                    used: 20.0,
+                    limit: Some(100.0),
+                    remaining: Some(80.0),
+                    unit: "%".to_string(),
+                    reset_at: Some(now + Duration::hours(3)),
+                    status: SnapshotStatus::Healthy,
+                },
+                UsageBucketSnapshot {
+                    id: "pro".to_string(),
+                    label: "Gemini 3.1 Pro (High)".to_string(),
+                    window: None,
+                    used: 60.0,
+                    limit: Some(100.0),
+                    remaining: Some(40.0),
+                    unit: "%".to_string(),
+                    reset_at: Some(now + Duration::hours(3)),
+                    status: SnapshotStatus::Warning,
+                },
+            ],
+            quota: None,
+            message: None,
+            fetched_at: now - Duration::minutes(1),
+        },
+        UsageSnapshot {
+            account_id: "runpod-1".to_string(),
+            provider: ProviderKind::Runpod,
+            label: "Runpod".to_string(),
+            status: SnapshotStatus::Healthy,
+            email: None,
+            subscription: None,
+            usage_buckets: vec![
+                UsageBucketSnapshot {
+                    id: "balance".to_string(),
+                    label: "Balance".to_string(),
+                    window: None,
+                    used: 0.0,
+                    limit: None,
+                    remaining: Some(89.88),
+                    unit: "USD".to_string(),
+                    reset_at: None,
+                    status: SnapshotStatus::Healthy,
+                },
+                UsageBucketSnapshot {
+                    id: "burn".to_string(),
+                    label: "Current burn".to_string(),
+                    window: None,
+                    used: 0.0,
+                    limit: None,
+                    remaining: None,
+                    unit: "USD/hr".to_string(),
+                    reset_at: None,
+                    status: SnapshotStatus::Healthy,
+                },
+            ],
+            quota: None,
+            message: None,
+            fetched_at: now - Duration::minutes(1),
+        },
+        UsageSnapshot {
+            account_id: "aws-1".to_string(),
+            provider: ProviderKind::Aws,
+            label: "AWS Prod".to_string(),
+            status: SnapshotStatus::ManualPending,
+            email: None,
+            subscription: None,
+            usage_buckets: vec![],
+            quota: None,
+            message: Some(
+                "AWS Cost Explorer stays manual by default to protect billing.".to_string(),
+            ),
+            fetched_at: now,
+        },
+        UsageSnapshot {
+            account_id: "pi-1".to_string(),
+            provider: ProviderKind::Pi,
+            label: "Pi".to_string(),
+            status: SnapshotStatus::Healthy,
+            email: None,
+            subscription: None,
+            usage_buckets: vec![UsageBucketSnapshot {
+                id: "mtd".to_string(),
+                label: "Month-to-date".to_string(),
+                window: Some("month".to_string()),
+                used: 12.40,
+                limit: Some(100.0),
+                remaining: Some(87.60),
+                unit: "USD".to_string(),
+                reset_at: None,
+                status: SnapshotStatus::Healthy,
+            }],
+            quota: None,
+            message: Some("12 local sessions this month".to_string()),
+            fetched_at: now,
+        },
+    ];
+
+    (accounts, snapshots)
+}
+
+fn sample_local_usage() -> LocalUsageReport {
+    let daily: Vec<LocalDailyUsage> = (0..14)
+        .map(|i| LocalDailyUsage {
+            date: format!("2026-12-{:02}", i + 1),
+            cost_usd: 15.0 + (i as f64) * 4.5,
+            sessions: 2 + (i % 5) as i64,
+        })
+        .collect();
+
+    LocalUsageReport {
+        available: true,
+        message: None,
+        providers: vec![
+            ProviderLocalUsage {
+                provider: ProviderKind::ClaudeCode,
+                today_cost_usd: 25.10,
+                today_sessions: 2,
+                week_cost_usd: 180.0,
+                month_cost_usd: 820.0,
+                projected_month_cost_usd: Some(1_900.0),
+                month_input_tokens: 75_000_000,
+                month_output_tokens: 20_000_000,
+                top_model: Some("claude-opus-4-6".to_string()),
+                model_distribution: vec![LocalModelUsage {
+                    model: "claude-opus-4-6".to_string(),
+                    sessions: 25,
+                    cost_usd: 680.0,
+                }],
+                top_projects: vec![LocalProjectCost {
+                    project: "/Users/jamesbrink/Projects/jamesbrink/burnrate".to_string(),
+                    sessions: 19,
+                    cost_usd: 540.20,
+                }],
+                daily: daily.clone(),
+            },
+            ProviderLocalUsage {
+                provider: ProviderKind::Codex,
+                today_cost_usd: 17.05,
+                today_sessions: 2,
+                week_cost_usd: 132.40,
+                month_cost_usd: 420.80,
+                projected_month_cost_usd: Some(950.0),
+                month_input_tokens: 40_000_000,
+                month_output_tokens: 10_000_000,
+                top_model: Some("gpt-5.4-codex".to_string()),
+                model_distribution: vec![LocalModelUsage {
+                    model: "gpt-5.4-codex".to_string(),
+                    sessions: 28,
+                    cost_usd: 420.80,
+                }],
+                top_projects: vec![LocalProjectCost {
+                    project: "/Users/jamesbrink/Projects/jamesbrink/burnrate".to_string(),
+                    sessions: 14,
+                    cost_usd: 290.0,
+                }],
+                daily: daily.clone(),
+            },
+        ],
+        total_today_cost_usd: 42.15,
+        total_week_cost_usd: 312.40,
+        total_month_cost_usd: 1_240.80,
+        total_projected_month_cost_usd: Some(2_850.0),
+        total_today_sessions: 4,
+        total_month_input_tokens: 115_000_000,
+        total_month_output_tokens: 30_000_000,
+        combined_daily: daily,
+        generated_at: Utc::now(),
+    }
+}
+
+#[test]
+fn status_pill_stays_compact_and_never_overlaps_left_header_in_sides() {
+    let statuses = [
+        SnapshotStatus::Healthy,
+        SnapshotStatus::Warning,
+        SnapshotStatus::Exhausted,
+        SnapshotStatus::Error,
+        SnapshotStatus::ManualPending,
+        SnapshotStatus::Stale,
+    ];
+
+    for width in [320.0, 460.0] {
+        for status in statuses {
+            let mut left_rect = Rect::NOTHING;
+            let mut pill_rect = Rect::NOTHING;
+            let mut container_rect = Rect::NOTHING;
+
+            let output = render_settled_raw(width, 120.0, true, |ui, palette| {
+                widgets::card_frame(palette).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    container_rect = ui.available_rect_before_wrap();
+                    Sides::new().shrink_left().show(
+                        ui,
+                        |ui| {
+                            let resp = ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 10.0;
+                                widgets::provider_badge(ui, ProviderKind::ClaudeCode, false);
+                                ui.vertical(|ui| {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new("Claude Secondary Enterprise Account")
+                                                .size(14.5)
+                                                .strong()
+                                                .color(palette.fg),
+                                        )
+                                        .truncate(),
+                                    );
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(
+                                                "Claude Code · very.long.address@example.com",
+                                            )
+                                            .size(11.5)
+                                            .color(palette.fg_soft),
+                                        )
+                                        .truncate(),
+                                    );
+                                });
+                            });
+                            left_rect = resp.response.rect;
+                        },
+                        |ui| {
+                            let resp = ui.scope(|ui| {
+                                widgets::status_pill(ui, palette, status, false);
+                            });
+                            pill_rect = resp.response.rect;
+                        },
+                    );
+                });
+            });
+
+            let tag = format!("status_pill width={width} status={status:?}");
+            assert!(
+                pill_rect.width() < 120.0,
+                "[{tag}] status_pill unexpectedly stretched to {:.1}px",
+                pill_rect.width()
+            );
+            assert!(
+                left_rect.right() <= pill_rect.left() + 1.0,
+                "[{tag}] left header ({:.1}) overlapped status_pill ({:.1})",
+                left_rect.right(),
+                pill_rect.left()
+            );
+            assert!(
+                pill_rect.right() <= container_rect.right() + 2.0,
+                "[{tag}] status_pill ({:.1}) overflowed container ({:.1})",
+                pill_rect.right(),
+                container_rect.right()
+            );
+            assert_no_overlapping_text(&output, &tag);
+            assert_no_horizontal_overflow(&output, width, &tag);
+        }
+    }
+}
+
+#[test]
+fn quota_bucket_row_never_overlaps_across_all_units() {
+    let now = Utc::now();
+    let buckets = vec![
+        UsageBucketSnapshot {
+            id: "pct".to_string(),
+            label: "Gemini 3.1 Pro (High Reasoning)".to_string(),
+            window: None,
+            used: 29.0,
+            limit: Some(100.0),
+            remaining: Some(71.0),
+            unit: "%".to_string(),
+            reset_at: Some(now + Duration::hours(5)),
+            status: SnapshotStatus::Healthy,
+        },
+        UsageBucketSnapshot {
+            id: "usd".to_string(),
+            label: "Monthly Credits Allowance".to_string(),
+            window: None,
+            used: 145.20,
+            limit: Some(145.0),
+            remaining: Some(0.0),
+            unit: "USD".to_string(),
+            reset_at: None,
+            status: SnapshotStatus::Exhausted,
+        },
+        UsageBucketSnapshot {
+            id: "req".to_string(),
+            label: "Premium Requests".to_string(),
+            window: Some("month".to_string()),
+            used: 240.0,
+            limit: Some(300.0),
+            remaining: Some(60.0),
+            unit: "requests".to_string(),
+            reset_at: Some(now + Duration::days(19)),
+            status: SnapshotStatus::Warning,
+        },
+    ];
+
+    for (width, compact) in [(260.0, true), (420.0, false)] {
+        let output = render_settled_raw(width, 320.0, true, |ui, palette| {
+            widgets::card_frame(palette).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 8.0;
+                    for bucket in &buckets {
+                        widgets::quota_bucket_row(ui, palette, bucket, compact);
+                    }
+                });
+            });
+        });
+
+        let tag = format!("quota_bucket_row width={width} compact={compact}");
+        assert_no_overlapping_text(&output, &tag);
+        assert_no_horizontal_overflow(&output, width, &tag);
+    }
+}
+
+#[test]
+fn dashboard_two_column_and_one_column_have_no_overlaps_or_overflow() {
+    let (accounts, snapshots) = sample_accounts_and_snapshots();
+    let local_usage = sample_local_usage();
+    let aws_usage = AwsApiUsageStats {
+        month_key: "2026-12".to_string(),
+        requests_used: 4,
+        monthly_cap: 60,
+    };
+    let fetching = HashSet::new();
+
+    for (width, dark, tag) in [
+        (1040.0, true, "dashboard-1040-dark"),
+        (1040.0, false, "dashboard-1040-light"),
+        (820.0, true, "dashboard-820-dark"),
+        (640.0, true, "dashboard-640-narrow-dark"),
+    ] {
+        let mut filter = DashboardFilter::All;
+        let mut search = String::new();
+        let output = render_settled(width, 1600.0, dark, |ui, palette| {
+            let _ = dashboard::render_dashboard(
+                ui,
+                palette,
+                &accounts,
+                &snapshots,
+                Some(&local_usage),
+                &aws_usage,
+                false,
+                &fetching,
+                &mut filter,
+                &mut search,
+            );
+        });
+
+        assert_no_overlapping_text(&output, tag);
+        assert_no_horizontal_overflow(&output, width, tag);
+
+        let all_text = all_visible_text_joined(&output);
+        assert!(
+            all_text.contains("Session expired"),
+            "[{tag}] expected concise error text on dashboard card, got:\n{all_text}"
+        );
+        assert!(
+            !all_text.contains("invalid_grant"),
+            "[{tag}] raw OAuth JSON leaked onto dashboard card:\n{all_text}"
+        );
+    }
+}
+
+#[test]
+fn dashboard_card_frames_are_disjoint_in_two_column_layout() {
+    let (accounts, snapshots) = sample_accounts_and_snapshots();
+    let local_usage = sample_local_usage();
+    let aws_usage = AwsApiUsageStats {
+        month_key: "2026-12".to_string(),
+        requests_used: 0,
+        monthly_cap: 60,
+    };
+    let fetching = HashSet::new();
+    let mut filter = DashboardFilter::All;
+    let mut search = String::new();
+
+    let output = render_settled(1040.0, 1600.0, true, |ui, palette| {
+        let _ = dashboard::render_dashboard(
+            ui,
+            palette,
+            &accounts,
+            &snapshots,
+            Some(&local_usage),
+            &aws_usage,
+            false,
+            &fetching,
+            &mut filter,
+            &mut search,
+        );
+    });
+
+    // Collect large rounded card rectangles (width > 350, height > 95) from painted shapes.
+    let mut card_rects = Vec::new();
+    fn collect_cards(shape: &Shape, out: &mut Vec<Rect>) {
+        match shape {
+            Shape::Rect(r)
+                if r.rect.width() > 350.0
+                    && r.rect.width() < 600.0
+                    && r.rect.height() > 95.0
+                    && r.corner_radius == CornerRadius::same(12)
+                    && r.stroke != Stroke::NONE =>
+            {
+                out.push(r.rect);
+            }
+            Shape::Vec(children) => {
+                for c in children {
+                    collect_cards(c, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    for clipped in &output.shapes {
+        collect_cards(&clipped.shape, &mut card_rects);
+    }
+
+    assert!(
+        card_rects.len() >= 6,
+        "expected >= 6 account card frames in 2-column dashboard, found {}",
+        card_rects.len()
+    );
+
+    // Every pair of cards must be strictly disjoint!
+    for i in 0..card_rects.len() {
+        for j in (i + 1)..card_rects.len() {
+            let inter = card_rects[i].intersect(card_rects[j]);
+            assert!(
+                inter.width() <= 1.0 || inter.height() <= 1.0,
+                "dashboard card {i} ({:?}) overlaps card {j} ({:?})",
+                card_rects[i],
+                card_rects[j]
+            );
+        }
+    }
+
+    // Verify we genuinely rendered 2 distinct columns (left x < right x).
+    let left_x = card_rects
+        .iter()
+        .map(|r| r.left())
+        .fold(f32::INFINITY, f32::min);
+    let right_x = card_rects
+        .iter()
+        .map(|r| r.left())
+        .fold(f32::NEG_INFINITY, f32::max);
+    assert!(
+        right_x - left_x > 350.0,
+        "expected 2 distinct columns, found card left edges spanning [{left_x:.1}, {right_x:.1}]"
+    );
+}
+
+#[test]
+fn hud_collapsed_and_expanded_have_no_overlaps_or_overflow() {
+    let (accounts, snapshots) = sample_accounts_and_snapshots();
+    let local_usage = sample_local_usage();
+    let fetching = HashSet::new();
+
+    for dark in [true, false] {
+        // 1. Collapsed HUD: concise errors, zero overlaps, fits within 380px.
+        let mut expanded: Option<String> = None;
+        let collapsed_out = render_settled_raw(380.0, 540.0, dark, |ui, palette| {
+            let _ = hud::render_hud(
+                ui,
+                palette,
+                &accounts,
+                &snapshots,
+                Some(&local_usage),
+                None,
+                false,
+                &fetching,
+                &mut expanded,
+            );
+        });
+        let tag = format!("hud-collapsed-dark={dark}");
+        assert_no_overlapping_text(&collapsed_out, &tag);
+        assert_no_horizontal_overflow(&collapsed_out, 380.0, &tag);
+
+        let collapsed_text = all_visible_text_joined(&collapsed_out);
+        assert!(
+            collapsed_text.contains("Session expired"),
+            "[{tag}] expected concise error on collapsed HUD"
+        );
+        assert!(
+            !collapsed_text.contains("invalid_grant"),
+            "[{tag}] raw OAuth JSON leaked on collapsed HUD"
+        );
+
+        // 2. Expanded HUD on errored Claude card: shows full raw error + Copy error.
+        let mut expanded_err: Option<String> = Some("claude-1".to_string());
+        let expanded_out = render_settled_raw(380.0, 760.0, dark, |ui, palette| {
+            let _ = hud::render_hud(
+                ui,
+                palette,
+                &accounts,
+                &snapshots,
+                Some(&local_usage),
+                None,
+                false,
+                &fetching,
+                &mut expanded_err,
+            );
+        });
+        let tag_exp = format!("hud-expanded-dark={dark}");
+        assert_no_overlapping_text(&expanded_out, &tag_exp);
+        assert_no_horizontal_overflow(&expanded_out, 380.0, &tag_exp);
+
+        let expanded_text = all_visible_text_joined(&expanded_out);
+        assert!(
+            expanded_text.contains("invalid_grant") && expanded_text.contains("Copy error"),
+            "[{tag_exp}] expected full raw error & Copy error button when HUD card is expanded"
+        );
+    }
+}
+
+#[test]
+fn accounts_view_and_editor_modal_have_no_overlaps_and_show_full_error() {
+    let (accounts, snapshots) = sample_accounts_and_snapshots();
+    let mut editor = None;
+    let mut confirm_delete = None;
+    let mut login_ui = None;
+
+    let list_out = render_settled(1040.0, 900.0, true, |ui, palette| {
+        let _ = accounts_view::render_accounts(
+            ui,
+            palette,
+            &accounts,
+            &snapshots,
+            &mut editor,
+            &mut confirm_delete,
+            &mut login_ui,
+            false,
+        );
+    });
+    assert_no_overlapping_text(&list_out, "accounts-list");
+    assert_no_horizontal_overflow(&list_out, 1040.0, "accounts-list");
+
+    // Edit modal body for errored Claude account must display full error details cleanly.
+    let mut state =
+        AccountEditorState::from_account(&accounts[1], Some(RAW_CLAUDE_OAUTH_ERROR.to_string()));
+    let editor_out = render_settled(500.0, 680.0, true, |ui, palette| {
+        let _ = accounts_view::render_editor_body(ui, palette, &mut state);
+    });
+    assert_no_overlapping_text(&editor_out, "account-editor-with-error");
+    assert_no_horizontal_overflow(&editor_out, 500.0, "account-editor-with-error");
+
+    let editor_text = all_visible_text_joined(&editor_out);
+    assert!(
+        editor_text.contains("Last Error Details") && editor_text.contains("invalid_grant"),
+        "expected full error details inside Account Edit modal, got:\n{editor_text}"
+    );
+}
+
+#[test]
+fn insights_and_settings_views_have_no_overlaps_or_overflow() {
+    let local_usage = sample_local_usage();
+    let insights_out = render_settled(1040.0, 1200.0, true, |ui, palette| {
+        let _ = insights_view::render_insights(ui, palette, true, Some(&local_usage), false);
+    });
+    assert_no_overlapping_text(&insights_out, "insights-view");
+    assert_no_horizontal_overflow(&insights_out, 1040.0, "insights-view");
+
+    let settings = AppSettings::default();
+    let aws_usage = AwsApiUsageStats {
+        month_key: "2026-12".to_string(),
+        requests_used: 3,
+        monthly_cap: 60,
+    };
+    let update_state = UpdateUiState::default();
+    let settings_out = render_settled(1040.0, 1200.0, true, |ui, palette| {
+        let _ = settings_view::render_settings(ui, palette, &settings, &aws_usage, &update_state);
+    });
+    assert_no_overlapping_text(&settings_out, "settings-view");
+    assert_no_horizontal_overflow(&settings_out, 1040.0, "settings-view");
+}
+
+#[test]
+fn long_account_labels_and_emails_never_overlap_or_overflow() {
+    let now = Utc::now();
+    let long_label = "My Very Long Production Enterprise Account Name That Could Overflow";
+    let long_email = "very.long.corporate.username+burnrate@engineering.example.com";
+    let accounts = vec![AccountView {
+        id: "long-1".to_string(),
+        provider: ProviderKind::ClaudeCode,
+        label: long_label.to_string(),
+        enabled: true,
+        auto_detected: true,
+        credential_path: None,
+        endpoint_override: None,
+        secret_storage: SecretStorageMode::Keyring,
+        has_secret: true,
+        email: Some(long_email.to_string()),
+        config_dir: None,
+        aws_profile: None,
+        aws_region: None,
+        aws_monthly_budget_usd: None,
+        aws_categories: Vec::new(),
+        copilot_plan: None,
+        copilot_custom_limit: None,
+        refresh_policy: RefreshPolicy::Inherit,
+        monthly_budget_usd: None,
+        created_at: now,
+        updated_at: now,
+    }];
+    let snapshots = vec![UsageSnapshot {
+        account_id: "long-1".to_string(),
+        provider: ProviderKind::ClaudeCode,
+        label: long_label.to_string(),
+        status: SnapshotStatus::Error,
+        email: Some(long_email.to_string()),
+        subscription: Some(SubscriptionSnapshot {
+            plan: SubscriptionPlan::Enterprise,
+            plan_label: "Enterprise Max 20x".to_string(),
+            rate_limit_tier: None,
+            extra_usage_enabled: None,
+            source: "claude".to_string(),
+        }),
+        usage_buckets: vec![],
+        quota: None,
+        message: Some(RAW_CLAUDE_OAUTH_ERROR.to_string()),
+        fetched_at: now,
+    }];
+    let aws_usage = AwsApiUsageStats {
+        month_key: "2026-12".to_string(),
+        requests_used: 0,
+        monthly_cap: 60,
+    };
+    let fetching = HashSet::new();
+
+    // Dashboard at narrow 2-column width (820px)
+    let mut filter = DashboardFilter::All;
+    let mut search = String::new();
+    let dash_out = render_settled(820.0, 600.0, true, |ui, palette| {
+        let _ = dashboard::render_dashboard(
+            ui,
+            palette,
+            &accounts,
+            &snapshots,
+            None,
+            &aws_usage,
+            false,
+            &fetching,
+            &mut filter,
+            &mut search,
+        );
+    });
+    assert_no_overlapping_text(&dash_out, "long-label-dashboard");
+    assert_no_horizontal_overflow(&dash_out, 820.0, "long-label-dashboard");
+
+    // HUD at 380px width
+    let mut expanded = None;
+    let hud_out = render_settled_raw(380.0, 540.0, true, |ui, palette| {
+        let _ = hud::render_hud(
+            ui,
+            palette,
+            &accounts,
+            &snapshots,
+            None,
+            None,
+            false,
+            &fetching,
+            &mut expanded,
+        );
+    });
+    assert_no_overlapping_text(&hud_out, "long-label-hud");
+    assert_no_horizontal_overflow(&hud_out, 380.0, "long-label-hud");
+
+    // Accounts list view with long label
+    let mut editor = None;
+    let mut confirm_delete = None;
+    let mut login_ui = None;
+    let acc_out = render_settled(820.0, 600.0, true, |ui, palette| {
+        let _ = accounts_view::render_accounts(
+            ui,
+            palette,
+            &accounts,
+            &snapshots,
+            &mut editor,
+            &mut confirm_delete,
+            &mut login_ui,
+            false,
+        );
+    });
+    assert_no_overlapping_text(&acc_out, "long-label-accounts");
+    assert_no_horizontal_overflow(&acc_out, 820.0, "long-label-accounts");
+}
+
+#[test]
+fn overlap_detector_catches_intentional_text_collision() {
+    let output = render_settled_raw(300.0, 100.0, true, |ui, palette| {
+        let pos = Pos2::new(20.0, 20.0);
+        let font = egui::FontId::proportional(14.0);
+        ui.painter().text(
+            pos,
+            egui::Align2::LEFT_TOP,
+            "Codex",
+            font.clone(),
+            palette.fg,
+        );
+        ui.painter()
+            .text(pos, egui::Align2::LEFT_TOP, "Healthy", font, palette.ok);
+    });
+
+    let texts = collect_visible_text(&output);
+    assert_eq!(texts.len(), 2);
+    let inter = texts[0].visible_rect.intersect(texts[1].visible_rect);
+    assert!(
+        inter.width() > 2.0 && inter.height() > 2.0,
+        "detector must detect overlapping painted text rects"
+    );
+}

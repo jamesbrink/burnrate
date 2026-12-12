@@ -460,23 +460,45 @@ fn render_dashboard_card(
                             ui.spacing_mut().item_spacing.y = 1.5;
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = 6.0;
-                                ui.label(
-                                    RichText::new(&snapshot.label)
-                                        .size(14.5)
-                                        .strong()
-                                        .color(palette.fg),
-                                );
+                                let badge_reserve =
+                                    snapshot.subscription.as_ref().map_or(0.0, |sub| {
+                                        ui.painter()
+                                            .layout_no_wrap(
+                                                sub.plan_label.clone(),
+                                                egui::FontId::proportional(10.5),
+                                                palette.accent,
+                                            )
+                                            .size()
+                                            .x
+                                            + 18.0
+                                    });
+                                let label_max_w = (ui.available_width() - badge_reserve).max(40.0);
+                                ui.scope(|ui| {
+                                    ui.set_max_width(label_max_w);
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(&snapshot.label)
+                                                .size(14.5)
+                                                .strong()
+                                                .color(palette.fg),
+                                        )
+                                        .truncate(),
+                                    );
+                                });
                                 if let Some(sub) = &snapshot.subscription {
                                     Frame::NONE
                                         .fill(palette.accent_soft)
                                         .corner_radius(CornerRadius::same(5))
                                         .inner_margin(Margin::symmetric(5, 1))
                                         .show(ui, |ui| {
-                                            ui.label(
-                                                RichText::new(&sub.plan_label)
-                                                    .size(10.5)
-                                                    .strong()
-                                                    .color(palette.accent),
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(&sub.plan_label)
+                                                        .size(10.5)
+                                                        .strong()
+                                                        .color(palette.accent),
+                                                )
+                                                .truncate(),
                                             );
                                         });
                                 }
@@ -501,26 +523,38 @@ fn render_dashboard_card(
                 },
             );
 
-            // 2. Quota buckets (clean vertical stack) or status/error callout
+            // 2. Quota buckets (clean vertical stack) or concise status/error callout
             let buckets = format::display_buckets(snapshot);
             if buckets.is_empty() {
-                let msg = snapshot
+                let raw_msg = snapshot
                     .message
                     .as_deref()
                     .unwrap_or("No quota metrics available.");
+                let display_msg = if snapshot.status == SnapshotStatus::Error {
+                    format::concise_error_message(raw_msg)
+                } else {
+                    raw_msg.to_string()
+                };
                 let (fg, bg) = match snapshot.status {
                     SnapshotStatus::Error => (palette.crit, palette.crit_bg),
                     SnapshotStatus::ManualPending => (palette.info, palette.info_bg),
                     _ => (palette.fg_soft, palette.bg_elevated),
                 };
-                Frame::NONE
+                let resp = Frame::NONE
                     .fill(bg)
                     .corner_radius(CornerRadius::same(8))
                     .inner_margin(Margin::symmetric(10, 8))
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
-                        ui.add(egui::Label::new(RichText::new(msg).size(12.0).color(fg)).wrap());
-                    });
+                        ui.add(
+                            egui::Label::new(RichText::new(&display_msg).size(12.0).color(fg))
+                                .wrap(),
+                        );
+                    })
+                    .response;
+                if snapshot.status == SnapshotStatus::Error && display_msg != raw_msg {
+                    resp.on_hover_text(format!("{raw_msg}\n\nOpen Edit for full error details."));
+                }
             } else {
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 9.0;

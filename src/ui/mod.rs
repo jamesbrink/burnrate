@@ -6,6 +6,8 @@ mod dashboard;
 mod format;
 mod hud;
 mod insights_view;
+#[cfg(test)]
+mod layout_tests;
 mod settings_view;
 mod theme;
 mod widgets;
@@ -876,9 +878,17 @@ impl eframe::App for BurnrateApp {
                                     if let Some(acc) =
                                         self.accounts.iter().find(|a| a.id == id).cloned()
                                     {
+                                        let snap_err = self
+                                            .snapshots
+                                            .iter()
+                                            .find(|s| {
+                                                s.account_id == id
+                                                    && s.status == SnapshotStatus::Error
+                                            })
+                                            .and_then(|s| s.message.clone());
                                         self.active_tab = NavTab::Accounts;
                                         self.account_editor =
-                                            Some(AccountEditorState::from_account(&acc));
+                                            Some(AccountEditorState::from_account(&acc, snap_err));
                                     }
                                 }
                                 DashboardAction::ReauthAccount(id) => {
@@ -920,6 +930,7 @@ impl eframe::App for BurnrateApp {
                             ui,
                             palette,
                             &self.accounts,
+                            &self.snapshots,
                             &mut self.account_editor,
                             &mut self.confirm_delete_id,
                             &mut self.login_ui,
