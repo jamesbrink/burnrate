@@ -38,6 +38,7 @@ pub(crate) enum TrayAction {
     ToggleHud { anchor: Option<TrayClickAnchor> },
     DismissHud,
     OpenDashboard,
+    OpenFromNotification { account_id: Option<String> },
     RefreshFree,
     CheckUpdates,
     Quit,

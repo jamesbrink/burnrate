@@ -157,6 +157,15 @@ impl BurnrateApp {
             ctx_for_wake.request_repaint();
         });
 
+        {
+            let notif_tx = tray_tx.clone();
+            let notif_wake = Arc::clone(&wake_ui);
+            crate::notifications::install_notification_click_handler(move |account_id| {
+                let _ = notif_tx.send(TrayAction::OpenFromNotification { account_id });
+                notif_wake();
+            });
+        }
+
         let tray_handle = match TrayHandle::install(tray_tx, {
             let wake = wake_ui.clone();
             move || wake()
@@ -855,6 +864,18 @@ impl BurnrateApp {
                 TrayAction::OpenDashboard => {
                     self.close_hud(ctx);
                     self.show_main_window(ctx, None);
+                }
+                TrayAction::OpenFromNotification { account_id } => {
+                    self.close_hud(ctx);
+                    if let Some(id) = account_id
+                        && self.accounts.iter().any(|a| a.id == id)
+                    {
+                        self.detail_return_tab = NavTab::Dashboard;
+                        self.selected_account_id = Some(id);
+                        self.show_main_window(ctx, None);
+                    } else {
+                        self.show_main_window(ctx, Some(NavTab::Dashboard));
+                    }
                 }
                 TrayAction::RefreshFree => self.trigger_dashboard_refresh(FetchMode::ManualAll),
                 TrayAction::CheckUpdates => {

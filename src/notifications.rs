@@ -19,6 +19,7 @@ const RESET_ROLLOVER_MIN_ADVANCE_SECS: i64 = 120;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct NotificationMessage {
+    pub account_id: Option<String>,
     pub title: String,
     pub subtitle: String,
     pub body: String,
@@ -172,6 +173,7 @@ impl NotificationEvaluator {
                             )
                         };
                         out.push(NotificationMessage {
+                            account_id: Some(account.id.clone()),
                             title: format!("Burnrate — {}", account.label),
                             subtitle: format!("{} quota at {pct_round}%", bucket.label),
                             body,
@@ -197,6 +199,7 @@ impl NotificationEvaluator {
                                 .unwrap_or("Account refresh failed.");
                             let summary = concise_notification_error(raw);
                             out.push(NotificationMessage {
+                                account_id: Some(account.id.clone()),
                                 title: format!("Burnrate — {}", account.label),
                                 subtitle: "Attention needed".to_string(),
                                 body: summary,
@@ -281,12 +284,54 @@ pub(crate) fn dispatch_notifications(messages: Vec<NotificationMessage>) {
 /// so Settings → Send Test can surface real OS delivery feedback.
 pub(crate) fn send_test_notification_blocking() -> Result<(), String> {
     send_native_notification(&NotificationMessage {
+        account_id: None,
         title: "Burnrate".to_string(),
         subtitle: "Notifications enabled".to_string(),
         body: "You'll be alerted when an account reaches its configured usage threshold."
             .to_string(),
         is_critical: false,
     })
+}
+
+/// Encodes an optional target `account_id` into a unique `UNNotificationRequest`
+/// identifier so clicking a notification opens the exact account detail page.
+#[cfg(any(target_os = "macos", test))]
+fn build_notification_identifier(account_id: Option<&str>) -> String {
+    let nonce = uuid::Uuid::new_v4();
+    match account_id {
+        Some(id) if !id.is_empty() => format!("burnrate:account:{id}:{nonce}"),
+        _ => format!("burnrate:general:{nonce}"),
+    }
+}
+
+/// Parses the target `account_id` back out of a `UNNotificationRequest` identifier.
+#[cfg(any(target_os = "macos", test))]
+fn parse_notification_identifier(identifier: &str) -> Option<String> {
+    let rest = identifier.strip_prefix("burnrate:account:")?;
+    let (account_id, _nonce) = rest.rsplit_once(':')?;
+    if account_id.is_empty() {
+        None
+    } else {
+        Some(account_id.to_string())
+    }
+}
+
+/// Registers a callback invoked whenever the user clicks a Burnrate desktop
+/// notification (on macOS via `UNUserNotificationCenterDelegate`). Safe to call
+/// unconditionally at GUI startup; no-op when unbundled or on non-macOS platforms.
+pub(crate) fn install_notification_click_handler(
+    on_click: impl Fn(Option<String>) + Send + Sync + 'static,
+) {
+    #[cfg(target_os = "macos")]
+    {
+        if is_macos_app_bundle() {
+            macos_un::install_click_handler(on_click);
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = on_click;
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -315,7 +360,7 @@ fn is_macos_app_bundle() -> bool {
 
 #[cfg(target_os = "macos")]
 mod macos_un {
-    use std::sync::{OnceLock, mpsc};
+    use std::sync::{Arc, OnceLock, mpsc};
     use std::time::Duration;
 
     use block2::RcBlock;
@@ -324,7 +369,12 @@ mod macos_un {
     use objc2::{ClassType, class, define_class, msg_send};
     use objc2_foundation::NSString;
 
-    use super::NotificationMessage;
+    use super::{
+        NotificationMessage, build_notification_identifier, parse_notification_identifier,
+    };
+
+    type ClickCallback = Arc<dyn Fn(Option<String>) + Send + Sync>;
+    static CLICK_HANDLER: OnceLock<ClickCallback> = OnceLock::new();
 
     define_class!(
         #[unsafe(super(NSObject))]
@@ -343,8 +393,64 @@ mod macos_un {
                 const PRESENT_BANNER_LIST_SOUND: usize = (1 << 4) | (1 << 3) | (1 << 1);
                 completion_handler.call((PRESENT_BANNER_LIST_SOUND,));
             }
+
+            #[unsafe(method(userNotificationCenter:didReceiveNotificationResponse:withCompletionHandler:))]
+            fn did_receive_response(
+                &self,
+                _center: *mut AnyObject,
+                response: *mut AnyObject,
+                completion_handler: &block2::Block<dyn Fn()>,
+            ) {
+                let dismissed = unsafe { is_dismiss_action(response) };
+                if !dismissed && let Some(cb) = CLICK_HANDLER.get() {
+                    let account_id = unsafe { extract_account_id(response) };
+                    cb(account_id);
+                }
+                completion_handler.call(());
+            }
         }
     );
+
+    unsafe fn is_dismiss_action(response: *mut AnyObject) -> bool {
+        if response.is_null() {
+            return false;
+        }
+        let action_id: *mut NSString = unsafe { msg_send![response, actionIdentifier] };
+        if action_id.is_null() {
+            return false;
+        }
+        unsafe { (&*action_id).to_string() == "com.apple.UNNotificationDismissActionIdentifier" }
+    }
+
+    unsafe fn extract_account_id(response: *mut AnyObject) -> Option<String> {
+        if response.is_null() {
+            return None;
+        }
+        let notification: *mut AnyObject = unsafe { msg_send![response, notification] };
+        if notification.is_null() {
+            return None;
+        }
+        let request: *mut AnyObject = unsafe { msg_send![notification, request] };
+        if request.is_null() {
+            return None;
+        }
+        let ident: *mut NSString = unsafe { msg_send![request, identifier] };
+        if ident.is_null() {
+            return None;
+        }
+        parse_notification_identifier(&unsafe { (&*ident).to_string() })
+    }
+
+    pub(super) fn install_click_handler(on_click: impl Fn(Option<String>) + Send + Sync + 'static) {
+        let _ = CLICK_HANDLER.set(Arc::new(on_click));
+        autoreleasepool(|_| {
+            let center: *mut AnyObject =
+                unsafe { msg_send![class!(UNUserNotificationCenter), currentNotificationCenter] };
+            if !center.is_null() {
+                install_delegate(center);
+            }
+        });
+    }
 
     fn install_delegate(center: *mut AnyObject) {
         static DELEGATE_PTR: OnceLock<usize> = OnceLock::new();
@@ -436,8 +542,9 @@ mod macos_un {
                 }
             }
 
-            // 3. Build immediate UNNotificationRequest and deliver.
-            let ns_id = NSString::from_str(&uuid::Uuid::new_v4().to_string());
+            // 3. Build immediate UNNotificationRequest (encoding target account_id) and deliver.
+            let ns_id =
+                NSString::from_str(&build_notification_identifier(msg.account_id.as_deref()));
             let nil_trigger: *mut AnyObject = std::ptr::null_mut();
             let request: *mut AnyObject = unsafe {
                 msg_send![
@@ -851,5 +958,16 @@ mod tests {
             escape_applescript("Hello \"world\"\nline\\2"),
             "Hello \\\"world\\\" line\\\\2"
         );
+    }
+
+    #[test]
+    fn notification_identifier_round_trips_account_id() {
+        let with_id = build_notification_identifier(Some("claude-code:secondary-1"));
+        assert_eq!(
+            parse_notification_identifier(&with_id).as_deref(),
+            Some("claude-code:secondary-1")
+        );
+        let general = build_notification_identifier(None);
+        assert_eq!(parse_notification_identifier(&general), None);
     }
 }
