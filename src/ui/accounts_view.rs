@@ -251,15 +251,44 @@ pub(crate) fn render_accounts(
         }
 
         ui.spacing_mut().item_spacing.y = 8.0;
-        let total = accounts.len();
+
+        let drag_state_id = egui::Id::unique("burnrate_accounts_drag_id");
+        let mut dragging_id: Option<String> =
+            ui.ctx().data(|d| d.get_temp::<String>(drag_state_id));
+        if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            dragging_id = None;
+        }
+        let mut dragging_from_idx = dragging_id
+            .as_deref()
+            .and_then(|id| accounts.iter().position(|a| a.id == id));
+        if dragging_from_idx.is_none() {
+            dragging_id = None;
+        }
+
+        let mut row_rects: Vec<egui::Rect> = Vec::with_capacity(accounts.len());
+        let mut started_drag_id: Option<String> = None;
+
         for (idx, account) in accounts.iter().enumerate() {
-            widgets::card_frame(palette).show(ui, |ui| {
+            let is_being_dragged = dragging_from_idx == Some(idx);
+            let mut frame = widgets::card_frame(palette);
+            if is_being_dragged {
+                frame = frame
+                    .fill(palette.bg_card_hover)
+                    .stroke(egui::Stroke::new(1.5, palette.accent));
+            }
+
+            let card_resp = frame.show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 Sides::new().shrink_left().show(
                     ui,
                     |ui| {
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 10.0;
+                            let grip_resp =
+                                drag_grip_handle(ui, palette, is_being_dragged, &account.id);
+                            if grip_resp.drag_started() {
+                                started_drag_id = Some(account.id.clone());
+                            }
                             widgets::provider_badge(ui, account.provider, false);
                             ui.vertical(|ui| {
                                 ui.spacing_mut().item_spacing.y = 2.0;
@@ -330,7 +359,7 @@ pub(crate) fn render_accounts(
                     },
                     |ui| {
                         // Sides lays out right slot right-to-left, so add rightmost control first
-                        // to render visually left-to-right as: [↑] [↓] [✓] [Re-auth] [Edit] [Remove].
+                        // to render visually left-to-right as: [✓] [Re-auth] [Edit] [Remove].
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 5.0;
                             if confirm_delete_id.as_deref() == Some(account.id.as_str()) {
@@ -391,32 +420,63 @@ pub(crate) fn render_accounts(
                                         enabled,
                                     });
                                 }
-                                if ui
-                                    .add_enabled(idx + 1 < total, egui::Button::new("↓").small())
-                                    .on_hover_text("Move down")
-                                    .clicked()
-                                {
-                                    let mut ids: Vec<String> =
-                                        accounts.iter().map(|a| a.id.clone()).collect();
-                                    ids.swap(idx, idx + 1);
-                                    action = Some(AccountsAction::ReorderAccounts(ids));
-                                }
-                                if ui
-                                    .add_enabled(idx > 0, egui::Button::new("↑").small())
-                                    .on_hover_text("Move up")
-                                    .clicked()
-                                {
-                                    let mut ids: Vec<String> =
-                                        accounts.iter().map(|a| a.id.clone()).collect();
-                                    ids.swap(idx, idx - 1);
-                                    action = Some(AccountsAction::ReorderAccounts(ids));
-                                }
                             }
                         });
                     },
                 );
             });
+            row_rects.push(card_resp.response.rect);
         }
+
+        if let Some(new_drag) = started_drag_id {
+            dragging_from_idx = accounts.iter().position(|a| a.id == new_drag);
+            dragging_id = Some(new_drag);
+        }
+
+        if let Some(from_idx) = dragging_from_idx {
+            let pointer_pos = ui.input(|i| i.pointer.interact_pos());
+            let pointer_down = ui.input(|i| i.pointer.primary_down());
+
+            let drop_slot = pointer_pos
+                .map(|pos| compute_drop_slot(&row_rects, pos.y))
+                .unwrap_or(from_idx);
+
+            if pointer_down {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+                if drop_slot != from_idx && drop_slot != from_idx + 1 && !row_rects.is_empty() {
+                    let y = if drop_slot == 0 {
+                        row_rects[0].top() - 4.0
+                    } else if drop_slot >= row_rects.len() {
+                        row_rects[row_rects.len() - 1].bottom() + 4.0
+                    } else {
+                        (row_rects[drop_slot - 1].bottom() + row_rects[drop_slot].top()) * 0.5
+                    };
+                    let left = row_rects[0].left() + 8.0;
+                    let right = row_rects[0].right() - 8.0;
+                    let painter = ui.painter();
+                    painter.line_segment(
+                        [egui::Pos2::new(left, y), egui::Pos2::new(right, y)],
+                        egui::Stroke::new(2.5, palette.accent),
+                    );
+                    painter.circle_filled(egui::Pos2::new(left, y), 4.0, palette.accent);
+                    painter.circle_filled(egui::Pos2::new(right, y), 4.0, palette.accent);
+                }
+            } else {
+                let ids: Vec<String> = accounts.iter().map(|a| a.id.clone()).collect();
+                if let Some(reordered) = compute_reordered_ids(&ids, from_idx, drop_slot) {
+                    action = Some(AccountsAction::ReorderAccounts(reordered));
+                }
+                dragging_id = None;
+            }
+        }
+
+        ui.ctx().data_mut(|d| {
+            if let Some(id) = dragging_id {
+                d.insert_temp(drag_state_id, id);
+            } else {
+                d.remove::<String>(drag_state_id);
+            }
+        });
     });
 
     // Account Add / Edit modal window
@@ -1000,4 +1060,110 @@ fn parse_opt_f64(raw: &str, field: &str) -> Result<Option<f64>, String> {
         return Err(format!("{field} must be greater than zero."));
     }
     Ok(Some(val))
+}
+
+/// Paints an intuitive 2×3 dot drag handle (`⋮⋮`) with Grab / Grabbing cursor feedback.
+fn drag_grip_handle(
+    ui: &mut Ui,
+    palette: Palette,
+    is_dragging: bool,
+    account_id: &str,
+) -> egui::Response {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(18.0, 32.0), egui::Sense::hover());
+    let resp = ui
+        .interact(
+            rect,
+            ui.make_persistent_id(("account_drag_grip", account_id)),
+            egui::Sense::click_and_drag(),
+        )
+        .on_hover_cursor(if is_dragging {
+            egui::CursorIcon::Grabbing
+        } else {
+            egui::CursorIcon::Grab
+        })
+        .on_hover_text("Drag to reorder");
+
+    let dot_color = if is_dragging || resp.dragged() {
+        palette.accent
+    } else if resp.hovered() {
+        palette.fg
+    } else {
+        palette.fg_faint
+    };
+
+    let cx = rect.center().x;
+    let cy = rect.center().y;
+    let dx = 3.0;
+    let dy = 5.0;
+    let painter = ui.painter();
+    for row in [-1.0, 0.0, 1.0] {
+        for col in [-1.0, 1.0] {
+            painter.circle_filled(
+                egui::Pos2::new(cx + col * dx, cy + row * dy),
+                1.45,
+                dot_color,
+            );
+        }
+    }
+
+    resp
+}
+
+fn compute_drop_slot(row_rects: &[egui::Rect], pointer_y: f32) -> usize {
+    for (idx, rect) in row_rects.iter().enumerate() {
+        if pointer_y < rect.center().y {
+            return idx;
+        }
+    }
+    row_rects.len()
+}
+
+/// Reorders `ids` by moving `from_idx` into insertion slot `drop_slot` (`0..=ids.len()`).
+/// Returns `None` if the drop leaves order unchanged.
+fn compute_reordered_ids(ids: &[String], from_idx: usize, drop_slot: usize) -> Option<Vec<String>> {
+    if from_idx >= ids.len() || drop_slot == from_idx || drop_slot == from_idx + 1 {
+        return None;
+    }
+    let mut next = ids.to_vec();
+    let item = next.remove(from_idx);
+    let insert_at = if drop_slot > from_idx {
+        drop_slot - 1
+    } else {
+        drop_slot
+    }
+    .min(next.len());
+    next.insert(insert_at, item);
+    Some(next)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn drag_reorder_moves_items_up_down_and_ignores_no_op_drops() {
+        let ids: Vec<String> = ["a", "b", "c", "d"].into_iter().map(String::from).collect();
+
+        // Dropping in the slot immediately before or after the same item is a no-op.
+        assert_eq!(compute_reordered_ids(&ids, 1, 1), None);
+        assert_eq!(compute_reordered_ids(&ids, 1, 2), None);
+
+        // Dragging "b" (idx 1) to the very bottom (slot 4) -> ["a", "c", "d", "b"]
+        assert_eq!(
+            compute_reordered_ids(&ids, 1, 4).unwrap(),
+            vec!["a", "c", "d", "b"]
+        );
+
+        // Dragging "d" (idx 3) to the very top (slot 0) -> ["d", "a", "b", "c"]
+        assert_eq!(
+            compute_reordered_ids(&ids, 3, 0).unwrap(),
+            vec!["d", "a", "b", "c"]
+        );
+
+        // Dragging "a" (idx 0) past "b" (slot 2) -> ["b", "a", "c", "d"]
+        assert_eq!(
+            compute_reordered_ids(&ids, 0, 2).unwrap(),
+            vec!["b", "a", "c", "d"]
+        );
+    }
 }

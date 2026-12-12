@@ -963,8 +963,13 @@ fn accounts_view_and_editor_modal_have_no_overlaps_and_show_full_error() {
     assert_no_overlapping_text(&list_out, "accounts-list");
     assert_no_horizontal_overflow(&list_out, 1040.0, "accounts-list");
 
-    // Verify Accounts row buttons read naturally left-to-right: ↑ < ↓ < Re-auth < Edit < Remove
+    // Verify Accounts row buttons read naturally left-to-right: Re-auth < Edit < Remove
+    // (and the old ↑ / ↓ arrow buttons are gone in favor of drag-and-drop handles).
     let atexts = collect_visible_text(&list_out);
+    assert!(
+        !atexts.iter().any(|t| t.text == "↑" || t.text == "↓"),
+        "arrow reorder buttons should be replaced by drag handles"
+    );
     let ax = |label: &str| {
         atexts
             .iter()
@@ -975,10 +980,9 @@ fn accounts_view_and_editor_modal_have_no_overlaps_and_show_full_error() {
             .x
     };
     assert!(
-        ax("↑") < ax("↓") && ax("↓") < ax("Edit") && ax("Edit") < ax("Remove"),
-        "Accounts row actions must read left-to-right: ↑ ({:.1}) < ↓ ({:.1}) < Edit ({:.1}) < Remove ({:.1})",
-        ax("↑"),
-        ax("↓"),
+        ax("Re-auth") < ax("Edit") && ax("Edit") < ax("Remove"),
+        "Accounts row actions must read left-to-right: Re-auth ({:.1}) < Edit ({:.1}) < Remove ({:.1})",
+        ax("Re-auth"),
         ax("Edit"),
         ax("Remove")
     );
