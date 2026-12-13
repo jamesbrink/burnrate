@@ -40,7 +40,7 @@ const MAX_REDIRECT_HOPS: usize = 10;
 const PROGRESS_EMIT_BYTES: u64 = 256 * 1024;
 const PROGRESS_EMIT_INTERVAL: Duration = Duration::from_millis(100);
 const LAST_INSTALLED_MARKER_FILE: &str = "last-installed-update.json";
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", test))]
 const BUNDLE_IDENTIFIER: &str = "com.jamesbrink.burnrate";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
