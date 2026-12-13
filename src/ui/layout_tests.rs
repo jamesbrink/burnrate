@@ -1829,3 +1829,130 @@ fn hud_expand_and_collapse_converge_instantly_without_oscillation() {
         }
     }
 }
+
+#[cfg(feature = "updater")]
+#[test]
+fn settings_updater_card_renders_self_update_states_cleanly() {
+    let (accounts, _) = sample_accounts_and_snapshots();
+    let settings = AppSettings::default();
+    let aws_usage = AwsApiUsageStats {
+        month_key: "2026-12".to_string(),
+        requests_used: 0,
+        monthly_cap: 60,
+    };
+    let sample_update = crate::models::UpdateInfo {
+        version: "0.3.0".to_string(),
+        release_id: "v0.3.0".to_string(),
+        current_version: "0.2.2".to_string(),
+        body: Some("Automatic in-app updates and seamless reload.".to_string()),
+        date: Some("2026-12-13T00:00:00Z".to_string()),
+        release_url: "https://github.com/jamesbrink/burnrate/releases/tag/v0.3.0".to_string(),
+        download_url: Some(
+            "https://github.com/jamesbrink/burnrate/releases/download/v0.3.0/Burnrate_0.3.0_universal.app.tar.gz"
+                .to_string(),
+        ),
+        asset_name: Some("Burnrate_0.3.0_universal.app.tar.gz".to_string()),
+        asset_size: Some(28_000_000),
+        sha256: Some("a".repeat(64)),
+        sha256_url: None,
+    };
+
+    // 1. Update available & self-update supported -> shows "Update & Restart", never "Download"
+    let state_ready = UpdateUiState {
+        checking: false,
+        available: Some(sample_update.clone()),
+        installing: None,
+        pending_relaunch: None,
+        self_update_supported: true,
+        self_update_unsupported_reason: None,
+        up_to_date_note: None,
+        error: None,
+    };
+    for dark in [true, false] {
+        let tag = format!("settings-updater-ready-dark={dark}");
+        let out = render_settled(1040.0, 1800.0, dark, |ui, palette| {
+            let _ = settings_view::render_settings(
+                ui,
+                palette,
+                &accounts,
+                &settings,
+                &aws_usage,
+                &state_ready,
+                false,
+                false,
+                None,
+            );
+        });
+        assert_no_overlapping_text(&out, &tag);
+        assert_no_horizontal_overflow(&out, 1040.0, &tag);
+        let txt = all_visible_text_joined(&out);
+        assert!(
+            txt.contains("Update & Restart")
+                && txt.contains("Automatically download, install, and relaunch updates")
+                && !txt.contains("Download\n"),
+            "[{tag}] expected 'Update & Restart' primary CTA, got:\n{txt}"
+        );
+    }
+
+    // 2. Actively downloading -> shows live progress bar & percentage
+    let state_downloading = UpdateUiState {
+        installing: Some(crate::updater::UpdatePhase::Downloading {
+            downloaded_bytes: 14 * 1024 * 1024,
+            total_bytes: Some(28 * 1024 * 1024),
+        }),
+        ..state_ready.clone()
+    };
+    let dl_out = render_settled(1040.0, 1800.0, true, |ui, palette| {
+        let _ = settings_view::render_settings(
+            ui,
+            palette,
+            &accounts,
+            &settings,
+            &aws_usage,
+            &state_downloading,
+            false,
+            false,
+            None,
+        );
+    });
+    assert_no_overlapping_text(&dl_out, "settings-updater-downloading");
+    assert_no_horizontal_overflow(&dl_out, 1040.0, "settings-updater-downloading");
+    let dl_txt = all_visible_text_joined(&dl_out);
+    assert!(
+        dl_txt.contains("Downloading v0.3.0") && dl_txt.contains("50%"),
+        "expected live download progress text, got:\n{dl_txt}"
+    );
+
+    // 3. Deferred restart ready (when user was in a dialog) -> shows "Restart Now"
+    let state_relaunch = UpdateUiState {
+        pending_relaunch: Some(crate::updater::PreparedRelaunch {
+            target: crate::updater::InstallTarget::StandaloneBinary {
+                executable: std::path::PathBuf::from("/tmp/burnrate"),
+            },
+            backup_path: std::path::PathBuf::from("/tmp/.burnrate.bak"),
+            version_display: "v0.3.0".to_string(),
+            release_id: "v0.3.0".to_string(),
+        }),
+        ..state_ready
+    };
+    let rel_out = render_settled(1040.0, 1800.0, true, |ui, palette| {
+        let _ = settings_view::render_settings(
+            ui,
+            palette,
+            &accounts,
+            &settings,
+            &aws_usage,
+            &state_relaunch,
+            false,
+            false,
+            None,
+        );
+    });
+    assert_no_overlapping_text(&rel_out, "settings-updater-relaunch");
+    assert_no_horizontal_overflow(&rel_out, 1040.0, "settings-updater-relaunch");
+    let rel_txt = all_visible_text_joined(&rel_out);
+    assert!(
+        rel_txt.contains("Restart Now") && rel_txt.contains("ready to relaunch"),
+        "expected Restart Now prompt, got:\n{rel_txt}"
+    );
+}

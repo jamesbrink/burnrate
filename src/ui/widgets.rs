@@ -381,6 +381,29 @@ pub(crate) fn threshold_slider(
     resp
 }
 
+/// Full-width rounded progress bar for download/install progress and similar meters.
+#[cfg_attr(not(feature = "updater"), allow(dead_code))]
+pub(crate) fn full_width_progress_bar(
+    ui: &mut Ui,
+    palette: Palette,
+    fraction: f32,
+    fg: Color32,
+    height: f32,
+) {
+    let width = ui.available_width().max(40.0);
+    let size = Vec2::new(width, height);
+    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+    let radius = CornerRadius::same((height * 0.5).ceil() as u8);
+    let painter = ui.painter();
+    painter.rect_filled(rect, radius, palette.track);
+    let clamped = fraction.clamp(0.0, 1.0);
+    let fill_w = (rect.width() * clamped).max(if clamped > 0.0 { height } else { 0.0 });
+    if fill_w > 0.0 {
+        let fill_rect = Rect::from_min_size(rect.min, Vec2::new(fill_w.min(rect.width()), height));
+        painter.rect_filled(fill_rect, radius, fg);
+    }
+}
+
 /// Compact inline rounded micro progress bar for dense HUD and Accounts rows.
 pub(crate) fn micro_progress_bar(
     ui: &mut Ui,

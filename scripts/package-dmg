@@ -31,8 +31,9 @@ fi
 bundle_root="target/release/bundle"
 app_dir="$bundle_root/Burnrate.app"
 dmg_path="$bundle_root/Burnrate_${version}_${arch}.dmg"
+tarball_path="$bundle_root/Burnrate_${version}_${arch}.app.tar.gz"
 
-rm -rf "$app_dir" "$dmg_path"
+rm -rf "$app_dir" "$dmg_path" "$tarball_path"
 mkdir -p "$app_dir/Contents/MacOS" "$app_dir/Contents/Resources"
 cp target/release/burnrate "$app_dir/Contents/MacOS/burnrate"
 cp icons/icon.icns "$app_dir/Contents/Resources/icon.icns"
@@ -93,4 +94,6 @@ if [ -n "${APPLE_SIGNING_IDENTITY:-}" ]; then
   codesign --force --sign "$APPLE_SIGNING_IDENTITY" --timestamp "$dmg_path"
 fi
 
-echo "package-dmg: built $dmg_path"
+COPYFILE_DISABLE=1 tar -czf "$tarball_path" -C "$bundle_root" Burnrate.app
+
+echo "package-dmg: built $dmg_path and $tarball_path"

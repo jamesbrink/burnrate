@@ -51,6 +51,8 @@ use self::{
 };
 
 const HUD_REOPEN_GUARD: Duration = Duration::from_millis(250);
+#[cfg(feature = "updater")]
+const UPDATE_CHECK_INTERVAL: Duration = Duration::from_secs(4 * 3600);
 
 type HudLayoutKey = (
     usize,
@@ -138,10 +140,18 @@ pub(crate) struct BurnrateApp {
     login_activate_app: bool,
     dialog_needs_close_pass: bool,
     update_state: UpdateUiState,
+    #[cfg(feature = "updater")]
+    update_capability: updater::SelfUpdateCapability,
+    #[cfg(feature = "updater")]
+    auto_install_failed_release_id: Option<String>,
+    #[cfg(feature = "updater")]
+    update_check_seq: u64,
 
     // Scheduler bookkeeping
     last_background_tick: Instant,
     last_insights_tick: Instant,
+    #[cfg(feature = "updater")]
+    last_update_check: Instant,
     applied_dark_mode: Option<bool>,
     applied_theme_pref: Option<crate::models::ThemePreference>,
     logo_texture: Option<egui::TextureHandle>,
@@ -207,6 +217,23 @@ impl BurnrateApp {
                 .send_viewport_cmd(ViewportCommand::Visible(true));
         }
 
+        #[cfg(feature = "updater")]
+        let update_capability = updater::self_update_capability();
+        #[cfg(feature = "updater")]
+        if let Some(target) = update_capability.target() {
+            updater::cleanup_stale_backups(target);
+        }
+        #[cfg(feature = "updater")]
+        let initial_update_state = UpdateUiState {
+            self_update_supported: update_capability.target().is_some(),
+            self_update_unsupported_reason: update_capability
+                .unsupported_reason()
+                .map(str::to_string),
+            ..UpdateUiState::default()
+        };
+        #[cfg(not(feature = "updater"))]
+        let initial_update_state = UpdateUiState::default();
+
         let mut app = Self {
             state,
             runtime,
@@ -257,9 +284,17 @@ impl BurnrateApp {
             login_focus_frames: 0,
             login_activate_app: false,
             dialog_needs_close_pass: false,
-            update_state: UpdateUiState::default(),
+            update_state: initial_update_state,
+            #[cfg(feature = "updater")]
+            update_capability,
+            #[cfg(feature = "updater")]
+            auto_install_failed_release_id: None,
+            #[cfg(feature = "updater")]
+            update_check_seq: 0,
             last_background_tick: Instant::now(),
             last_insights_tick: Instant::now(),
+            #[cfg(feature = "updater")]
+            last_update_check: Instant::now(),
             applied_dark_mode: None,
             applied_theme_pref: None,
             logo_texture: load_logo_texture(&cc.egui_ctx),
@@ -345,10 +380,21 @@ impl BurnrateApp {
 
     #[cfg(feature = "updater")]
     fn trigger_update_check(&mut self, manual: bool) {
-        if self.update_state.checking {
+        self.trigger_update_check_inner(manual, false);
+    }
+
+    #[cfg(feature = "updater")]
+    fn trigger_update_check_inner(&mut self, manual: bool, supersede: bool) {
+        if (!supersede && self.update_state.checking)
+            || self.update_state.installing.is_some()
+            || self.update_state.pending_relaunch.is_some()
+        {
             return;
         }
+        self.update_check_seq = self.update_check_seq.wrapping_add(1);
+        let seq = self.update_check_seq;
         self.update_state.checking = true;
+        self.last_update_check = Instant::now();
         if manual {
             self.update_state.up_to_date_note = None;
             self.update_state.error = None;
@@ -360,9 +406,103 @@ impl BurnrateApp {
             let result = updater::check_for_updates(channel)
                 .await
                 .map_err(|err| err.to_string());
-            let _ = tx.send(BackendEvent::UpdateChecked { manual, result });
+            let _ = tx.send(BackendEvent::UpdateChecked {
+                seq,
+                manual,
+                result,
+            });
             wake();
         });
+    }
+
+    #[cfg(feature = "updater")]
+    fn trigger_update_install(&mut self, info: crate::models::UpdateInfo) {
+        if self.update_state.installing.is_some() || self.update_state.pending_relaunch.is_some() {
+            return;
+        }
+        let Some(target) = self.update_capability.target().cloned() else {
+            self.update_state.error = Some(
+                self.update_capability
+                    .unsupported_reason()
+                    .unwrap_or("Automatic self-update is not available for this installation.")
+                    .to_string(),
+            );
+            return;
+        };
+        if info.download_url.is_none() {
+            self.update_state.error =
+                Some("No compatible release package was found for this platform.".to_string());
+            return;
+        }
+        self.update_state.installing = Some(updater::UpdatePhase::CheckingChecksum);
+        self.update_state.error = None;
+        self.update_state.up_to_date_note = None;
+        self.auto_install_failed_release_id = None;
+
+        let tx = self.event_tx.clone();
+        let wake = Arc::clone(&self.wake_ui);
+        self.runtime.spawn(async move {
+            let tx_prog = tx.clone();
+            let wake_prog = Arc::clone(&wake);
+            let result = updater::download_and_install_update(&info, &target, move |phase| {
+                let _ = tx_prog.send(BackendEvent::UpdateProgress(phase));
+                wake_prog();
+            })
+            .await;
+            match result {
+                Ok(prepared) => {
+                    let _ = tx.send(BackendEvent::UpdateReadyToReload(prepared));
+                }
+                Err(err) => {
+                    let _ = tx.send(BackendEvent::UpdateInstallFailed {
+                        release_id: info.release_id,
+                        error: format!("{err:#}"),
+                    });
+                }
+            }
+            wake();
+        });
+    }
+
+    #[cfg(feature = "updater")]
+    fn is_busy_for_auto_reload(&self) -> bool {
+        self.account_editor.is_some()
+            || self.login_ui.is_some()
+            || self.confirm_delete_id.is_some()
+            || self.hud_open
+            || !self.fetching_accounts.is_empty()
+    }
+
+    #[cfg(feature = "updater")]
+    fn execute_update_reload(&mut self, prepared: updater::PreparedRelaunch, ctx: &egui::Context) {
+        self.update_state.installing = Some(updater::UpdatePhase::Restarting);
+        self.update_state.pending_relaunch = None;
+        let show_window = self.main_visible;
+        match updater::spawn_relauncher(&prepared, show_window) {
+            Ok(()) => {
+                self.pending_quit = true;
+                self.close_hud(ctx);
+                ctx.send_viewport_cmd(ViewportCommand::RequestPaintWhileHidden);
+                ctx.send_viewport_cmd(ViewportCommand::Close);
+                ctx.request_repaint();
+                // Safety watchdog: if the main viewport is hidden in the tray and winit
+                // defers Close, exit cleanly after 1.5s so the relauncher immediately
+                // boots the updated version.
+                std::thread::spawn(|| {
+                    std::thread::sleep(Duration::from_millis(1500));
+                    std::process::exit(0);
+                });
+            }
+            Err(err) => {
+                // Keep `pending_relaunch` intact so clicking "Restart Now" retries
+                // relaunching the already-installed bundle instead of re-downloading.
+                self.update_state.installing = None;
+                self.update_state.pending_relaunch = Some(prepared);
+                self.update_state.error = Some(format!(
+                    "Update installed, but automatic reload failed: {err:#}. Click Restart Now or restart Burnrate manually."
+                ));
+            }
+        }
     }
 
     fn handle_detect_accounts(&mut self) {
@@ -414,6 +554,11 @@ impl BurnrateApp {
             Ok(saved) => {
                 let insights_turned_on = !self.settings.local_insights && saved.local_insights;
                 let insights_turned_off = self.settings.local_insights && !saved.local_insights;
+                #[cfg(feature = "updater")]
+                let channel_changed = self.settings.update_channel != saved.update_channel;
+                #[cfg(feature = "updater")]
+                let auto_install_turned_on =
+                    !self.settings.auto_install_updates && saved.auto_install_updates;
                 self.settings = saved;
                 self.aws_api_usage = self.state.aws_api_usage();
                 if let Some(ref tray) = self.tray_handle {
@@ -432,6 +577,26 @@ impl BurnrateApp {
                     self.local_usage = None;
                 } else if insights_turned_on {
                     self.trigger_insights_refresh();
+                }
+                #[cfg(feature = "updater")]
+                if channel_changed
+                    && self.update_state.installing.is_none()
+                    && self.update_state.pending_relaunch.is_none()
+                {
+                    self.update_state.available = None;
+                    self.update_state.up_to_date_note = None;
+                    self.update_state.error = None;
+                    self.auto_install_failed_release_id = None;
+                    if std::env::var_os("BURNRATE_NO_UPDATE_CHECK").is_none() {
+                        self.trigger_update_check_inner(false, true);
+                    }
+                } else if auto_install_turned_on
+                    && self.settings.auto_check_updates
+                    && let Some(info) = self.update_state.available.clone()
+                    && self.update_capability.target().is_some()
+                    && info.download_url.is_some()
+                {
+                    self.trigger_update_install(info);
                 }
                 self.trigger_dashboard_refresh(FetchMode::Scheduled);
             }
@@ -902,6 +1067,10 @@ impl BurnrateApp {
                     self.trigger_update_check(true);
                 }
                 TrayAction::Quit => {
+                    #[cfg(feature = "updater")]
+                    if let Some(prepared) = self.update_state.pending_relaunch.take() {
+                        updater::remove_backup_path(&prepared.backup_path);
+                    }
                     self.pending_quit = true;
                     ctx.send_viewport_cmd(ViewportCommand::Close);
                 }
@@ -1030,16 +1199,38 @@ impl BurnrateApp {
                     self.accounts = self.state.list_accounts();
                 }
                 #[cfg(feature = "updater")]
-                BackendEvent::UpdateChecked { manual, result } => {
+                BackendEvent::UpdateChecked {
+                    seq,
+                    manual,
+                    result,
+                } => {
+                    if seq != self.update_check_seq {
+                        continue;
+                    }
                     self.update_state.checking = false;
                     match result {
                         Ok(Some(info)) => {
-                            self.update_state.available = Some(info);
+                            let release_id = info.release_id.clone();
+                            let can_auto_install = !manual
+                                && self.settings.auto_check_updates
+                                && self.settings.auto_install_updates
+                                && self.update_capability.target().is_some()
+                                && info.download_url.is_some()
+                                && self.auto_install_failed_release_id.as_deref()
+                                    != Some(release_id.as_str());
+                            self.update_state.available = Some(info.clone());
                             self.update_state.up_to_date_note = None;
                             self.update_state.error = None;
+                            if can_auto_install {
+                                self.trigger_update_install(info);
+                            }
                         }
                         Ok(None) => {
-                            self.update_state.available = None;
+                            if self.update_state.installing.is_none()
+                                && self.update_state.pending_relaunch.is_none()
+                            {
+                                self.update_state.available = None;
+                            }
                             if manual {
                                 self.update_state.up_to_date_note = Some(format!(
                                     "You are up to date (v{}).",
@@ -1053,6 +1244,28 @@ impl BurnrateApp {
                             }
                         }
                     }
+                }
+                #[cfg(feature = "updater")]
+                BackendEvent::UpdateProgress(phase) => {
+                    self.update_state.installing = Some(phase);
+                }
+                #[cfg(feature = "updater")]
+                BackendEvent::UpdateReadyToReload(prepared) => {
+                    if self.is_busy_for_auto_reload() {
+                        // Don't interrupt an active account edit, OAuth login, HUD
+                        // interaction, delete confirmation, or in-flight AWS fetch;
+                        // reload automatically once idle or when user clicks Restart.
+                        self.update_state.installing = None;
+                        self.update_state.pending_relaunch = Some(prepared);
+                    } else {
+                        self.execute_update_reload(prepared, ctx);
+                    }
+                }
+                #[cfg(feature = "updater")]
+                BackendEvent::UpdateInstallFailed { release_id, error } => {
+                    self.update_state.installing = None;
+                    self.update_state.error = Some(error);
+                    self.auto_install_failed_release_id = Some(release_id);
                 }
                 BackendEvent::SingleAccountError { account_id, error } => {
                     self.fetching_accounts.remove(&account_id);
@@ -1080,6 +1293,21 @@ impl BurnrateApp {
         if self.settings.local_insights && self.last_insights_tick.elapsed() >= insights_interval {
             self.last_insights_tick = Instant::now();
             self.trigger_insights_refresh();
+        }
+        #[cfg(feature = "updater")]
+        {
+            if !self.is_busy_for_auto_reload()
+                && self.update_state.error.is_none()
+                && let Some(prepared) = self.update_state.pending_relaunch.take()
+            {
+                self.execute_update_reload(prepared, ctx);
+            }
+            if self.settings.auto_check_updates
+                && std::env::var_os("BURNRATE_NO_UPDATE_CHECK").is_none()
+                && self.last_update_check.elapsed() >= UPDATE_CHECK_INTERVAL
+            {
+                self.trigger_update_check(false);
+            }
         }
     }
 
@@ -1493,11 +1721,23 @@ impl eframe::App for BurnrateApp {
                 ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
                     ui.spacing_mut().item_spacing.y = 8.0;
 
-                    if let Some(upd) = &self.update_state.available
-                        && ui
+                    if let Some(upd) = &self.update_state.available {
+                        #[cfg(feature = "updater")]
+                        let sidebar_update_label = if self.update_state.pending_relaunch.is_some() {
+                            format!("Restart to apply {}", upd.display_version())
+                        } else if self.update_state.installing.is_some() {
+                            format!("Updating to {}…", upd.display_version())
+                        } else {
+                            format!("Update {} available", upd.display_version())
+                        };
+                        #[cfg(not(feature = "updater"))]
+                        let sidebar_update_label =
+                            format!("Update {} available", upd.display_version());
+
+                        if ui
                             .add(
                                 egui::Button::new(
-                                    RichText::new(format!("Update v{} available", upd.version))
+                                    RichText::new(sidebar_update_label)
                                         .size(11.5)
                                         .color(palette.warn),
                                 )
@@ -1507,9 +1747,10 @@ impl eframe::App for BurnrateApp {
                                 .min_size(Vec2::new(ui.available_width(), 28.0)),
                             )
                             .clicked()
-                    {
-                        self.active_tab = NavTab::Settings;
-                        self.selected_account_id = None;
+                        {
+                            self.active_tab = NavTab::Settings;
+                            self.selected_account_id = None;
+                        }
                     }
 
                     let enabled_count = self.accounts.iter().filter(|a| a.enabled).count();
@@ -1807,6 +2048,20 @@ impl eframe::App for BurnrateApp {
                                     #[cfg(feature = "updater")]
                                     SettingsAction::CheckForUpdates => {
                                         self.trigger_update_check(true);
+                                    }
+                                    #[cfg(feature = "updater")]
+                                    SettingsAction::InstallUpdateNow => {
+                                        if let Some(info) = self.update_state.available.clone() {
+                                            self.trigger_update_install(info);
+                                        }
+                                    }
+                                    #[cfg(feature = "updater")]
+                                    SettingsAction::RestartToApplyUpdate => {
+                                        if let Some(prepared) =
+                                            self.update_state.pending_relaunch.take()
+                                        {
+                                            self.execute_update_reload(prepared, &ctx);
+                                        }
                                     }
                                     SettingsAction::SendTestNotification => {
                                         if !self.sending_test_notif {
