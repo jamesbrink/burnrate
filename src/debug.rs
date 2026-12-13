@@ -16,20 +16,33 @@ pub(crate) fn run(args: &[String]) -> i32 {
         Some("snapshot") => snapshot(),
         Some("insights") => local_insights(),
         Some("aws-budget") => aws_budget(),
+        #[cfg(feature = "updater")]
+        Some("update-status") => update_status(),
         _ => {
+            #[cfg(feature = "updater")]
+            eprintln!(
+                "usage: burnrate debug <env|detect|load|snapshot|insights|aws-budget|update-status>"
+            );
+            #[cfg(not(feature = "updater"))]
             eprintln!("usage: burnrate debug <env|detect|load|snapshot|insights|aws-budget>");
             eprintln!(
-                "  env         report credential-override env vars and resolved provider CLIs"
-            );
-            eprintln!("  detect      run provider auto-detection across macOS/Linux (read-only)");
-            eprintln!("  load        full startup load: detect + merge + orphan GC");
-            eprintln!(
-                "  snapshot    load, then fetch scheduled snapshots (respects AWS cache & cap)"
+                "  env            report credential-override env vars and resolved provider CLIs"
             );
             eprintln!(
-                "  insights    collect scriber 0.18 local usage across all 21 local harnesses"
+                "  detect         run provider auto-detection across macOS/Linux (read-only)"
             );
-            eprintln!("  aws-budget  report this month's Cost Explorer API call count and cap");
+            eprintln!("  load           full startup load: detect + merge + orphan GC");
+            eprintln!(
+                "  snapshot       load, then fetch scheduled snapshots (respects AWS cache & cap)"
+            );
+            eprintln!(
+                "  insights       collect scriber 0.18 local usage across all 21 local harnesses"
+            );
+            eprintln!("  aws-budget     report this month's Cost Explorer API call count and cap");
+            #[cfg(feature = "updater")]
+            eprintln!(
+                "  update-status  report current version, build SHA, and self-update capability"
+            );
             2
         }
     }
@@ -165,6 +178,29 @@ fn aws_budget() -> i32 {
             "capReached": usage.cap_reached(),
         }))
         .expect("serialize aws budget")
+    );
+    0
+}
+
+#[cfg(feature = "updater")]
+fn update_status() -> i32 {
+    let cap = crate::updater::self_update_capability();
+    let (supported, target, reason) = match cap {
+        crate::updater::SelfUpdateCapability::Supported(t) => {
+            (true, Some(t.display_path().display().to_string()), None)
+        }
+        crate::updater::SelfUpdateCapability::Unsupported { reason } => (false, None, Some(reason)),
+    };
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&json!({
+            "version": env!("CARGO_PKG_VERSION"),
+            "buildSha": crate::updater::build_git_sha(),
+            "selfUpdateSupported": supported,
+            "installTarget": target,
+            "unsupportedReason": reason,
+        }))
+        .expect("serialize update status")
     );
     0
 }

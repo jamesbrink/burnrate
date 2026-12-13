@@ -60,8 +60,18 @@ pub(crate) enum BackendEvent {
     TestNotificationResult(Result<(), String>),
     #[cfg(feature = "updater")]
     UpdateChecked {
+        seq: u64,
         manual: bool,
         result: Result<Option<crate::models::UpdateInfo>, String>,
+    },
+    #[cfg(feature = "updater")]
+    UpdateProgress(crate::updater::UpdatePhase),
+    #[cfg(feature = "updater")]
+    UpdateReadyToReload(crate::updater::PreparedRelaunch),
+    #[cfg(feature = "updater")]
+    UpdateInstallFailed {
+        release_id: String,
+        error: String,
     },
     StatusError(String),
 }

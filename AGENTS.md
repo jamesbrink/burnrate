@@ -30,9 +30,9 @@ independent VitePress documentation site).
 - `config.rs` — In-memory `AppConfig`, account ordering (`order_index`),
   `merge_detected`, and isolated managed CLI directories (`<config_dir>/cli/<provider>/<id>`).
 - `storage.rs` — SQLite persistence (`rusqlite =0.39.0`, WAL, foreign keys,
-  `0600` file hardening, schema v6 with seamless migrations from v1–v5 and legacy
+  `0600` file hardening, schema v7 with seamless migrations from v1–v6 and legacy
   `accounts.json`). Stores:
-  - `app_settings` (refresh intervals, theme, menu-bar display mode, auto-update toggle, thresholds, desktop notification defaults, AWS defaults & monthly cap)
+  - `app_settings` (refresh intervals, theme, menu-bar display mode, auto-update check & auto-install toggles, thresholds, desktop notification defaults, AWS defaults & monthly cap)
   - `accounts` (including per-account `notifications_json`) & `aws_categories`
   - `snapshot_cache` (persisted snapshots so app restarts never re-poll billable AWS Cost Explorer!)
   - `aws_api_usage` (per-month `YYYY-MM` count of billable AWS Cost Explorer API requests)
@@ -57,10 +57,13 @@ independent VitePress documentation site).
   (`IconOnly`, `StatusBadge`, `WorstQuota`), macOS Dock/Accessory activation
   policy switching & unbundled Dock icon setup, transparent HUD window config,
   and `summarize_with_display()`.
-- `updater.rs` — Pure-Rust GitHub Releases update checker (Stable & Nightly
-  channels, semver comparison, release notes, platform download link selection).
+- `updater.rs` — Pure-Rust GitHub Releases update checker & in-app self-updater
+  (Stable & Nightly channels, semver + build-SHA/marker deduplication, HTTPS
+  host allowlist, SHA-256 verification, macOS `.app.tar.gz` + `.dmg` fallback +
+  `codesign`/TeamIdentifier validation, Linux ELF arch validation, atomic swap
+  with rollback, and detached PID-waiting relauncher).
 - `debug.rs` — Headless diagnostics CLI:
-  `burnrate debug <env|detect|load|snapshot|insights|aws-budget>`.
+  `burnrate debug <env|detect|load|snapshot|insights|aws-budget|update-status>`.
 
 ### Providers (`src/providers/`)
 

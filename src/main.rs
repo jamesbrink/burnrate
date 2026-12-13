@@ -56,6 +56,10 @@ fn show_fatal_alert(message: &str) {
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    if matches!(args.get(1).map(String::as_str), Some("--version" | "-V")) {
+        println!("burnrate {}", env!("CARGO_PKG_VERSION"));
+        return;
+    }
     if args.get(1).map(String::as_str) == Some("debug") {
         std::process::exit(debug::run(&args[2..]));
     }

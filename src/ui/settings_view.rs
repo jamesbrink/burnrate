@@ -16,6 +16,10 @@ pub(crate) enum SettingsAction {
     SaveSettings(AppSettings),
     #[cfg(feature = "updater")]
     CheckForUpdates,
+    #[cfg(feature = "updater")]
+    InstallUpdateNow,
+    #[cfg(feature = "updater")]
+    RestartToApplyUpdate,
     SendTestNotification,
     ToggleOpenAtLogin(bool),
 }
@@ -25,6 +29,14 @@ pub(crate) struct UpdateUiState {
     #[cfg_attr(not(feature = "updater"), allow(dead_code))]
     pub checking: bool,
     pub available: Option<UpdateInfo>,
+    #[cfg(feature = "updater")]
+    pub installing: Option<crate::updater::UpdatePhase>,
+    #[cfg(feature = "updater")]
+    pub pending_relaunch: Option<crate::updater::PreparedRelaunch>,
+    #[cfg(feature = "updater")]
+    pub self_update_supported: bool,
+    #[cfg(feature = "updater")]
+    pub self_update_unsupported_reason: Option<String>,
     #[cfg_attr(not(feature = "updater"), allow(dead_code))]
     pub up_to_date_note: Option<String>,
     #[cfg_attr(not(feature = "updater"), allow(dead_code))]
@@ -695,8 +707,15 @@ pub(crate) fn render_settings(
                             });
                         },
                         |ui| {
+                            let busy_update = update_state.checking
+                                || update_state.installing.is_some()
+                                || update_state.pending_relaunch.is_some();
                             let check_label = if update_state.checking {
                                 "Checking…"
+                            } else if update_state.installing.is_some() {
+                                "Updating…"
+                            } else if update_state.pending_relaunch.is_some() {
+                                "Ready"
                             } else {
                                 "Check for Updates"
                             };
@@ -704,7 +723,7 @@ pub(crate) fn render_settings(
                                 ui,
                                 palette,
                                 check_label,
-                                !update_state.checking,
+                                !busy_update,
                             )
                             .clicked()
                             {
@@ -716,14 +735,44 @@ pub(crate) fn render_settings(
                     if ui
                         .checkbox(
                             &mut draft.auto_check_updates,
-                            "Automatically check for updates on launch",
+                            "Automatically check for updates",
                         )
                         .on_hover_text(
-                            "Uncheck to disable background GitHub release checks (or set BURNRATE_NO_UPDATE_CHECK=1). Manual Check for Updates stays available.",
+                            "Checks GitHub Releases on launch and periodically in the background (or set BURNRATE_NO_UPDATE_CHECK=1 to suppress).",
                         )
                         .changed()
                     {
                         changed = true;
+                    }
+                    let auto_install_tip = if cfg!(target_os = "macos") {
+                        "Verifies SHA-256 & macOS code signature, replaces Burnrate.app in place, and reloads automatically — no DMG download needed."
+                    } else {
+                        "Verifies SHA-256 checksum & binary integrity, replaces Burnrate in place, and reloads automatically."
+                    };
+                    ui.add_enabled_ui(
+                        draft.auto_check_updates && update_state.self_update_supported,
+                        |ui| {
+                            if ui
+                                .checkbox(
+                                    &mut draft.auto_install_updates,
+                                    "Automatically download, install, and relaunch updates",
+                                )
+                                .on_hover_text(auto_install_tip)
+                                .changed()
+                            {
+                                changed = true;
+                            }
+                        },
+                    );
+                    if !update_state.self_update_supported
+                        && let Some(reason) = &update_state.self_update_unsupported_reason
+                    {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(reason).size(11.0).color(palette.fg_faint),
+                            )
+                            .wrap(),
+                        );
                     }
                     if std::env::var_os("BURNRATE_NO_UPDATE_CHECK").is_some() {
                         ui.label(
@@ -757,36 +806,99 @@ pub(crate) fn render_settings(
                     );
 
                     if let Some(upd) = &update_state.available {
+                        let version_display = upd.display_version();
                         widgets::compact_card_frame(palette).show(ui, |ui| {
                             ui.set_width(ui.available_width());
-                            Sides::new().shrink_left().show(
-                                ui,
-                                |ui| {
-                                    ui.label(
-                                        RichText::new(format!(
-                                            "Burnrate v{} is available (current v{})",
-                                            upd.version, upd.current_version
-                                        ))
-                                        .strong()
-                                        .color(palette.ember),
-                                    );
-                                },
-                                |ui| {
-                                    ui.horizontal(|ui| {
-                                        if let Some(dl) = &upd.download_url
-                                            && widgets::primary_button(ui, palette, "Download")
-                                                .clicked()
-                                        {
-                                            let _ = open::that(dl);
-                                        }
-                                        if widgets::subtle_button(ui, palette, "Release Notes", true)
+                            if let Some(prepared) = &update_state.pending_relaunch {
+                                Sides::new().shrink_left().show(
+                                    ui,
+                                    |ui| {
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "Burnrate {} is installed and ready to relaunch",
+                                                prepared.version_display
+                                            ))
+                                            .strong()
+                                            .color(palette.ok),
+                                        );
+                                    },
+                                    |ui| {
+                                        if widgets::primary_button(ui, palette, "Restart Now")
                                             .clicked()
                                         {
-                                            let _ = open::that(&upd.release_url);
+                                            actions.push(SettingsAction::RestartToApplyUpdate);
                                         }
+                                    },
+                                );
+                            } else if let Some(phase) = &update_state.installing {
+                                ui.vertical(|ui| {
+                                    ui.spacing_mut().item_spacing.y = 6.0;
+                                    ui.horizontal(|ui| {
+                                        ui.spinner();
+                                        ui.label(
+                                            RichText::new(phase.label(&version_display))
+                                                .strong()
+                                                .color(palette.ember),
+                                        );
                                     });
-                                },
-                            );
+                                    let frac = phase.progress_fraction().unwrap_or(0.25);
+                                    widgets::full_width_progress_bar(
+                                        ui,
+                                        palette,
+                                        frac,
+                                        palette.ember,
+                                        6.0,
+                                    );
+                                });
+                            } else {
+                                Sides::new().shrink_left().show(
+                                    ui,
+                                    |ui| {
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "Burnrate {version_display} is available (current v{})",
+                                                upd.current_version
+                                            ))
+                                            .strong()
+                                            .color(palette.ember),
+                                        );
+                                    },
+                                    |ui| {
+                                        ui.horizontal(|ui| {
+                                            if update_state.self_update_supported
+                                                && upd.download_url.is_some()
+                                            {
+                                                if widgets::primary_button(
+                                                    ui,
+                                                    palette,
+                                                    "Update & Restart",
+                                                )
+                                                .clicked()
+                                                {
+                                                    actions.push(SettingsAction::InstallUpdateNow);
+                                                }
+                                            } else if let Some(dl) = &upd.download_url
+                                                && widgets::subtle_button(
+                                                    ui, palette, "Download", true,
+                                                )
+                                                .clicked()
+                                            {
+                                                let _ = open::that(dl);
+                                            }
+                                            if widgets::subtle_button(
+                                                ui,
+                                                palette,
+                                                "Release Notes",
+                                                true,
+                                            )
+                                            .clicked()
+                                            {
+                                                let _ = open::that(&upd.release_url);
+                                            }
+                                        });
+                                    },
+                                );
+                            }
                             if let Some(body) = &upd.body {
                                 ui.add_space(4.0);
                                 ui.add(
@@ -801,8 +913,12 @@ pub(crate) fn render_settings(
                         });
                     } else if let Some(note) = &update_state.up_to_date_note {
                         ui.label(RichText::new(note).size(12.0).color(palette.ok));
-                    } else if let Some(err) = &update_state.error {
-                        ui.label(RichText::new(err).size(12.0).color(palette.crit));
+                    }
+                    if let Some(err) = &update_state.error {
+                        ui.add(
+                            egui::Label::new(RichText::new(err).size(12.0).color(palette.crit))
+                                .wrap(),
+                        );
                     }
                 });
             });

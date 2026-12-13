@@ -13,6 +13,7 @@ keywords = ["usage", "quota", "claude", "codex", "egui"]
 categories = ["command-line-utilities", "gui"]
 include = [
   "/src/**",
+  "/build.rs",
   "/.cargo/config.toml",
   "/Cargo.toml",
   "/Cargo.lock",
@@ -27,6 +28,8 @@ default = ["updater"]
 # Optional GitHub Releases update checker. Build with `--no-default-features`
 # to omit all update-checking code and UI (e.g. for package-manager builds).
 updater = ["dep:semver"]
+# Non-default QA/testing hook enabling loopback update API overrides in release builds.
+test-updater-override = []
 
 [dependencies]
 anyhow = "1"

@@ -20,7 +20,7 @@ use crate::{
     },
 };
 
-const LATEST_SCHEMA_VERSION: i64 = 6;
+const LATEST_SCHEMA_VERSION: i64 = 7;
 
 #[derive(Debug, Clone)]
 pub(crate) struct PersistedSnapshot {
@@ -466,6 +466,18 @@ fn run_migrations(conn: &mut Connection) -> Result<()> {
         )?;
         tx.commit()?;
     }
+    if version < 7 {
+        let tx = conn.transaction()?;
+        tx.execute_batch(
+            r#"
+            ALTER TABLE app_settings ADD COLUMN auto_install_updates INTEGER NOT NULL DEFAULT 1
+                CHECK (auto_install_updates IN (0, 1));
+
+            PRAGMA user_version = 7;
+            "#,
+        )?;
+        tx.commit()?;
+    }
     Ok(())
 }
 
@@ -528,7 +540,8 @@ fn load_settings(conn: &Connection) -> Result<AppSettings> {
                 default_notification_threshold_pct,
                 notify_on_errors,
                 menubar_display,
-                auto_check_updates
+                auto_check_updates,
+                auto_install_updates
             FROM app_settings
             WHERE id = 1
             "#,
@@ -552,6 +565,7 @@ fn load_settings(conn: &Connection) -> Result<AppSettings> {
                     row.get::<_, i64>(14)?,
                     row.get::<_, String>(15)?,
                     row.get::<_, i64>(16)?,
+                    row.get::<_, i64>(17)?,
                 ))
             },
         )
@@ -575,6 +589,7 @@ fn load_settings(conn: &Connection) -> Result<AppSettings> {
         notify_on_errors,
         menubar_display,
         auto_check_updates,
+        auto_install_updates,
     )) = row
     else {
         return Ok(AppSettings::default());
@@ -598,6 +613,7 @@ fn load_settings(conn: &Connection) -> Result<AppSettings> {
         default_notification_threshold_pct: default_notification_threshold_pct.clamp(1.0, 100.0),
         notify_on_errors: int_to_bool(notify_on_errors),
         auto_check_updates: int_to_bool(auto_check_updates),
+        auto_install_updates: int_to_bool(auto_install_updates),
         menubar_display: from_wire(&menubar_display).unwrap_or_default(),
     })
 }
@@ -737,9 +753,10 @@ fn save_config_tx(tx: &Transaction<'_>, config: &AppConfig) -> Result<()> {
             default_notification_threshold_pct,
             notify_on_errors,
             menubar_display,
-            auto_check_updates
+            auto_check_updates,
+            auto_install_updates
         )
-        VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
+        VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)
         ON CONFLICT(id) DO UPDATE SET
             hide_from_dock = excluded.hide_from_dock,
             start_in_tray = excluded.start_in_tray,
@@ -757,7 +774,8 @@ fn save_config_tx(tx: &Transaction<'_>, config: &AppConfig) -> Result<()> {
             default_notification_threshold_pct = excluded.default_notification_threshold_pct,
             notify_on_errors = excluded.notify_on_errors,
             menubar_display = excluded.menubar_display,
-            auto_check_updates = excluded.auto_check_updates
+            auto_check_updates = excluded.auto_check_updates,
+            auto_install_updates = excluded.auto_install_updates
         "#,
         params![
             bool_to_int(config.settings.hide_from_dock),
@@ -777,6 +795,7 @@ fn save_config_tx(tx: &Transaction<'_>, config: &AppConfig) -> Result<()> {
             bool_to_int(config.settings.notify_on_errors),
             to_wire(&config.settings.menubar_display)?,
             bool_to_int(config.settings.auto_check_updates),
+            bool_to_int(config.settings.auto_install_updates),
         ],
     )?;
 
@@ -1166,5 +1185,102 @@ mod tests {
         let stats = store.aws_api_usage_for_month("2026-12", 2).unwrap();
         assert_eq!(stats.requests_used, 2);
         assert!(stats.cap_reached());
+    }
+
+    #[test]
+    fn migrates_v6_database_to_v7_and_round_trips_auto_install_updates() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("burnrate-v6.sqlite");
+        let legacy = dir.path().join("accounts.json");
+
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                r#"
+                CREATE TABLE app_settings (
+                    id INTEGER PRIMARY KEY CHECK (id = 1),
+                    hide_from_dock INTEGER NOT NULL,
+                    update_channel TEXT NOT NULL,
+                    tray_scale REAL NOT NULL,
+                    local_insights INTEGER NOT NULL DEFAULT 1,
+                    start_in_tray INTEGER NOT NULL DEFAULT 1,
+                    theme TEXT NOT NULL DEFAULT 'system',
+                    default_refresh_secs INTEGER NOT NULL DEFAULT 300,
+                    insights_refresh_secs INTEGER NOT NULL DEFAULT 600,
+                    aws_default_policy_json TEXT NOT NULL DEFAULT '{"mode":"interval","seconds":86400}',
+                    aws_monthly_request_cap INTEGER NOT NULL DEFAULT 60,
+                    warning_threshold_pct REAL NOT NULL DEFAULT 20.0,
+                    critical_threshold_pct REAL NOT NULL DEFAULT 5.0,
+                    notifications_enabled INTEGER NOT NULL DEFAULT 1,
+                    default_notification_threshold_pct REAL NOT NULL DEFAULT 80.0,
+                    notify_on_errors INTEGER NOT NULL DEFAULT 1,
+                    menubar_display TEXT NOT NULL DEFAULT 'status-badge',
+                    auto_check_updates INTEGER NOT NULL DEFAULT 1
+                );
+                INSERT INTO app_settings (id, hide_from_dock, update_channel, tray_scale)
+                VALUES (1, 1, 'stable', 1.0);
+                CREATE TABLE accounts (
+                    id TEXT PRIMARY KEY,
+                    provider TEXT NOT NULL,
+                    label TEXT NOT NULL,
+                    enabled INTEGER NOT NULL,
+                    auto_detected INTEGER NOT NULL,
+                    credential_path TEXT,
+                    endpoint_override TEXT,
+                    secret_storage TEXT NOT NULL,
+                    keyring_account TEXT,
+                    plaintext_secret TEXT,
+                    email TEXT,
+                    config_dir TEXT,
+                    aws_profile TEXT,
+                    aws_region TEXT,
+                    aws_monthly_budget_usd REAL,
+                    order_index INTEGER,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    copilot_plan TEXT,
+                    copilot_custom_limit REAL,
+                    refresh_policy_json TEXT NOT NULL DEFAULT '{"mode":"inherit"}',
+                    monthly_budget_usd REAL,
+                    notification_config_json TEXT NOT NULL DEFAULT '{}'
+                );
+                CREATE TABLE aws_categories (
+                    account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+                    position INTEGER NOT NULL,
+                    id TEXT NOT NULL,
+                    label TEXT NOT NULL,
+                    enabled INTEGER NOT NULL,
+                    filter_json TEXT NOT NULL,
+                    group_by_json TEXT,
+                    PRIMARY KEY (account_id, id)
+                );
+                CREATE TABLE snapshot_cache (
+                    account_id TEXT PRIMARY KEY,
+                    snapshot_json TEXT NOT NULL,
+                    fetched_at_ms INTEGER NOT NULL,
+                    account_revision_ms INTEGER NOT NULL
+                );
+                CREATE TABLE aws_api_usage (
+                    month_key TEXT PRIMARY KEY,
+                    request_count INTEGER NOT NULL DEFAULT 0
+                );
+                PRAGMA user_version = 6;
+                "#,
+            )
+            .unwrap();
+        }
+
+        let store = ConfigStore::open_at(db_path.clone(), legacy.clone()).unwrap();
+        let mut cfg = store.load_config().unwrap();
+        assert!(cfg.settings.auto_check_updates);
+        assert!(cfg.settings.auto_install_updates);
+
+        cfg.settings.auto_install_updates = false;
+        store.save_config(&cfg).unwrap();
+        drop(store);
+
+        let reopened = ConfigStore::open_at(db_path, legacy).unwrap();
+        let reloaded = reopened.load_config().unwrap();
+        assert!(!reloaded.settings.auto_install_updates);
     }
 }

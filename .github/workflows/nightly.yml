@@ -53,9 +53,10 @@ jobs:
           security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
           security list-keychains -d user -s "$KEYCHAIN_PATH" $(security list-keychains -d user | tr -d '"')
           rm -f "$CERT_PATH"
-      - name: Build universal macOS DMG
+      - name: Build universal macOS DMG & self-update archive
         env:
           BURNRATE_UNIVERSAL: "1"
+          BURNRATE_GIT_SHA: ${{ env.TARGET_SHA }}
           APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
         run: ./scripts/package-dmg
       - name: Clean up temporary signing keychain
@@ -66,11 +67,13 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           dmg="$(find target/release/bundle -name '*.dmg' | head -1)"
+          app_tarball="${dmg%.dmg}.app.tar.gz"
           (cd "$(dirname "$dmg")" && shasum -a 256 "$(basename "$dmg")") > "${dmg}.sha256"
+          (cd "$(dirname "$app_tarball")" && shasum -a 256 "$(basename "$app_tarball")") > "${app_tarball}.sha256"
           gh release delete nightly --yes || true
           git tag -f nightly "$TARGET_SHA"
           git push -f origin nightly
-          gh release create nightly "$dmg" "${dmg}.sha256" \
+          gh release create nightly "$dmg" "${dmg}.sha256" "$app_tarball" "${app_tarball}.sha256" \
             --prerelease \
             --title "Burnrate Nightly (${TARGET_SHA::7})" \
             --notes "Automated nightly build from \`main\` (${TARGET_SHA})."

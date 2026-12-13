@@ -484,6 +484,9 @@ pub struct AppSettings {
     /// Whether to automatically check GitHub Releases for updates on launch. Default: true.
     #[serde(default = "default_true")]
     pub auto_check_updates: bool,
+    /// Whether to automatically download, install, and relaunch when an update is available. Default: true.
+    #[serde(default = "default_true")]
+    pub auto_install_updates: bool,
     /// What to display next to the menu-bar icon (macOS). Default: StatusBadge.
     #[serde(default)]
     pub menubar_display: MenuBarDisplay,
@@ -508,6 +511,7 @@ impl Default for AppSettings {
             default_notification_threshold_pct: default_notification_threshold_pct(),
             notify_on_errors: true,
             auto_check_updates: true,
+            auto_install_updates: true,
             menubar_display: MenuBarDisplay::default(),
         }
     }
@@ -1112,15 +1116,41 @@ pub struct LocalToolUsage {
     pub count: i64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UpdateInfo {
     pub version: String,
+    #[serde(default)]
+    pub release_id: String,
     pub current_version: String,
     pub body: Option<String>,
     pub date: Option<String>,
     pub release_url: String,
     pub download_url: Option<String>,
+    #[serde(default)]
+    pub asset_name: Option<String>,
+    #[serde(default)]
+    pub asset_size: Option<u64>,
+    #[serde(default)]
+    pub sha256: Option<String>,
+    #[serde(default)]
+    pub sha256_url: Option<String>,
+}
+
+impl UpdateInfo {
+    /// Human-readable version label (e.g. `"v0.2.3"` for semver, `"nightly (316b608)"` for nightly).
+    #[cfg_attr(not(feature = "updater"), allow(dead_code))]
+    pub fn display_version(&self) -> String {
+        let trimmed = self.version.trim();
+        if trimmed.starts_with('v')
+            || trimmed.to_ascii_lowercase().starts_with("nightly")
+            || trimmed.is_empty()
+        {
+            trimmed.to_string()
+        } else {
+            format!("v{trimmed}")
+        }
+    }
 }
 
 #[cfg(test)]

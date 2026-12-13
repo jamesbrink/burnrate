@@ -182,17 +182,23 @@ pub(crate) fn render_hud_with_height(
                                     .color(palette.fg_faint),
                             );
                         }
-                        if let Some(upd) = update_available
-                            && ui
+                        if let Some(upd) = update_available {
+                            let full_ver = upd.display_version();
+                            let compact_ver = if full_ver.to_ascii_lowercase().starts_with("nightly")
+                            {
+                                "nightly".to_string()
+                            } else {
+                                full_ver.clone()
+                            };
+                            if ui
                                 .small_button(
-                                    RichText::new(format!("v{}", upd.version))
-                                        .size(10.0)
-                                        .color(palette.ember),
+                                    RichText::new(compact_ver).size(10.0).color(palette.ember),
                                 )
-                                .on_hover_text("Update available — open Settings")
+                                .on_hover_text(format!("Update {full_ver} available — open Settings"))
                                 .clicked()
-                        {
-                            left = Some(HudAction::OpenSettings);
+                            {
+                                left = Some(HudAction::OpenSettings);
+                            }
                         }
                     });
                     left

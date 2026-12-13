@@ -73,7 +73,7 @@ jobs:
           BURNRATE_UNIVERSAL: "1"
           APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
         run: ./scripts/package-dmg
-      - name: Notarize and staple macOS DMG
+      - name: Notarize and staple macOS app & DMG
         env:
           APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
           APPLE_ID: ${{ secrets.APPLE_ID }}
@@ -90,18 +90,31 @@ jobs:
             --password "$APPLE_PASSWORD" \
             --team-id "$APPLE_TEAM_ID" \
             --wait
-          xcrun stapler staple "$dmg"
-          xcrun stapler validate "$dmg"
+          for target_item in "$dmg" "target/release/bundle/Burnrate.app"; do
+            for attempt in 1 2 3; do
+              if xcrun stapler staple "$target_item" && xcrun stapler validate "$target_item"; then
+                break
+              fi
+              if [ "$attempt" -eq 3 ]; then
+                exit 1
+              fi
+              echo "Stapler retry $attempt for $target_item..."
+              sleep 10
+            done
+          done
       - name: Clean up temporary signing keychain
         if: always() && env.KEYCHAIN_PATH != ''
         run: security delete-keychain "$KEYCHAIN_PATH" || true
-      - name: Upload macOS DMG
+      - name: Package self-update archive & upload macOS release assets
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           dmg="$(find target/release/bundle -name '*.dmg' | head -1)"
+          app_tarball="${dmg%.dmg}.app.tar.gz"
+          COPYFILE_DISABLE=1 tar -czf "$app_tarball" -C "$(dirname "$dmg")" Burnrate.app
           (cd "$(dirname "$dmg")" && shasum -a 256 "$(basename "$dmg")") > "${dmg}.sha256"
-          gh release upload "$RELEASE_TAG" "$dmg" "${dmg}.sha256" --clobber
+          (cd "$(dirname "$app_tarball")" && shasum -a 256 "$(basename "$app_tarball")") > "${app_tarball}.sha256"
+          gh release upload "$RELEASE_TAG" "$dmg" "${dmg}.sha256" "$app_tarball" "${app_tarball}.sha256" --clobber
 
   build-linux:
     needs: prepare-release
