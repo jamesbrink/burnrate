@@ -454,6 +454,8 @@ mod tests {
                     secret: None,
                     aws_profile: None,
                     aws_region: None,
+                    aws_categories: Vec::new(),
+                    copy_aws_categories_from: None,
                     monthly_budget_usd: None,
                     copilot_plan: None,
                     copilot_custom_limit: None,

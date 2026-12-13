@@ -15,13 +15,16 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::{
+    autostart,
     models::{
         AWS_MIN_REFRESH_INTERVAL_SECS, AccountConfig, AccountInput, AccountNotificationConfig,
-        AccountView, AppSettings, AwsApiUsageStats, CopilotPlan, DashboardState, LocalUsageReport,
-        MenuBarDisplay, ProviderKind, RefreshPolicy, SecretStorageMode, SnapshotStatus,
-        ThemePreference, TraySummary, UpdateChannel, UsageBucketSnapshot, UsageSnapshot,
+        AccountView, AppSettings, AwsApiUsageStats, AwsCategoryConfig, AwsCostFilter,
+        BucketNotificationRule, CopilotPlan, DashboardState, LocalUsageReport, MenuBarDisplay,
+        ProviderKind, RefreshPolicy, SecretStorageMode, SnapshotStatus, ThemePreference,
+        TraySummary, UpdateChannel, UsageBucketSnapshot, UsageSnapshot,
     },
-    providers::FetchMode,
+    notifications,
+    providers::{FetchMode, aws as aws_provider},
     state::AppState,
 };
 
@@ -31,6 +34,7 @@ use crate::{
 pub(crate) enum AgentRequest {
     Status(StatusParams),
     Alerts(AlertsParams),
+    SendTestNotification,
     Refresh(RefreshParams),
     AccountsList,
     AccountGet(AccountIdParams),
@@ -42,6 +46,7 @@ pub(crate) enum AgentRequest {
     AccountsReorder(AccountsReorderParams),
     Insights,
     AwsBudget,
+    AwsProfiles,
     SettingsGet,
     SettingsUpdate(SettingsPatch),
 }
@@ -111,6 +116,10 @@ pub(crate) struct AccountAddParams {
     #[serde(default)]
     pub aws_region: Option<String>,
     #[serde(default)]
+    pub aws_categories: Vec<AwsCategoryConfig>,
+    #[serde(default)]
+    pub copy_aws_categories_from: Option<String>,
+    #[serde(default)]
     pub monthly_budget_usd: Option<f64>,
     #[serde(default)]
     pub copilot_plan: Option<CopilotPlan>,
@@ -133,6 +142,8 @@ impl fmt::Debug for AccountAddParams {
             .field("secret", &self.secret.as_ref().map(|_| "<redacted>"))
             .field("aws_profile", &self.aws_profile)
             .field("aws_region", &self.aws_region)
+            .field("aws_categories", &self.aws_categories)
+            .field("copy_aws_categories_from", &self.copy_aws_categories_from)
             .field("monthly_budget_usd", &self.monthly_budget_usd)
             .field("copilot_plan", &self.copilot_plan)
             .field("copilot_custom_limit", &self.copilot_custom_limit)
@@ -140,6 +151,21 @@ impl fmt::Debug for AccountAddParams {
             .field("notifications", &self.notifications)
             .finish()
     }
+}
+
+/// Partial upsert for a single per-bucket notification rule. When
+/// `threshold_used_pct` is `None`, the server preserves any existing rule's
+/// threshold (or falls back to the account / global default).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct BucketRuleUpsert {
+    pub bucket_key: String,
+    #[serde(default)]
+    pub label: Option<String>,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub threshold_used_pct: Option<f64>,
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -157,6 +183,12 @@ pub(crate) struct AccountUpdateParams {
     #[serde(default)]
     pub aws_region: Option<Option<String>>,
     #[serde(default)]
+    pub aws_categories: Option<Vec<AwsCategoryConfig>>,
+    #[serde(default)]
+    pub aws_category_upserts: Vec<AwsCategoryConfig>,
+    #[serde(default)]
+    pub copy_aws_categories_from: Option<String>,
+    #[serde(default)]
     pub monthly_budget_usd: Option<Option<f64>>,
     #[serde(default)]
     pub copilot_plan: Option<Option<CopilotPlan>>,
@@ -171,6 +203,12 @@ pub(crate) struct AccountUpdateParams {
     #[serde(default)]
     pub notify_on_error: Option<bool>,
     #[serde(default)]
+    pub bucket_rules: Option<Vec<BucketNotificationRule>>,
+    #[serde(default)]
+    pub bucket_rule_upserts: Vec<BucketRuleUpsert>,
+    #[serde(default)]
+    pub bucket_rule_removals: Vec<String>,
+    #[serde(default)]
     pub secret_storage: Option<SecretStorageMode>,
     #[serde(default)]
     pub secret: Option<String>,
@@ -183,6 +221,9 @@ impl AccountUpdateParams {
             && self.endpoint_override.is_none()
             && self.aws_profile.is_none()
             && self.aws_region.is_none()
+            && self.aws_categories.is_none()
+            && self.aws_category_upserts.is_empty()
+            && self.copy_aws_categories_from.is_none()
             && self.monthly_budget_usd.is_none()
             && self.copilot_plan.is_none()
             && self.copilot_custom_limit.is_none()
@@ -190,6 +231,9 @@ impl AccountUpdateParams {
             && self.notifications_enabled.is_none()
             && self.notification_threshold_used_pct.is_none()
             && self.notify_on_error.is_none()
+            && self.bucket_rules.is_none()
+            && self.bucket_rule_upserts.is_empty()
+            && self.bucket_rule_removals.is_empty()
             && self.secret_storage.is_none()
             && self.secret.is_none()
     }
@@ -204,6 +248,9 @@ impl fmt::Debug for AccountUpdateParams {
             .field("endpoint_override", &self.endpoint_override)
             .field("aws_profile", &self.aws_profile)
             .field("aws_region", &self.aws_region)
+            .field("aws_categories", &self.aws_categories)
+            .field("aws_category_upserts", &self.aws_category_upserts)
+            .field("copy_aws_categories_from", &self.copy_aws_categories_from)
             .field("monthly_budget_usd", &self.monthly_budget_usd)
             .field("copilot_plan", &self.copilot_plan)
             .field("copilot_custom_limit", &self.copilot_custom_limit)
@@ -214,6 +261,9 @@ impl fmt::Debug for AccountUpdateParams {
                 &self.notification_threshold_used_pct,
             )
             .field("notify_on_error", &self.notify_on_error)
+            .field("bucket_rules", &self.bucket_rules)
+            .field("bucket_rule_upserts", &self.bucket_rule_upserts)
+            .field("bucket_rule_removals", &self.bucket_rule_removals)
             .field("secret_storage", &self.secret_storage)
             .field("secret", &self.secret.as_ref().map(|_| "<redacted>"))
             .finish()
@@ -227,6 +277,8 @@ pub(crate) struct SettingsPatch {
     pub hide_from_dock: Option<bool>,
     #[serde(default)]
     pub start_in_tray: Option<bool>,
+    #[serde(default)]
+    pub open_at_login: Option<bool>,
     #[serde(default)]
     pub theme: Option<ThemePreference>,
     #[serde(default)]
@@ -334,6 +386,20 @@ pub(crate) struct RefreshResponse {
     pub scope: String,
     pub snapshots: Vec<UsageSnapshot>,
     pub aws_api_usage: AwsBudgetResponse,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct AwsProfilesResponse {
+    pub profiles: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct TestNotificationResponse {
+    pub sent: bool,
+    pub source: String,
+    pub detail: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -497,6 +563,23 @@ pub(crate) async fn execute(
             };
             Ok((serde_json::to_value(resp)?, sync))
         }
+        AgentRequest::SendTestNotification => {
+            let result =
+                tokio::task::spawn_blocking(notifications::send_test_notification_blocking)
+                    .await
+                    .map_err(|err| anyhow!("test notification task panicked: {err}"))?;
+            match result {
+                Ok(()) => {
+                    let resp = TestNotificationResponse {
+                        sent: true,
+                        source: source.to_string(),
+                        detail: "Test desktop notification delivered.".to_string(),
+                    };
+                    Ok((serde_json::to_value(resp)?, None))
+                }
+                Err(msg) => bail!("failed to deliver test notification: {msg}"),
+            }
+        }
         AgentRequest::Refresh(params) => {
             if let Some(selector) = params.account_id {
                 let account = resolve_account(state, &selector)?;
@@ -596,11 +679,37 @@ pub(crate) async fn execute(
                 validate_endpoint_override(url)?;
             }
             validate_provider_refresh_policy(params.provider, params.refresh_policy)?;
-            if let Some(pct) = params.notifications.default_threshold_used_pct
+            let mut notifications = params.notifications;
+            if let Some(pct) = notifications.default_threshold_used_pct
                 && (!pct.is_finite() || !(1.0..=100.0).contains(&pct))
             {
                 bail!("notification threshold must be between 1 and 100");
             }
+            validate_bucket_rules(&notifications.bucket_rules)?;
+            normalize_and_dedup_bucket_rules(&mut notifications.bucket_rules, params.provider);
+            if params.provider != ProviderKind::Aws
+                && (!params.aws_categories.is_empty() || params.copy_aws_categories_from.is_some())
+            {
+                bail!(
+                    "AWS categories can only be configured on `aws` accounts (got `{}`)",
+                    params.provider.as_str()
+                );
+            }
+            let mut aws_categories = if let Some(ref copy_from) = params.copy_aws_categories_from {
+                let source_acc = resolve_account(state, copy_from)?;
+                if source_acc.provider != ProviderKind::Aws {
+                    bail!(
+                        "cannot copy AWS categories from non-AWS account `{}` ({})",
+                        source_acc.label,
+                        source_acc.provider.as_str()
+                    );
+                }
+                source_acc.aws_categories
+            } else {
+                Vec::new()
+            };
+            merge_aws_categories(&mut aws_categories, params.aws_categories);
+            validate_aws_categories(&aws_categories)?;
             let (aws_monthly_budget_usd, monthly_budget_usd) =
                 if params.provider == ProviderKind::Aws {
                     (params.monthly_budget_usd, None)
@@ -620,12 +729,12 @@ pub(crate) async fn execute(
                 aws_profile: params.aws_profile,
                 aws_region: params.aws_region,
                 aws_monthly_budget_usd,
-                aws_categories: Vec::new(),
+                aws_categories,
                 copilot_plan: params.copilot_plan,
                 copilot_custom_limit: params.copilot_custom_limit,
                 refresh_policy: params.refresh_policy,
                 monthly_budget_usd,
-                notifications: params.notifications,
+                notifications,
             };
             let views = state.save_account(input)?;
             let created = views
@@ -737,6 +846,97 @@ pub(crate) async fn execute(
             if let Some(notify_err) = params.notify_on_error {
                 notifications.notify_on_error = notify_err;
             }
+            if let Some(mut replaced_rules) = params.bucket_rules {
+                validate_bucket_rules(&replaced_rules)?;
+                normalize_and_dedup_bucket_rules(&mut replaced_rules, existing.provider);
+                notifications.bucket_rules = replaced_rules;
+            }
+            if !params.bucket_rule_upserts.is_empty() {
+                let global_default = state.settings().default_notification_threshold_pct;
+                for upsert in params.bucket_rule_upserts {
+                    if upsert.bucket_key.trim().is_empty() {
+                        bail!("bucket rule `bucketKey` cannot be empty");
+                    }
+                    if let Some(pct) = upsert.threshold_used_pct
+                        && (!pct.is_finite() || !(1.0..=100.0).contains(&pct))
+                    {
+                        bail!(
+                            "bucket rule `{}` threshold must be between 1 and 100",
+                            upsert.bucket_key
+                        );
+                    }
+                    let canonical_key =
+                        canonicalize_bucket_key(&upsert.bucket_key, Some(existing.provider));
+                    let existing_pos = notifications
+                        .bucket_rules
+                        .iter()
+                        .position(|r| r.bucket_key.eq_ignore_ascii_case(&canonical_key));
+                    let resolved_threshold = upsert
+                        .threshold_used_pct
+                        .or_else(|| {
+                            existing_pos.map(|i| notifications.bucket_rules[i].threshold_used_pct)
+                        })
+                        .or(notifications.default_threshold_used_pct)
+                        .unwrap_or(global_default);
+                    let mut rule = BucketNotificationRule {
+                        bucket_key: upsert.bucket_key,
+                        label: upsert.label.unwrap_or_default(),
+                        enabled: upsert.enabled,
+                        threshold_used_pct: resolved_threshold,
+                    };
+                    normalize_bucket_rule_for_provider(&mut rule, existing.provider);
+                    if let Some(pos) = existing_pos {
+                        notifications.bucket_rules[pos] = rule;
+                    } else {
+                        notifications.bucket_rules.push(rule);
+                    }
+                }
+            }
+            if !params.bucket_rule_removals.is_empty() {
+                for key in &params.bucket_rule_removals {
+                    let canonical = canonicalize_bucket_key(key, Some(existing.provider));
+                    notifications.bucket_rules.retain(|r| {
+                        !r.bucket_key.eq_ignore_ascii_case(key.trim())
+                            && !r.bucket_key.eq_ignore_ascii_case(&canonical)
+                    });
+                }
+            }
+
+            let aws_cat_touched = params.aws_categories.is_some()
+                || !params.aws_category_upserts.is_empty()
+                || params.copy_aws_categories_from.is_some();
+            if aws_cat_touched && existing.provider != ProviderKind::Aws {
+                bail!(
+                    "AWS categories can only be configured on `aws` accounts (`{}` is `{}`)",
+                    existing.label,
+                    existing.provider.as_str()
+                );
+            }
+            if params.aws_categories.is_some() && params.copy_aws_categories_from.is_some() {
+                bail!(
+                    "cannot specify both `awsCategories` and `copyAwsCategoriesFrom` in the same update"
+                );
+            }
+
+            let mut aws_categories = if let Some(replaced) = params.aws_categories {
+                replaced
+            } else if let Some(ref copy_from) = params.copy_aws_categories_from {
+                let source_acc = resolve_account(state, copy_from)?;
+                if source_acc.provider != ProviderKind::Aws {
+                    bail!(
+                        "cannot copy AWS categories from non-AWS account `{}` ({})",
+                        source_acc.label,
+                        source_acc.provider.as_str()
+                    );
+                }
+                source_acc.aws_categories
+            } else {
+                existing.aws_categories.clone()
+            };
+            if !params.aws_category_upserts.is_empty() {
+                merge_aws_categories(&mut aws_categories, params.aws_category_upserts);
+            }
+            validate_aws_categories(&aws_categories)?;
 
             let input = AccountInput {
                 id: Some(existing.id.clone()),
@@ -749,7 +949,7 @@ pub(crate) async fn execute(
                 aws_profile,
                 aws_region,
                 aws_monthly_budget_usd,
-                aws_categories: existing.aws_categories.clone(),
+                aws_categories,
                 copilot_plan,
                 copilot_custom_limit,
                 refresh_policy,
@@ -776,7 +976,18 @@ pub(crate) async fn execute(
             Ok((serde_json::to_value(resp)?, Some(sync)))
         }
         AgentRequest::AccountsReorder(params) => {
-            let views = state.reorder_accounts(&params.ids)?;
+            if params.ids.is_empty() {
+                bail!("reorder requires at least one account id or label");
+            }
+            let mut resolved_ids = Vec::with_capacity(params.ids.len());
+            let mut seen = std::collections::HashSet::new();
+            for selector in &params.ids {
+                let acc = resolve_account(state, selector)?;
+                if seen.insert(acc.id.clone()) {
+                    resolved_ids.push(acc.id);
+                }
+            }
+            let views = state.reorder_accounts(&resolved_ids)?;
             let sync = state.cached_dashboard();
             Ok((serde_json::to_value(views)?, Some(sync)))
         }
@@ -788,14 +999,33 @@ pub(crate) async fn execute(
             let usage: AwsBudgetResponse = state.aws_api_usage().into();
             Ok((serde_json::to_value(usage)?, None))
         }
+        AgentRequest::AwsProfiles => {
+            let resp = AwsProfilesResponse {
+                profiles: aws_provider::discover_aws_profiles(),
+            };
+            Ok((serde_json::to_value(resp)?, None))
+        }
         AgentRequest::SettingsGet => {
             let settings = state.settings();
             Ok((serde_json::to_value(settings)?, None))
         }
         AgentRequest::SettingsUpdate(patch) => {
-            let mut next = state.settings();
+            let open_at_login = patch.open_at_login;
+            let prev = state.settings();
+            let mut next = prev.clone();
             apply_settings_patch(&mut next, patch)?;
             let saved = state.save_settings(next)?;
+            if let Some(enabled) = open_at_login {
+                let autostart_res =
+                    tokio::task::spawn_blocking(move || autostart::set_enabled(enabled))
+                        .await
+                        .map_err(|err| anyhow!("autostart task panicked: {err}"))
+                        .and_then(|res| res);
+                if let Err(err) = autostart_res {
+                    let _ = state.save_settings(prev);
+                    return Err(err);
+                }
+            }
             let sync = state.cached_dashboard();
             Ok((serde_json::to_value(saved)?, Some(sync)))
         }
@@ -978,6 +1208,279 @@ pub(crate) fn parse_provider_kind(raw: &str) -> Result<ProviderKind> {
     })
 }
 
+fn validate_bucket_rules(rules: &[BucketNotificationRule]) -> Result<()> {
+    for rule in rules {
+        if rule.bucket_key.trim().is_empty() {
+            bail!("bucket rule `bucketKey` cannot be empty");
+        }
+        if !rule.threshold_used_pct.is_finite() || !(1.0..=100.0).contains(&rule.threshold_used_pct)
+        {
+            bail!(
+                "bucket rule `{}` threshold must be between 1 and 100",
+                rule.bucket_key
+            );
+        }
+    }
+    Ok(())
+}
+
+fn validate_aws_categories(categories: &[AwsCategoryConfig]) -> Result<()> {
+    let mut seen_ids = std::collections::HashSet::new();
+    for cat in categories {
+        let id = cat.id.trim();
+        if id.is_empty() {
+            bail!("AWS category `id` cannot be empty");
+        }
+        if !seen_ids.insert(id.to_ascii_lowercase()) {
+            bail!("duplicate AWS category id `{id}`");
+        }
+        if cat.label.trim().is_empty() {
+            bail!("AWS category `{id}` label cannot be empty");
+        }
+        if !id.eq_ignore_ascii_case("all-aws") {
+            let (key, values) = match &cat.filter {
+                AwsCostFilter::Dimension { key, values }
+                | AwsCostFilter::Tag { key, values }
+                | AwsCostFilter::CostCategory { key, values } => (key, values),
+            };
+            if key.trim().is_empty() {
+                bail!("AWS category `{id}` filter key cannot be empty");
+            }
+            if !values.iter().any(|v| !v.trim().is_empty()) {
+                bail!("AWS category `{id}` must include at least one non-empty filter value");
+            }
+        }
+    }
+    Ok(())
+}
+
+fn normalize_and_dedup_bucket_rules(
+    rules: &mut Vec<BucketNotificationRule>,
+    provider: ProviderKind,
+) {
+    let mut deduped: Vec<BucketNotificationRule> = Vec::with_capacity(rules.len());
+    for mut rule in std::mem::take(rules) {
+        normalize_bucket_rule_for_provider(&mut rule, provider);
+        if let Some(pos) = deduped
+            .iter()
+            .position(|existing| existing.bucket_key.eq_ignore_ascii_case(&rule.bucket_key))
+        {
+            deduped[pos] = rule;
+        } else {
+            deduped.push(rule);
+        }
+    }
+    *rules = deduped;
+}
+
+fn merge_aws_categories(target: &mut Vec<AwsCategoryConfig>, incoming: Vec<AwsCategoryConfig>) {
+    for cat in incoming {
+        if let Some(pos) = target
+            .iter()
+            .position(|existing| existing.id.eq_ignore_ascii_case(&cat.id))
+        {
+            target[pos] = cat;
+        } else {
+            target.push(cat);
+        }
+    }
+}
+
+fn canonicalize_bucket_key(raw: &str, provider: Option<ProviderKind>) -> String {
+    let trimmed = raw.trim();
+    if let Some(p) = provider {
+        // Direct match against known provider default bucket keys or labels
+        for &(key, label) in p.default_notification_buckets() {
+            if key.eq_ignore_ascii_case(trimmed) || label.eq_ignore_ascii_case(trimmed) {
+                return key.to_string();
+            }
+        }
+        // Ergonomic aliases like `5h` / `7d` / `weekly`
+        let lower = trimmed.to_ascii_lowercase();
+        match (p, lower.as_str()) {
+            (ProviderKind::ClaudeCode, "5h" | "5-hour" | "session") => {
+                return "session-5h".to_string();
+            }
+            (ProviderKind::ClaudeCode, "7d" | "7-day" | "weekly") => return "weekly".to_string(),
+            (ProviderKind::Codex, "5h" | "5-hour" | "primary") => {
+                return "codex-primary".to_string();
+            }
+            (ProviderKind::Codex, "7d" | "7-day" | "weekly" | "secondary") => {
+                return "codex-secondary".to_string();
+            }
+            (ProviderKind::Aws, "mtd" | "month-to-date" | "aws") => return "aws-mtd".to_string(),
+            _ => {}
+        }
+    }
+    trimmed.to_string()
+}
+
+fn normalize_bucket_rule_for_provider(rule: &mut BucketNotificationRule, provider: ProviderKind) {
+    let original_key = rule.bucket_key.clone();
+    let canonical = canonicalize_bucket_key(&original_key, Some(provider));
+    rule.bucket_key = canonical.clone();
+    if rule.label.trim().is_empty()
+        || rule.label.eq_ignore_ascii_case(&original_key)
+        || rule.label.eq_ignore_ascii_case(&canonical)
+    {
+        if let Some(&(_, default_label)) = provider
+            .default_notification_buckets()
+            .iter()
+            .find(|&&(k, _)| k.eq_ignore_ascii_case(&canonical))
+        {
+            rule.label = default_label.to_string();
+        } else if rule.label.trim().is_empty() {
+            rule.label = canonical;
+        }
+    }
+}
+
+/// Parse an ergonomic CLI per-bucket rule spec into a partial upsert:
+/// - `<key>:<pct>` (e.g. `session-5h:85`, `5h:80`, `weekly:90`)
+/// - `<key>:off` or `<key>:on` (leaves `threshold_used_pct: None` so existing threshold is preserved)
+/// - `<key>:on:<pct>` or `<key>:off:<pct>`
+pub(crate) fn parse_bucket_rule_upsert_spec(spec: &str) -> Result<BucketRuleUpsert> {
+    let parts: Vec<&str> = spec.split(':').map(str::trim).collect();
+    if parts.len() < 2 || parts.len() > 3 || parts[0].is_empty() {
+        bail!(
+            "invalid --bucket-rule `{spec}`; expected `<bucket>:<pct|on|off>` or `<bucket>:<on|off>:<pct>` (e.g. `session-5h:85` or `weekly:off`)"
+        );
+    }
+    let key = parts[0].to_string();
+
+    let (enabled, threshold) = if parts.len() == 2 {
+        match parts[1].to_ascii_lowercase().as_str() {
+            "on" | "true" | "yes" => (true, None),
+            "off" | "false" | "no" => (false, None),
+            raw_num => {
+                let pct = raw_num.trim_end_matches('%').parse::<f64>().map_err(|_| {
+                    anyhow!("invalid threshold `{raw_num}` in --bucket-rule `{spec}`")
+                })?;
+                (true, Some(pct))
+            }
+        }
+    } else {
+        let enabled = match parts[1].to_ascii_lowercase().as_str() {
+            "on" | "true" | "yes" => true,
+            "off" | "false" | "no" => false,
+            other => bail!("invalid state `{other}` in --bucket-rule `{spec}` (use `on` or `off`)"),
+        };
+        let pct = parts[2]
+            .trim_end_matches('%')
+            .parse::<f64>()
+            .map_err(|_| anyhow!("invalid threshold `{}` in --bucket-rule `{spec}`", parts[2]))?;
+        (enabled, Some(pct))
+    };
+
+    if let Some(pct) = threshold
+        && (!pct.is_finite() || !(1.0..=100.0).contains(&pct))
+    {
+        bail!("bucket rule threshold must be between 1 and 100 (got `{spec}`)");
+    }
+
+    Ok(BucketRuleUpsert {
+        bucket_key: key,
+        label: None,
+        enabled,
+        threshold_used_pct: threshold,
+    })
+}
+
+/// Parse an ergonomic CLI per-bucket rule spec into a full `BucketNotificationRule`
+/// (used by `accounts add`, filling in `default_threshold_pct` when omitted).
+pub(crate) fn parse_bucket_rule_spec(
+    spec: &str,
+    provider: Option<ProviderKind>,
+    default_threshold_pct: f64,
+) -> Result<BucketNotificationRule> {
+    let upsert = parse_bucket_rule_upsert_spec(spec)?;
+    let threshold = upsert.threshold_used_pct.unwrap_or(default_threshold_pct);
+    let mut rule = BucketNotificationRule {
+        bucket_key: upsert.bucket_key,
+        label: String::new(),
+        enabled: upsert.enabled,
+        threshold_used_pct: threshold,
+    };
+    if let Some(p) = provider {
+        normalize_bucket_rule_for_provider(&mut rule, p);
+    } else {
+        rule.label = rule.bucket_key.clone();
+    }
+    Ok(rule)
+}
+
+/// Parse an ergonomic CLI AWS `SERVICE` category spec:
+/// - `"Bedrock=Amazon Bedrock"` → id `"bedrock"`, label `"Bedrock"`, SERVICE=`"Amazon Bedrock"`
+/// - `"All AWS=*"` → id `"all-aws"`, label `"All AWS"`, unfiltered account total
+/// - `"Amazon S3"` → id `"amazon-s3"`, label `"Amazon S3"`, SERVICE=`"Amazon S3"`
+pub(crate) fn parse_aws_service_category_spec(spec: &str) -> Result<AwsCategoryConfig> {
+    let trimmed = spec.trim();
+    if trimmed.is_empty() {
+        bail!("AWS category cannot be empty");
+    }
+    let has_equals = trimmed.contains('=');
+    let (label, service) = match trimmed.split_once('=') {
+        Some((lbl, svc)) => (lbl.trim(), svc.trim()),
+        None => (trimmed, trimmed),
+    };
+    if label.is_empty() || service.is_empty() {
+        bail!(
+            "invalid --aws-category `{spec}`; expected `Label=AWS Service Name` (e.g. `Bedrock=Amazon Bedrock`)"
+        );
+    }
+    if service == "*"
+        || (!has_equals
+            && (label.eq_ignore_ascii_case("all aws") || label.eq_ignore_ascii_case("all")))
+    {
+        return Ok(AwsCategoryConfig {
+            id: "all-aws".to_string(),
+            label: label.to_string(),
+            enabled: true,
+            filter: AwsCostFilter::Dimension {
+                key: "SERVICE".to_string(),
+                values: Vec::new(),
+            },
+            group_by: None,
+        });
+    }
+    let mut id: String = label
+        .to_ascii_lowercase()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect();
+    while id.contains("--") {
+        id = id.replace("--", "-");
+    }
+    let id = id.trim_matches('-').to_string();
+    let id = if id.is_empty() {
+        "category".to_string()
+    } else if id.eq_ignore_ascii_case("all-aws") {
+        // Reserve `all-aws` strictly for the unfiltered account-wide total.
+        "all-aws-service".to_string()
+    } else {
+        id
+    };
+    let values: Vec<String> = service
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .collect();
+    if values.is_empty() {
+        bail!("AWS category `{spec}` must specify at least one AWS service name");
+    }
+    Ok(AwsCategoryConfig {
+        id,
+        label: label.to_string(),
+        enabled: true,
+        filter: AwsCostFilter::Dimension {
+            key: "SERVICE".to_string(),
+            values,
+        },
+        group_by: None,
+    })
+}
+
 /// Parse a `CopilotPlan` from wire name (`free`, `pro`, `pro-plus`, `business`, `enterprise`, `custom`).
 pub(crate) fn parse_copilot_plan(raw: &str) -> Result<CopilotPlan> {
     let normalized = raw.trim().to_ascii_lowercase().replace('+', "-plus");
@@ -1024,6 +1527,8 @@ mod tests {
                 secret: None,
                 aws_profile: Some("prod".to_string()),
                 aws_region: Some("us-east-1".to_string()),
+                aws_categories: Vec::new(),
+                copy_aws_categories_from: None,
                 monthly_budget_usd: Some(250.0),
                 copilot_plan: None,
                 copilot_custom_limit: None,
@@ -1176,5 +1681,198 @@ mod tests {
             ProviderKind::OpenRouter
         );
         assert!(parse_provider_kind("nope").is_err());
+    }
+
+    #[tokio::test]
+    async fn reorder_resolves_labels_and_bucket_rules_and_aws_categories_copy() {
+        let (_dir, state) = make_state();
+
+        let (aws1_val, _) = execute(
+            &state,
+            AgentRequest::AccountAdd(AccountAddParams {
+                provider: ProviderKind::Aws,
+                label: "AWS Personal".to_string(),
+                enabled: true,
+                endpoint_override: None,
+                secret_storage: SecretStorageMode::Plaintext,
+                secret: None,
+                aws_profile: Some("personal".to_string()),
+                aws_region: Some("us-west-1".to_string()),
+                aws_categories: vec![
+                    parse_aws_service_category_spec("All AWS=*").unwrap(),
+                    parse_aws_service_category_spec("Bedrock=Amazon Bedrock").unwrap(),
+                ],
+                copy_aws_categories_from: None,
+                monthly_budget_usd: Some(150.0),
+                copilot_plan: None,
+                copilot_custom_limit: None,
+                refresh_policy: RefreshPolicy::Interval { seconds: 86_400 },
+                notifications: AccountNotificationConfig::default(),
+            }),
+            "test",
+        )
+        .await
+        .unwrap();
+        let aws1: AccountView = serde_json::from_value(aws1_val).unwrap();
+        assert_eq!(aws1.aws_categories.len(), 2);
+
+        let (aws2_val, _) = execute(
+            &state,
+            AgentRequest::AccountAdd(AccountAddParams {
+                provider: ProviderKind::Aws,
+                label: "AWS Work".to_string(),
+                enabled: true,
+                endpoint_override: None,
+                secret_storage: SecretStorageMode::Plaintext,
+                secret: None,
+                aws_profile: Some("work".to_string()),
+                aws_region: None,
+                aws_categories: Vec::new(),
+                copy_aws_categories_from: Some("AWS Personal".to_string()),
+                monthly_budget_usd: None,
+                copilot_plan: None,
+                copilot_custom_limit: None,
+                refresh_policy: RefreshPolicy::Interval { seconds: 86_400 },
+                notifications: AccountNotificationConfig::default(),
+            }),
+            "test",
+        )
+        .await
+        .unwrap();
+        let aws2: AccountView = serde_json::from_value(aws2_val).unwrap();
+        assert_eq!(aws2.aws_categories.len(), 2);
+        assert_eq!(aws2.aws_categories[1].label, "Bedrock");
+
+        let (claude_val, _) = execute(
+            &state,
+            AgentRequest::AccountAdd(AccountAddParams {
+                provider: ProviderKind::ClaudeCode,
+                label: "Claude Work".to_string(),
+                enabled: true,
+                endpoint_override: None,
+                secret_storage: SecretStorageMode::Plaintext,
+                secret: None,
+                aws_profile: None,
+                aws_region: None,
+                aws_categories: Vec::new(),
+                copy_aws_categories_from: None,
+                monthly_budget_usd: None,
+                copilot_plan: None,
+                copilot_custom_limit: None,
+                refresh_policy: RefreshPolicy::Inherit,
+                notifications: AccountNotificationConfig::default(),
+            }),
+            "test",
+        )
+        .await
+        .unwrap();
+        let claude: AccountView = serde_json::from_value(claude_val).unwrap();
+
+        // Update per-bucket notification rules by label & shorthand key (`5h:85`, `weekly:75`)
+        let rule_5h = parse_bucket_rule_upsert_spec("5h:85").unwrap();
+        let rule_wk = parse_bucket_rule_upsert_spec("weekly:75").unwrap();
+        let (updated_val, _) = execute(
+            &state,
+            AgentRequest::AccountUpdate(AccountUpdateParams {
+                id: "Claude Work".to_string(),
+                bucket_rule_upserts: vec![rule_5h, rule_wk],
+                ..Default::default()
+            }),
+            "test",
+        )
+        .await
+        .unwrap();
+        let updated: AccountView = serde_json::from_value(updated_val).unwrap();
+        assert_eq!(updated.notifications.bucket_rules.len(), 2);
+        assert_eq!(
+            updated.notifications.bucket_rules[0].bucket_key,
+            "session-5h"
+        );
+        assert_eq!(updated.notifications.bucket_rules[0].label, "5-hour");
+        assert!((updated.notifications.bucket_rules[0].threshold_used_pct - 85.0).abs() < 0.01);
+        assert!((updated.notifications.bucket_rules[1].threshold_used_pct - 75.0).abs() < 0.01);
+
+        // Toggling `weekly:off` without a threshold preserves the existing 75% threshold!
+        let (toggled_wk_val, _) = execute(
+            &state,
+            AgentRequest::AccountUpdate(AccountUpdateParams {
+                id: "Claude Work".to_string(),
+                bucket_rule_upserts: vec![parse_bucket_rule_upsert_spec("weekly:off").unwrap()],
+                ..Default::default()
+            }),
+            "test",
+        )
+        .await
+        .unwrap();
+        let toggled_wk: AccountView = serde_json::from_value(toggled_wk_val).unwrap();
+        assert!(!toggled_wk.notifications.bucket_rules[1].enabled);
+        assert!((toggled_wk.notifications.bucket_rules[1].threshold_used_pct - 75.0).abs() < 0.01);
+
+        // Remove one bucket rule
+        let (cleared_val, _) = execute(
+            &state,
+            AgentRequest::AccountUpdate(AccountUpdateParams {
+                id: claude.id.clone(),
+                bucket_rule_removals: vec!["weekly".to_string()],
+                ..Default::default()
+            }),
+            "test",
+        )
+        .await
+        .unwrap();
+        let cleared: AccountView = serde_json::from_value(cleared_val).unwrap();
+        assert_eq!(cleared.notifications.bucket_rules.len(), 1);
+
+        // Empty reorder list is rejected directly by agent_api
+        assert!(
+            execute(
+                &state,
+                AgentRequest::AccountsReorder(AccountsReorderParams { ids: vec![] }),
+                "test",
+            )
+            .await
+            .is_err()
+        );
+
+        // Invalid AWS category specs & non-AWS category updates are rejected
+        assert!(parse_aws_service_category_spec("Empty=,,,").is_err());
+        assert_ne!(
+            parse_aws_service_category_spec("All AWS=Amazon Bedrock")
+                .unwrap()
+                .id,
+            "all-aws"
+        );
+        assert!(
+            execute(
+                &state,
+                AgentRequest::AccountUpdate(AccountUpdateParams {
+                    id: claude.id.clone(),
+                    copy_aws_categories_from: Some("AWS Personal".to_string()),
+                    ..Default::default()
+                }),
+                "test",
+            )
+            .await
+            .is_err()
+        );
+
+        // Reorder by human labels instead of raw IDs (with duplicates collapsed)!
+        let (reordered_val, _) = execute(
+            &state,
+            AgentRequest::AccountsReorder(AccountsReorderParams {
+                ids: vec![
+                    "Claude Work".to_string(),
+                    "Claude Work".to_string(),
+                    "AWS Work".to_string(),
+                ],
+            }),
+            "test",
+        )
+        .await
+        .unwrap();
+        let reordered: Vec<AccountView> = serde_json::from_value(reordered_val).unwrap();
+        assert_eq!(reordered[0].id, claude.id);
+        assert_eq!(reordered[1].id, aws2.id);
+        assert_eq!(reordered[2].id, aws1.id);
     }
 }

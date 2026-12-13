@@ -18,16 +18,18 @@ If `burnrate` is not on `PATH` on macOS, invoke `/Applications/Burnrate.app/Cont
 
 ## Core Commands (Prefer `--json` for structured parsing)
 
-### Inspect Quotas, Spend & Alerts
+### Inspect Quotas, Spend, Profiles & Alerts
 ```bash
 burnrate status --json                  # Scheduled status (uses cache for billable AWS)
 burnrate status --cached --json         # Instant cached snapshot (zero network calls)
 burnrate status --provider claude-code --json
 burnrate alerts --json                  # Active Warning, Critical, Stale, or Error accounts
+burnrate alerts test --json             # Send a live desktop test notification
 burnrate accounts list --json           # Configured accounts (secrets are never exposed)
 burnrate accounts get <id-or-label> --json
 burnrate insights --json                # Cross-harness local usage report (21 harnesses)
 burnrate aws-budget --json              # Monthly AWS Cost Explorer API request count & cap
+burnrate aws-profiles --json            # Local AWS CLI profiles (~/.aws/config & credentials)
 burnrate settings get --json            # Current app settings & thresholds
 ```
 
@@ -39,31 +41,65 @@ burnrate refresh <id-or-label> --json   # Refresh one non-billable account
 burnrate refresh <aws-id> --force-billable --json
 ```
 
-### Manage Accounts & Settings
+### Manage Accounts, Ordering, Alerts & Settings
 ```bash
 burnrate accounts detect --json
 burnrate accounts enable <id-or-label> --json
 burnrate accounts disable <id-or-label> --json
+
+# Add accounts (API keys / long-lived Claude setup-tokens via --secret-env or --secret-stdin)
+burnrate accounts add claude-code --label "Claude Work" --secret-env CLAUDE_CODE_OAUTH_TOKEN_WORK --json
+burnrate accounts add openrouter --label "OpenRouter" --secret-env OPENROUTER_API_KEY --json
+burnrate accounts add aws \
+  --label "AWS Work" \
+  --aws-profile work \
+  --budget 250 \
+  --refresh daily \
+  --copy-aws-categories-from "AWS" \
+  --json
+# Or add AWS SERVICE categories directly (zero extra Cost Explorer calls):
+#   --aws-category "All AWS=*" --aws-category "Bedrock=Amazon Bedrock" --aws-category "S3=Amazon Simple Storage Service"
+
+# Update labels, budgets, schedules, AWS categories, and per-quota alert rules
 burnrate accounts update <id-or-label> \
   --label "New Label" \
   --budget 250 \
   --refresh daily \
+  --notify on \
   --notify-threshold 80 \
+  --notify-errors on \
+  --bucket-rule session-5h:85 \
+  --bucket-rule weekly:75 \
   --json
-burnrate accounts add <provider> --label "OpenRouter" --secret-env OPENROUTER_API_KEY --json
+# Silence or clear a specific quota window rule:
+#   --bucket-rule session-5h:off   |   --clear-bucket-rule session-5h
+
+# Reorder accounts in the Dashboard & Quick HUD (accepts IDs, labels, or unambiguous provider slugs)
+burnrate accounts reorder "Antigravity" "Claude Code" "AWS" --json
+
 burnrate accounts remove <id-or-label> --json
+
+# Update global settings, thresholds, notifications, appearance, updates & autostart
 burnrate settings set \
   --default-refresh 5m \
   --aws-cap 60 \
   --aws-default-policy daily \
+  --warning-threshold 20 \
+  --critical-threshold 5 \
   --notifications on \
   --notify-threshold 80 \
+  --notify-errors on \
+  --theme system \
+  --menubar status-badge \
+  --open-at-login on \
   --json
 ```
 
 Supported providers: `claude-code`, `codex`, `antigravity`, `copilot`, `nous`, `openrouter`, `runpod`, `deepseek`, `anthropic-api`, `openai-api`, `aws`, `gemini-cli`, `pi`, `omp`, `opencode`, `cline`, `roo-code`, `openclaw`.
 
 Supported refresh policies: `inherit`, `manual`, `daily`, `weekly`, or durations like `5m`, `30m`, `1h`, `12h`, `7d` (minimum `5m` for AWS).
+
+Common `--bucket-rule` keys (shorthands `5h`/`7d` also accepted): `claude-code`: `session-5h`, `weekly`; `codex`: `codex-primary`, `codex-secondary`; `antigravity`: `gemini-5h`, `gemini-weekly`, `3p-weekly`; `copilot`: `copilot-premium-mtd`; `aws`: `aws-mtd`; `openrouter`: `credits`; APIs: `anthropic-mtd`, `openai-mtd`; local harnesses: `local-mtd`.
 
 ## Safety Rules
 

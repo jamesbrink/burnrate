@@ -9,8 +9,11 @@
 //! - Never exposes `endpointOverride` or arbitrary env-var secret ingestion over
 //!   MCP, preventing prompt-injected clients from exfiltrating host tokens or
 //!   environment variables to attacker-controlled endpoints.
-//! - Billable AWS refreshes require explicit `forceBillable: true`, and MCP
-//!   cannot set `awsMonthlyRequestCap` to `0` (uncapped).
+//! - Keeps host persistence (`openAtLogin`) and auto-update channel/install controls
+//!   (`updateChannel`, `autoCheckUpdates`, `autoInstallUpdates`) restricted to GUI/CLI.
+//! - Billable AWS refreshes require explicit `forceBillable: true`, MCP cannot set
+//!   `awsMonthlyRequestCap` to `0` (uncapped) or above `500`, and MCP `awsCategories`
+//!   are limited to zero-extra-cost `SERVICE` dimension filters (plus `all-aws`).
 
 use std::{
     future::Future,
@@ -22,15 +25,22 @@ use serde_json::{Value, json};
 
 use crate::{
     agent_api::{
-        AccountAddParams, AccountIdParams, AccountToggleParams, AccountUpdateParams, AgentRequest,
-        AlertsParams, RefreshParams, SettingsPatch, StatusParams, parse_copilot_plan,
-        parse_provider_kind, parse_refresh_policy,
+        AccountAddParams, AccountIdParams, AccountToggleParams, AccountUpdateParams,
+        AccountsReorderParams, AgentRequest, AlertsParams, BucketRuleUpsert, RefreshParams,
+        SettingsPatch, StatusParams, parse_copilot_plan, parse_provider_kind, parse_refresh_policy,
     },
     ipc,
-    models::{AccountNotificationConfig, MenuBarDisplay, SecretStorageMode, ThemePreference},
+    models::{
+        AccountNotificationConfig, AwsCategoryConfig, AwsCostFilter, BucketNotificationRule,
+        MenuBarDisplay, SecretStorageMode, ThemePreference,
+    },
 };
 
 const DEFAULT_PROTOCOL_VERSION: &str = "2025-03-26";
+/// Upper bound on `awsMonthlyRequestCap` when configured via MCP ($5.00/mo max).
+const MCP_MAX_AWS_MONTHLY_CAP: u64 = 500;
+/// Maximum number of AWS categories accepted via MCP.
+const MCP_MAX_AWS_CATEGORIES: usize = 25;
 
 pub(crate) fn run_stdio(args: &[String]) -> i32 {
     if args.iter().any(|a| matches!(a.as_str(), "--help" | "-h")) {
@@ -277,10 +287,12 @@ fn is_known_tool(name: &str) -> bool {
         name,
         "burnrate_status"
             | "burnrate_alerts"
+            | "burnrate_test_notification"
             | "burnrate_list_accounts"
             | "burnrate_get_account"
             | "burnrate_insights"
             | "burnrate_aws_budget"
+            | "burnrate_aws_profiles"
             | "burnrate_get_settings"
             | "burnrate_refresh"
             | "burnrate_detect_accounts"
@@ -288,6 +300,7 @@ fn is_known_tool(name: &str) -> bool {
             | "burnrate_add_account"
             | "burnrate_update_account"
             | "burnrate_remove_account"
+            | "burnrate_reorder_accounts"
             | "burnrate_update_settings"
     )
 }
@@ -366,6 +379,12 @@ fn tool_definitions() -> Value {
             "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": true }
         },
         {
+            "name": "burnrate_test_notification",
+            "description": "Send a test desktop notification via Burnrate to verify alert delivery.",
+            "inputSchema": { "type": "object", "properties": {} },
+            "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": false }
+        },
+        {
             "name": "burnrate_list_accounts",
             "description": "List all configured Burnrate accounts (secrets are never returned).",
             "inputSchema": { "type": "object", "properties": {} },
@@ -392,6 +411,12 @@ fn tool_definitions() -> Value {
         {
             "name": "burnrate_aws_budget",
             "description": "Report this month's billable AWS Cost Explorer API request count, cap, and estimated cost.",
+            "inputSchema": { "type": "object", "properties": {} },
+            "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false }
+        },
+        {
+            "name": "burnrate_aws_profiles",
+            "description": "List locally configured AWS CLI profiles discovered from ~/.aws/config and ~/.aws/credentials (zero AWS API calls).",
             "inputSchema": { "type": "object", "properties": {} },
             "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false }
         },
@@ -446,15 +471,21 @@ fn tool_definitions() -> Value {
                     "refreshPolicy": { "type": "string", "description": "inherit, manual, daily, weekly, or duration like 30m, 1h, 24h (min 5m for AWS)." },
                     "awsProfile": { "type": "string" },
                     "awsRegion": { "type": "string" },
+                    "awsCategories": { "type": "array", "description": "Optional list of AwsCategoryConfig objects for AWS Cost Explorer breakdown." },
+                    "copyAwsCategoriesFrom": { "type": "string", "description": "Account ID or label of an existing AWS account whose categories should be cloned." },
                     "copilotPlan": { "type": "string" },
-                    "copilotCustomLimit": { "type": "number" }
+                    "copilotCustomLimit": { "type": "number" },
+                    "notificationsEnabled": { "type": "boolean" },
+                    "notificationThresholdUsedPct": { "type": "number" },
+                    "notifyOnError": { "type": "boolean" },
+                    "bucketRules": { "type": "array", "description": "Per-quota-bucket notification rules ({ bucketKey, label, enabled, thresholdUsedPct })." }
                 }
             },
             "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": false }
         },
         {
             "name": "burnrate_update_account",
-            "description": "Update selected fields of an existing Burnrate account (label, enabled, budget, refresh policy, notification threshold, AWS profile/region).",
+            "description": "Update selected fields of an existing Burnrate account (label, enabled, budget, refresh policy, notifications & per-bucket rules, AWS profile/region/categories).",
             "inputSchema": {
                 "type": "object",
                 "required": ["id"],
@@ -466,11 +497,16 @@ fn tool_definitions() -> Value {
                     "refreshPolicy": { "type": "string" },
                     "awsProfile": { "type": ["string", "null"] },
                     "awsRegion": { "type": ["string", "null"] },
+                    "awsCategories": { "type": "array" },
+                    "copyAwsCategoriesFrom": { "type": "string" },
                     "copilotPlan": { "type": ["string", "null"] },
                     "copilotCustomLimit": { "type": ["number", "null"] },
                     "notificationsEnabled": { "type": "boolean" },
                     "notificationThresholdUsedPct": { "type": ["number", "null"] },
-                    "notifyOnError": { "type": "boolean" }
+                    "notifyOnError": { "type": "boolean" },
+                    "bucketRules": { "type": "array", "description": "Replace all per-bucket notification rules." },
+                    "bucketRuleUpserts": { "type": "array", "description": "Add or update specific per-bucket notification rules." },
+                    "bucketRuleRemovals": { "type": "array", "items": { "type": "string" }, "description": "Remove per-bucket rules by bucketKey or label." }
                 }
             },
             "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false }
@@ -488,15 +524,32 @@ fn tool_definitions() -> Value {
             "annotations": { "readOnlyHint": false, "destructiveHint": true, "idempotentHint": false, "openWorldHint": false }
         },
         {
+            "name": "burnrate_reorder_accounts",
+            "description": "Set the display order of configured Burnrate accounts (accepts account IDs, labels, or unambiguous provider slugs; unspecified accounts follow in their existing order).",
+            "inputSchema": {
+                "type": "object",
+                "required": ["ids"],
+                "properties": {
+                    "ids": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "minItems": 1,
+                        "description": "Ordered list of account IDs, labels, or provider slugs."
+                    }
+                }
+            },
+            "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false }
+        },
+        {
             "name": "burnrate_update_settings",
-            "description": "Update one or more Burnrate application settings (refresh intervals, AWS cost cap/policy, thresholds, notifications, appearance). Setting awsMonthlyRequestCap to 0 (uncapped) is restricted to the GUI/CLI.",
+            "description": "Update one or more Burnrate application settings (refresh intervals, AWS cost cap 1..500, policy, thresholds, notifications, appearance). Setting awsMonthlyRequestCap to 0/above 500, openAtLogin, and auto-update channel/install controls are restricted to the GUI/CLI.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "defaultRefreshSecs": { "type": "integer", "minimum": 60 },
                     "insightsRefreshSecs": { "type": "integer", "minimum": 60 },
                     "awsDefaultPolicy": { "type": "string" },
-                    "awsMonthlyRequestCap": { "type": "integer", "minimum": 1 },
+                    "awsMonthlyRequestCap": { "type": "integer", "minimum": 1, "maximum": 500 },
                     "warningThresholdPct": { "type": "number" },
                     "criticalThresholdPct": { "type": "number" },
                     "notificationsEnabled": { "type": "boolean" },
@@ -504,7 +557,9 @@ fn tool_definitions() -> Value {
                     "notifyOnErrors": { "type": "boolean" },
                     "localInsights": { "type": "boolean" },
                     "theme": { "type": "string", "enum": ["system", "dark", "light"] },
-                    "menubarDisplay": { "type": "string", "enum": ["icon-only", "status-badge", "worst-quota"] }
+                    "menubarDisplay": { "type": "string", "enum": ["icon-only", "status-badge", "worst-quota"] },
+                    "hideFromDock": { "type": "boolean" },
+                    "startInTray": { "type": "boolean" }
                 }
             },
             "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false }
@@ -525,6 +580,7 @@ fn build_tool_request(name: &str, args: &Value) -> Result<AgentRequest> {
             let cached = opt_bool(args, "cached")?.unwrap_or(false);
             Ok(AgentRequest::Alerts(AlertsParams { cached }))
         }
+        "burnrate_test_notification" => Ok(AgentRequest::SendTestNotification),
         "burnrate_list_accounts" => Ok(AgentRequest::AccountsList),
         "burnrate_get_account" => {
             let id = require_str(args, "id")?;
@@ -532,6 +588,7 @@ fn build_tool_request(name: &str, args: &Value) -> Result<AgentRequest> {
         }
         "burnrate_insights" => Ok(AgentRequest::Insights),
         "burnrate_aws_budget" => Ok(AgentRequest::AwsBudget),
+        "burnrate_aws_profiles" => Ok(AgentRequest::AwsProfiles),
         "burnrate_get_settings" => Ok(AgentRequest::SettingsGet),
         "burnrate_refresh" => Ok(AgentRequest::Refresh(RefreshParams {
             account_id: opt_str(args, "accountId")?.map(ToString::to_string),
@@ -563,6 +620,24 @@ fn build_tool_request(name: &str, args: &Value) -> Result<AgentRequest> {
             let copilot_plan = opt_str(args, "copilotPlan")?
                 .map(parse_copilot_plan)
                 .transpose()?;
+            let aws_categories: Vec<AwsCategoryConfig> =
+                opt_json_vec(args, "awsCategories")?.unwrap_or_default();
+            validate_mcp_aws_categories(&aws_categories)?;
+            let copy_aws_categories_from =
+                opt_str(args, "copyAwsCategoriesFrom")?.map(ToString::to_string);
+            let mut notifications = AccountNotificationConfig::default();
+            if let Some(enabled_n) = opt_bool(args, "notificationsEnabled")? {
+                notifications.enabled = enabled_n;
+            }
+            if let Some(pct) = opt_f64(args, "notificationThresholdUsedPct")? {
+                notifications.default_threshold_used_pct = Some(pct);
+            }
+            if let Some(on_err) = opt_bool(args, "notifyOnError")? {
+                notifications.notify_on_error = on_err;
+            }
+            if let Some(rules) = opt_json_vec::<BucketNotificationRule>(args, "bucketRules")? {
+                notifications.bucket_rules = rules;
+            }
             Ok(AgentRequest::AccountAdd(AccountAddParams {
                 provider,
                 label,
@@ -572,11 +647,13 @@ fn build_tool_request(name: &str, args: &Value) -> Result<AgentRequest> {
                 secret: None,
                 aws_profile: opt_str(args, "awsProfile")?.map(ToString::to_string),
                 aws_region: opt_str(args, "awsRegion")?.map(ToString::to_string),
+                aws_categories,
+                copy_aws_categories_from,
                 monthly_budget_usd: opt_f64(args, "monthlyBudgetUsd")?,
                 copilot_plan,
                 copilot_custom_limit: opt_f64(args, "copilotCustomLimit")?,
                 refresh_policy,
-                notifications: AccountNotificationConfig::default(),
+                notifications,
             }))
         }
         "burnrate_update_account" => {
@@ -594,6 +671,12 @@ fn build_tool_request(name: &str, args: &Value) -> Result<AgentRequest> {
                 .transpose()?;
             let aws_profile = opt_nullable_str(args, "awsProfile")?;
             let aws_region = opt_nullable_str(args, "awsRegion")?;
+            let aws_categories = opt_json_vec::<AwsCategoryConfig>(args, "awsCategories")?;
+            if let Some(ref cats) = aws_categories {
+                validate_mcp_aws_categories(cats)?;
+            }
+            let copy_aws_categories_from =
+                opt_str(args, "copyAwsCategoriesFrom")?.map(ToString::to_string);
             let copilot_plan = match opt_nullable_str(args, "copilotPlan")? {
                 Some(Some(raw)) => Some(Some(parse_copilot_plan(&raw)?)),
                 Some(None) => Some(None),
@@ -604,6 +687,11 @@ fn build_tool_request(name: &str, args: &Value) -> Result<AgentRequest> {
             let notification_threshold_used_pct =
                 opt_nullable_f64(args, "notificationThresholdUsedPct")?;
             let notify_on_error = opt_bool(args, "notifyOnError")?;
+            let bucket_rules = opt_json_vec::<BucketNotificationRule>(args, "bucketRules")?;
+            let bucket_rule_upserts =
+                opt_json_vec::<BucketRuleUpsert>(args, "bucketRuleUpserts")?.unwrap_or_default();
+            let bucket_rule_removals =
+                opt_string_vec(args, "bucketRuleRemovals")?.unwrap_or_default();
 
             let params = AccountUpdateParams {
                 id,
@@ -612,6 +700,9 @@ fn build_tool_request(name: &str, args: &Value) -> Result<AgentRequest> {
                 endpoint_override: None,
                 aws_profile,
                 aws_region,
+                aws_categories,
+                aws_category_upserts: Vec::new(),
+                copy_aws_categories_from,
                 monthly_budget_usd,
                 copilot_plan,
                 copilot_custom_limit,
@@ -619,6 +710,9 @@ fn build_tool_request(name: &str, args: &Value) -> Result<AgentRequest> {
                 notifications_enabled,
                 notification_threshold_used_pct,
                 notify_on_error,
+                bucket_rules,
+                bucket_rule_upserts,
+                bucket_rule_removals,
                 secret_storage: None,
                 secret: None,
             };
@@ -628,7 +722,22 @@ fn build_tool_request(name: &str, args: &Value) -> Result<AgentRequest> {
             let id = require_str(args, "id")?;
             Ok(AgentRequest::AccountRemove(AccountIdParams { id }))
         }
+        "burnrate_reorder_accounts" => {
+            let ids = opt_string_vec(args, "ids")?
+                .filter(|v| !v.is_empty())
+                .ok_or_else(|| anyhow!("missing required non-empty string array field `ids`"))?;
+            Ok(AgentRequest::AccountsReorder(AccountsReorderParams { ids }))
+        }
         "burnrate_update_settings" => {
+            if args.get("openAtLogin").is_some()
+                || args.get("updateChannel").is_some()
+                || args.get("autoCheckUpdates").is_some()
+                || args.get("autoInstallUpdates").is_some()
+            {
+                bail!(
+                    "openAtLogin, updateChannel, autoCheckUpdates, and autoInstallUpdates are restricted to the Burnrate GUI or CLI for host security"
+                );
+            }
             let default_refresh_secs = opt_u64(args, "defaultRefreshSecs")?;
             let insights_refresh_secs = opt_u64(args, "insightsRefreshSecs")?;
             let aws_default_policy = opt_str(args, "awsDefaultPolicy")?
@@ -636,9 +745,9 @@ fn build_tool_request(name: &str, args: &Value) -> Result<AgentRequest> {
                 .transpose()?;
             let aws_monthly_request_cap = opt_u64(args, "awsMonthlyRequestCap")?
                 .map(|v| {
-                    if v == 0 {
+                    if v == 0 || v > MCP_MAX_AWS_MONTHLY_CAP {
                         bail!(
-                            "disabling the monthly AWS Cost Explorer cap (0) is not permitted over MCP; adjust it in Settings or CLI"
+                            "awsMonthlyRequestCap over MCP must be between 1 and {MCP_MAX_AWS_MONTHLY_CAP}; adjust uncapped or higher limits in Settings or CLI"
                         );
                     }
                     u32::try_from(v).map_err(|_| anyhow!("awsMonthlyRequestCap out of range"))
@@ -661,6 +770,12 @@ fn build_tool_request(name: &str, args: &Value) -> Result<AgentRequest> {
                 })
                 .transpose()?;
             let patch = SettingsPatch {
+                hide_from_dock: opt_bool(args, "hideFromDock")?,
+                start_in_tray: opt_bool(args, "startInTray")?,
+                open_at_login: None,
+                update_channel: None,
+                auto_check_updates: None,
+                auto_install_updates: None,
                 default_refresh_secs,
                 insights_refresh_secs,
                 aws_default_policy,
@@ -676,7 +791,6 @@ fn build_tool_request(name: &str, args: &Value) -> Result<AgentRequest> {
                 local_insights: opt_bool(args, "localInsights")?,
                 theme,
                 menubar_display,
-                ..Default::default()
             };
             Ok(AgentRequest::SettingsUpdate(patch))
         }
@@ -760,6 +874,75 @@ fn opt_nullable_f64(args: &Value, field: &str) -> Result<Option<Option<f64>>> {
     }
 }
 
+fn opt_string_vec(args: &Value, field: &str) -> Result<Option<Vec<String>>> {
+    match args.get(field) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Array(items)) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                let s = item
+                    .as_str()
+                    .ok_or_else(|| anyhow!("field `{field}` must be an array of strings"))?
+                    .trim();
+                if !s.is_empty() {
+                    out.push(s.to_string());
+                }
+            }
+            Ok(Some(out))
+        }
+        Some(_) => bail!("field `{field}` must be an array of strings"),
+    }
+}
+
+/// Enforce zero-extra-cost AWS categories over MCP: only `all-aws` or simple
+/// `SERVICE` dimension filters (derived locally from the single account-wide
+/// Cost Explorer query, never adding extra billable requests) with no custom
+/// `groupBy` and bounded count.
+fn validate_mcp_aws_categories(categories: &[AwsCategoryConfig]) -> Result<()> {
+    if categories.len() > MCP_MAX_AWS_CATEGORIES {
+        bail!("at most {MCP_MAX_AWS_CATEGORIES} AWS categories may be configured over MCP");
+    }
+    for cat in categories {
+        if cat.id.eq_ignore_ascii_case("all-aws") {
+            continue;
+        }
+        if cat.group_by.is_some() {
+            bail!(
+                "custom AWS `groupBy` categories are restricted to the GUI/CLI (category `{}`)",
+                cat.id
+            );
+        }
+        let is_zero_cost_service = matches!(
+            &cat.filter,
+            AwsCostFilter::Dimension { key, values }
+                if key.eq_ignore_ascii_case("SERVICE")
+                    && values.iter().any(|v| !v.trim().is_empty())
+        );
+        if !is_zero_cost_service {
+            bail!(
+                "MCP only allows zero-extra-cost AWS `SERVICE` dimension categories (configure Tag/CostCategory filters in the GUI or CLI; rejected `{}`)",
+                cat.id
+            );
+        }
+    }
+    Ok(())
+}
+
+fn opt_json_vec<T: serde::de::DeserializeOwned>(
+    args: &Value,
+    field: &str,
+) -> Result<Option<Vec<T>>> {
+    match args.get(field) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) if v.is_array() => {
+            let parsed: Vec<T> = serde_json::from_value(v.clone())
+                .map_err(|err| anyhow!("invalid `{field}` array: {err}"))?;
+            Ok(Some(parsed))
+        }
+        Some(_) => bail!("field `{field}` must be a JSON array"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -829,6 +1012,15 @@ mod tests {
         .unwrap();
         let list = tools["result"]["tools"].as_array().unwrap();
         assert!(list.iter().any(|t| t["name"] == "burnrate_status"));
+        assert!(
+            list.iter()
+                .any(|t| t["name"] == "burnrate_reorder_accounts")
+        );
+        assert!(list.iter().any(|t| t["name"] == "burnrate_aws_profiles"));
+        assert!(
+            list.iter()
+                .any(|t| t["name"] == "burnrate_test_notification")
+        );
         let unknown = handle_message(
             json!({
                 "jsonrpc": "2.0",
@@ -897,6 +1089,80 @@ mod tests {
         .unwrap();
         assert_eq!(uncapped["result"]["isError"], true);
 
+        // Security: rejects excessive AWS cap, host persistence, auto-update channel, and billable Tag categories
+        let huge_cap = handle_message(
+            json!({
+                "jsonrpc": "2.0",
+                "id": 24,
+                "method": "tools/call",
+                "params": {
+                    "name": "burnrate_update_settings",
+                    "arguments": { "awsMonthlyRequestCap": 10000 }
+                }
+            }),
+            &dispatch,
+        )
+        .await
+        .unwrap();
+        assert_eq!(huge_cap["result"]["isError"], true);
+
+        let blocked_host = handle_message(
+            json!({
+                "jsonrpc": "2.0",
+                "id": 25,
+                "method": "tools/call",
+                "params": {
+                    "name": "burnrate_update_settings",
+                    "arguments": { "openAtLogin": true }
+                }
+            }),
+            &dispatch,
+        )
+        .await
+        .unwrap();
+        assert_eq!(blocked_host["result"]["isError"], true);
+
+        let blocked_nightly = handle_message(
+            json!({
+                "jsonrpc": "2.0",
+                "id": 26,
+                "method": "tools/call",
+                "params": {
+                    "name": "burnrate_update_settings",
+                    "arguments": { "updateChannel": "nightly", "autoInstallUpdates": true }
+                }
+            }),
+            &dispatch,
+        )
+        .await
+        .unwrap();
+        assert_eq!(blocked_nightly["result"]["isError"], true);
+
+        let blocked_billable_cat = handle_message(
+            json!({
+                "jsonrpc": "2.0",
+                "id": 27,
+                "method": "tools/call",
+                "params": {
+                    "name": "burnrate_add_account",
+                    "arguments": {
+                        "provider": "aws",
+                        "label": "Amplified AWS",
+                        "awsCategories": [{
+                            "id": "tag-cat",
+                            "label": "Tag Cat",
+                            "enabled": true,
+                            "filter": { "kind": "tag", "key": "env", "values": ["prod"] }
+                        }]
+                    }
+                }
+            }),
+            &dispatch,
+        )
+        .await
+        .unwrap();
+        assert_eq!(blocked_billable_cat["result"]["isError"], true);
+
         // 6. add account & verify AWS cost guardrail via tools/call
         let added = handle_message(
             json!({
@@ -943,7 +1209,63 @@ mod tests {
                 .contains("--force-billable")
         );
 
-        // 7. resources/templates/list & resources/read
+        // 7. reorder accounts & aws-profiles via MCP tools/call
+        let added2 = handle_message(
+            json!({
+                "jsonrpc": "2.0",
+                "id": 31,
+                "method": "tools/call",
+                "params": {
+                    "name": "burnrate_add_account",
+                    "arguments": {
+                        "provider": "pi",
+                        "label": "Pi Local"
+                    }
+                }
+            }),
+            &dispatch,
+        )
+        .await
+        .unwrap();
+        assert_eq!(added2["result"]["isError"], false);
+
+        let reordered = handle_message(
+            json!({
+                "jsonrpc": "2.0",
+                "id": 32,
+                "method": "tools/call",
+                "params": {
+                    "name": "burnrate_reorder_accounts",
+                    "arguments": { "ids": ["Pi Local", "Prod AWS"] }
+                }
+            }),
+            &dispatch,
+        )
+        .await
+        .unwrap();
+        assert_eq!(reordered["result"]["isError"], false);
+        let reordered_text = reordered["result"]["content"][0]["text"].as_str().unwrap();
+        let reordered_list: Vec<Value> = serde_json::from_str(reordered_text).unwrap();
+        assert_eq!(reordered_list[0]["label"], "Pi Local");
+        assert_eq!(reordered_list[1]["label"], "Prod AWS");
+
+        let profiles = handle_message(
+            json!({
+                "jsonrpc": "2.0",
+                "id": 33,
+                "method": "tools/call",
+                "params": {
+                    "name": "burnrate_aws_profiles",
+                    "arguments": {}
+                }
+            }),
+            &dispatch,
+        )
+        .await
+        .unwrap();
+        assert_eq!(profiles["result"]["isError"], false);
+
+        // 8. resources/templates/list & resources/read
         let tmpl = handle_message(
             json!({ "jsonrpc": "2.0", "id": 50, "method": "resources/templates/list" }),
             &dispatch,

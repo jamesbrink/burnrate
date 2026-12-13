@@ -35,10 +35,12 @@ burnrate status --json                        # Scheduled status (respects AWS c
 burnrate status --cached --json               # Instant persisted cache (zero network calls)
 burnrate status --provider claude-code --json
 burnrate alerts --json                        # Active Warning, Critical, Stale, or Error accounts
+burnrate alerts test --json                   # Deliver a test desktop notification
 burnrate accounts list --json                 # Configured accounts (secrets are never returned)
 burnrate accounts get <id-or-label> --json
 burnrate insights --json                      # Cross-harness scriber local usage (21 harnesses)
 burnrate aws-budget --json                    # Monthly Cost Explorer request count & cap
+burnrate aws-profiles --json                  # Discover local AWS CLI profiles
 burnrate settings get --json
 ```
 
@@ -57,10 +59,11 @@ burnrate accounts detect --json
 burnrate accounts enable <id-or-label> --json
 burnrate accounts disable <id-or-label> --json
 burnrate accounts add openrouter --label "OpenRouter" --secret-env OPENROUTER_API_KEY --json
-burnrate accounts add aws --label "AWS Prod" --aws-profile prod --budget 250 --refresh daily --json
-burnrate accounts update <id-or-label> --budget 500 --refresh 1h --notify-threshold 80 --json
+burnrate accounts add claude-code --label "Claude Work" --secret-env CLAUDE_CODE_OAUTH_TOKEN_WORK --json
+burnrate accounts add aws --label "AWS Prod" --aws-profile prod --budget 250 --refresh daily --copy-aws-categories-from "AWS" --json
+burnrate accounts update <id-or-label> --budget 500 --refresh 1h --notify-threshold 80 --bucket-rule session-5h:85 --bucket-rule weekly:off --json
 burnrate accounts remove <id-or-label> --json
-burnrate accounts reorder <id1> <id2> --json
+burnrate accounts reorder "Antigravity" "Claude Code" "AWS Prod" --json
 
 burnrate settings set \
   --default-refresh 5m \
@@ -68,6 +71,7 @@ burnrate settings set \
   --aws-cap 60 \
   --notifications on \
   --notify-threshold 80 \
+  --open-at-login on \
   --json
 ```
 
@@ -90,14 +94,14 @@ On macOS `.app` installs without `~/.local/bin/burnrate` on `PATH`, set `"comman
 
 ### Exposed MCP Tools & Resources
 
-- **Read-only tools** (`readOnlyHint: true`): `burnrate_status`, `burnrate_alerts`, `burnrate_list_accounts`, `burnrate_get_account`, `burnrate_insights`, `burnrate_aws_budget`, `burnrate_get_settings`
-- **Action / management tools**: `burnrate_refresh`, `burnrate_detect_accounts`, `burnrate_toggle_account`, `burnrate_add_account`, `burnrate_update_account`, `burnrate_remove_account` (`destructiveHint: true`), `burnrate_update_settings`
+- **Read-only tools** (`readOnlyHint: true`): `burnrate_status`, `burnrate_alerts`, `burnrate_list_accounts`, `burnrate_get_account`, `burnrate_insights`, `burnrate_aws_budget`, `burnrate_aws_profiles`, `burnrate_get_settings`
+- **Action / management tools**: `burnrate_refresh`, `burnrate_detect_accounts`, `burnrate_toggle_account`, `burnrate_add_account`, `burnrate_update_account`, `burnrate_reorder_accounts`, `burnrate_remove_account` (`destructiveHint: true`), `burnrate_update_settings`, `burnrate_test_notification`
 - **JSON resources**: `burnrate://status`, `burnrate://accounts`, `burnrate://settings`, `burnrate://aws-budget`
 
 ## Security & Cost Safety Guarantees
 
 - **Zero secret disclosure:** `AccountView` responses only report `hasSecret: bool`; raw API keys and OAuth tokens are never printed or returned.
 - **No CLI-argv secrets:** Adding or updating API-key accounts via CLI uses `--secret-env VAR_NAME` or `--secret-stdin` so keys stay out of shell history and process listings.
-- **Hardened MCP boundary:** To prevent prompt-injected MCP clients from exfiltrating credentials or disabling cost guardrails, `burnrate mcp` intentionally disables `endpointOverride`, arbitrary `secretEnv` ingestion, and setting `awsMonthlyRequestCap` to `0` (uncapped).
+- **Hardened MCP boundary:** To prevent prompt-injected MCP clients from exfiltrating credentials, modifying host persistence/auto-updates, or amplifying AWS spend, `burnrate mcp` intentionally restricts `endpointOverride`, `secretEnv`, `openAtLogin`, `updateChannel`/`autoCheckUpdates`/`autoInstallUpdates`, billable non-`SERVICE` AWS categories, and `awsMonthlyRequestCap` outside `1..=500` to the Burnrate GUI and CLI.
 - **AWS Cost Safety:** Global `burnrate refresh` never polls billable AWS accounts; forcing a single AWS account requires explicit `--force-billable` / `forceBillable: true` and still enforces the hard monthly Cost Explorer request cap.
 - **Peer-authenticated IPC:** Both sides of `<config_dir>/burnrate.sock` verify matching process UID before exchanging payloads, and post-connect timeouts never silently re-execute requests locally.

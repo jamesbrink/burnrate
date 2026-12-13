@@ -8,11 +8,10 @@ use std::{
 
 use anyhow::{Context, Result, anyhow};
 use chrono::{DateTime, TimeZone, Utc};
-use reqwest::Client;
-use reqwest::StatusCode;
+use reqwest::header::HeaderMap;
+use reqwest::{Client, StatusCode};
 use serde::Deserialize;
 use serde_json::json;
-#[cfg(target_os = "macos")]
 use sha2::{Digest, Sha256};
 use tokio::{process::Command as TokioCommand, time::timeout};
 
@@ -27,11 +26,19 @@ use crate::{
 use super::{bucket_from_parts, endpoint, overall_status, primary_quota, subscription_from_json};
 
 const DEFAULT_USAGE_ENDPOINT: &str = "https://api.anthropic.com/api/oauth/usage";
+const DEFAULT_MESSAGES_ENDPOINT: &str = "https://api.anthropic.com/v1/messages";
 const DEFAULT_TOKEN_ENDPOINT: &str = "https://platform.claude.com/v1/oauth/token";
 /// Claude Code's public OAuth client (PKCE, no secret) — the same client the CLI
 /// itself presents when refreshing.
 const CLAUDE_OAUTH_CLIENT_ID: &str = "9d1c250a-e61b-44d9-88ed-5944d1962f5e";
 const ANTHROPIC_BETA: &str = "oauth-2025-04-20";
+const ANTHROPIC_MESSAGES_BETA: &str = "claude-code-20250219,oauth-2025-04-20";
+const ANTHROPIC_VERSION: &str = "2023-06-01";
+/// Cheapest Haiku model for minimal 1-token unified rate-limit header probes
+/// when a long-lived `claude setup-token` (`sk-ant-oat01-...`) lacks the
+/// `user:profile` scope required by `/api/oauth/usage`.
+const MESSAGES_PROBE_MODEL: &str = "claude-haiku-4-5-20251001";
+const FALLBACK_CLAUDE_CLI_VERSION: &str = "2.1.321";
 const INFERENCE_SCOPE: &str = "user:inference";
 const PROFILE_SCOPE: &str = "user:profile";
 const USAGE_CACHE_TTL_MS: u64 = 5 * 60 * 1000;
@@ -120,6 +127,30 @@ struct ClaudeExtraUsage {
     utilization: Option<f64>,
 }
 
+#[derive(Debug, Clone, Deserialize)]
+struct ClaudeApiLimitModelScope {
+    #[serde(default)]
+    display_name: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct ClaudeApiLimitScope {
+    #[serde(default)]
+    model: Option<ClaudeApiLimitModelScope>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct ClaudeApiLimitEntry {
+    #[serde(default)]
+    kind: Option<String>,
+    #[serde(default)]
+    percent: Option<f64>,
+    #[serde(default)]
+    resets_at: serde_json::Value,
+    #[serde(default)]
+    scope: Option<ClaudeApiLimitScope>,
+}
+
 #[derive(Debug, Clone, Default, Deserialize)]
 struct ClaudeUsageData {
     #[serde(default)]
@@ -132,6 +163,8 @@ struct ClaudeUsageData {
     seven_day_sonnet: Option<ClaudeUsageLimit>,
     #[serde(default)]
     seven_day_opus: Option<ClaudeUsageLimit>,
+    #[serde(default)]
+    limits: Option<Vec<ClaudeApiLimitEntry>>,
     #[serde(default)]
     extra_usage: Option<ClaudeExtraUsage>,
 }
@@ -232,6 +265,10 @@ pub(crate) fn invalidate_cache(account_id: &str) {
         .lock()
         .expect("Claude usage cache should not be poisoned");
     cache.remove(account_id);
+    inference_only_tokens()
+        .lock()
+        .expect("Claude inference-only token map should not be poisoned")
+        .remove(account_id);
 }
 
 #[cfg(test)]
@@ -277,6 +314,7 @@ async fn fetch_oauth_usage(http: &Client, account: &AccountConfig) -> Result<Cla
             None,
             None,
             account.email.clone(),
+            true,
         )
         .await;
     }
@@ -302,6 +340,7 @@ async fn fetch_oauth_usage(http: &Client, account: &AccountConfig) -> Result<Cla
                     None,
                     None,
                     account.email.clone(),
+                    true,
                 )
                 .await;
             }
@@ -341,6 +380,7 @@ async fn fetch_oauth_usage(http: &Client, account: &AccountConfig) -> Result<Cla
         oauth.subscription_type,
         oauth.rate_limit_tier,
         email.or_else(|| account.email.clone()),
+        false,
     )
     .await
 }
@@ -352,7 +392,21 @@ async fn fetch_usage_with_bearer(
     subscription_type: Option<String>,
     rate_limit_tier: Option<String>,
     email: Option<String>,
+    allow_messages_fallback: bool,
 ) -> Result<ClaudeOAuthUsage> {
+    let fingerprint = token_fingerprint(bearer_token);
+    if allow_messages_fallback && is_known_inference_only(&account.id, &fingerprint) {
+        return fetch_usage_via_messages_probe(
+            http,
+            account,
+            bearer_token,
+            subscription_type,
+            rate_limit_tier,
+            email,
+        )
+        .await;
+    }
+
     let resp = http
         .get(endpoint(
             account,
@@ -374,6 +428,26 @@ async fn fetch_usage_with_bearer(
         if status == StatusCode::UNAUTHORIZED {
             forget_cached_usage(account);
         }
+        // Long-lived `claude setup-token` (`sk-ant-oat01-...`) tokens only carry the
+        // `user:inference` scope, so `/api/oauth/usage` rejects them with 403
+        // (`user:profile` scope required) — or IP-throttles with 429 when multiple
+        // accounts refresh together. Probe `/v1/messages` with a 1-token Haiku call
+        // and read Anthropic's `anthropic-ratelimit-unified-*` response headers directly.
+        let is_scope_error = status == StatusCode::FORBIDDEN && is_missing_profile_scope(&body);
+        if allow_messages_fallback && (is_scope_error || status == StatusCode::TOO_MANY_REQUESTS) {
+            if is_scope_error {
+                mark_inference_only(&account.id, fingerprint);
+            }
+            return fetch_usage_via_messages_probe(
+                http,
+                account,
+                bearer_token,
+                subscription_type,
+                rate_limit_tier,
+                email,
+            )
+            .await;
+        }
         return Err(anyhow!(format_usage_http_error(
             "Claude Code usage API error",
             status,
@@ -394,6 +468,211 @@ async fn fetch_usage_with_bearer(
         usage,
         email,
     })
+}
+
+fn is_missing_profile_scope(body: &str) -> bool {
+    let lower = body.to_ascii_lowercase();
+    lower.contains("user:profile")
+        || lower.contains("scope requirement")
+        || (lower.contains("permission_error") && lower.contains("scope"))
+}
+
+/// Derive the Anthropic `/v1/messages` endpoint for unified rate-limit header probes.
+/// Mirrors `endpoint(account, "BURNRATE_CLAUDE_USAGE_URL", DEFAULT_USAGE_ENDPOINT)` so
+/// custom proxies or test mocks configured via either `account.endpoint_override` or
+/// `BURNRATE_CLAUDE_USAGE_URL` never leak bearer tokens to production `api.anthropic.com`.
+fn messages_probe_endpoint(account: &AccountConfig) -> Result<String> {
+    if let Ok(env_url) = std::env::var("BURNRATE_CLAUDE_MESSAGES_URL")
+        && !env_url.trim().is_empty()
+    {
+        let trimmed = env_url.trim().to_string();
+        super::validate_endpoint(&trimmed)?;
+        return Ok(trimmed);
+    }
+    let usage_url = endpoint(account, "BURNRATE_CLAUDE_USAGE_URL", DEFAULT_USAGE_ENDPOINT)?;
+    derive_messages_url_from_usage(&usage_url)
+}
+
+fn derive_messages_url_from_usage(usage_url: &str) -> Result<String> {
+    if usage_url == DEFAULT_USAGE_ENDPOINT {
+        return Ok(DEFAULT_MESSAGES_ENDPOINT.to_string());
+    }
+    let mut parsed =
+        url::Url::parse(usage_url).with_context(|| format!("invalid Claude URL `{usage_url}`"))?;
+    let trimmed_path = parsed.path().trim_end_matches('/');
+    let base_path = trimmed_path
+        .strip_suffix("/api/oauth/usage")
+        .or_else(|| trimmed_path.strip_suffix("/api/oauth"))
+        .or_else(|| trimmed_path.strip_suffix("/v1/messages"))
+        .or_else(|| trimmed_path.strip_suffix("/v1"))
+        .unwrap_or(trimmed_path);
+    let next_path = if base_path.is_empty() {
+        "/v1/messages".to_string()
+    } else {
+        format!("{base_path}/v1/messages")
+    };
+    parsed.set_path(&next_path);
+    parsed.set_query(None);
+    parsed.set_fragment(None);
+    let derived = parsed.to_string();
+    super::validate_endpoint(&derived)?;
+    Ok(derived)
+}
+
+/// Fetch live 5-hour and 7-day subscription quota directly from Anthropic's
+/// `anthropic-ratelimit-unified-*` HTTP response headers via a minimal 1-token
+/// Haiku request. Works natively for `claude setup-token` (`sk-ant-oat01-...`)
+/// credentials without shelling out to the `claude` CLI.
+async fn fetch_usage_via_messages_probe(
+    http: &Client,
+    account: &AccountConfig,
+    bearer_token: &str,
+    subscription_type: Option<String>,
+    rate_limit_tier: Option<String>,
+    email: Option<String>,
+) -> Result<ClaudeOAuthUsage> {
+    let url = messages_probe_endpoint(account)?;
+    let resp = http
+        .post(&url)
+        .bearer_auth(bearer_token)
+        .header("anthropic-beta", ANTHROPIC_MESSAGES_BETA)
+        .header("anthropic-version", ANTHROPIC_VERSION)
+        .header("Accept", "application/json")
+        .header("Content-Type", "application/json")
+        .header("User-Agent", claude_cli_user_agent())
+        .header("x-app", "cli")
+        .json(&json!({
+            "model": MESSAGES_PROBE_MODEL,
+            "max_tokens": 1,
+            "messages": [{ "role": "user", "content": "." }]
+        }))
+        .send()
+        .await
+        .context("failed to probe Claude unified rate-limit headers")?;
+
+    let status = resp.status();
+    let headers = resp.headers().clone();
+
+    if status.is_success() || status == StatusCode::TOO_MANY_REQUESTS {
+        if let Some(usage) = parse_unified_ratelimit_headers(&headers) {
+            return Ok(ClaudeOAuthUsage {
+                subscription_type,
+                rate_limit_tier,
+                usage,
+                email,
+            });
+        }
+        if status.is_success() {
+            return Err(anyhow!(
+                "Claude token authenticated against `/v1/messages` but returned no subscription rate-limit headers (ensure this is a claude.ai OAuth `sk-ant-oat01-...` token, not a console API key)."
+            ));
+        }
+    }
+
+    let body = resp.text().await.unwrap_or_default();
+    if status == StatusCode::UNAUTHORIZED {
+        forget_cached_usage(account);
+    }
+    Err(anyhow!(format_usage_http_error(
+        "Claude Code setup-token usage probe error",
+        status,
+        &body
+    )))
+}
+
+fn parse_unified_ratelimit_headers(headers: &HeaderMap) -> Option<ClaudeUsageData> {
+    let mut five_hour = parse_unified_window_header(headers, "5h");
+    let mut seven_day = parse_unified_window_header(headers, "7d");
+
+    // If a 429 response only carries the top-level representative claim + reset
+    // without the per-window utilization header, synthesize the exhausted window.
+    if five_hour.is_none() && seven_day.is_none() {
+        let status = header_str(headers, "anthropic-ratelimit-unified-status");
+        let claim = header_str(headers, "anthropic-ratelimit-unified-representative-claim");
+        let reset = header_str(headers, "anthropic-ratelimit-unified-reset")
+            .and_then(|s| s.parse::<i64>().ok())
+            .filter(|&secs| secs > 0)
+            .map(serde_json::Value::from)
+            .unwrap_or(serde_json::Value::Null);
+        if status.is_some_and(|s| s.eq_ignore_ascii_case("rejected")) {
+            let exhausted = ClaudeUsageLimit {
+                utilization: 100.0,
+                resets_at: reset,
+            };
+            match claim.map(str::to_ascii_lowercase).as_deref() {
+                Some("five_hour" | "5h") => five_hour = Some(exhausted),
+                Some("seven_day" | "7d") => seven_day = Some(exhausted),
+                _ => {}
+            }
+        }
+    }
+
+    if five_hour.is_none() && seven_day.is_none() {
+        return None;
+    }
+
+    Some(ClaudeUsageData {
+        five_hour,
+        seven_day,
+        ..Default::default()
+    })
+}
+
+fn parse_unified_window_header(headers: &HeaderMap, window: &str) -> Option<ClaudeUsageLimit> {
+    let util_key = format!("anthropic-ratelimit-unified-{window}-utilization");
+    let reset_key = format!("anthropic-ratelimit-unified-{window}-reset");
+    let status_key = format!("anthropic-ratelimit-unified-{window}-status");
+
+    let status = header_str(headers, &status_key);
+    let util_fraction = header_str(headers, &util_key).and_then(|s| s.parse::<f64>().ok());
+    let utilization = match util_fraction {
+        Some(f) if f.is_finite() => Some((f * 100.0).clamp(0.0, 100.0)),
+        _ if status.is_some_and(|s| s.eq_ignore_ascii_case("rejected")) => Some(100.0),
+        _ => None,
+    }?;
+    let resets_at = header_str(headers, &reset_key)
+        .and_then(|s| s.parse::<i64>().ok())
+        .filter(|&secs| secs > 0)
+        .map(serde_json::Value::from)
+        .unwrap_or(serde_json::Value::Null);
+
+    Some(ClaudeUsageLimit {
+        utilization,
+        resets_at,
+    })
+}
+
+fn header_str<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+    headers
+        .get(name)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn token_fingerprint(token: &str) -> String {
+    let digest = Sha256::digest(token.as_bytes());
+    format!("{digest:x}")
+}
+
+fn inference_only_tokens() -> &'static Mutex<HashMap<String, String>> {
+    static MAP: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn is_known_inference_only(account_id: &str, fingerprint: &str) -> bool {
+    inference_only_tokens()
+        .lock()
+        .expect("Claude inference-only token map should not be poisoned")
+        .get(account_id)
+        .is_some_and(|fp| fp == fingerprint)
+}
+
+fn mark_inference_only(account_id: &str, fingerprint: String) {
+    inference_only_tokens()
+        .lock()
+        .expect("Claude inference-only token map should not be poisoned")
+        .insert(account_id.to_string(), fingerprint);
 }
 
 fn is_claude_ai_subscriber(oauth: &OAuthCredentials) -> bool {
@@ -457,6 +736,10 @@ fn forget_cached_usage(account: &AccountConfig) {
     usage_cache()
         .lock()
         .expect("Claude usage cache should not be poisoned")
+        .remove(&account.id);
+    inference_only_tokens()
+        .lock()
+        .expect("Claude inference-only token map should not be poisoned")
         .remove(&account.id);
 }
 
@@ -1226,18 +1509,43 @@ fn has_oauth_usage_keys(value: &serde_json::Value) -> bool {
         "seven_day_oauth_apps",
         "seven_day_sonnet",
         "seven_day_opus",
+        "limits",
         "extra_usage",
     ]
     .iter()
     .any(|key| value.get(key).is_some())
 }
 
+fn api_limit_by_kind(entries: &[ClaudeApiLimitEntry], kind: &str) -> Option<ClaudeUsageLimit> {
+    entries.iter().find_map(|entry| {
+        if entry.kind.as_deref() != Some(kind) {
+            return None;
+        }
+        let utilization = entry.percent?;
+        Some(ClaudeUsageLimit {
+            utilization,
+            resets_at: entry.resets_at.clone(),
+        })
+    })
+}
+
 fn parse_claude_oauth_usage(account: &AccountConfig, usage: ClaudeOAuthUsage) -> UsageSnapshot {
     let mut buckets = Vec::new();
-    if let Some(limit) = usage.usage.five_hour.as_ref() {
+    let api_limits = usage.usage.limits.as_deref().unwrap_or(&[]);
+    let five_hour = usage
+        .usage
+        .five_hour
+        .clone()
+        .or_else(|| api_limit_by_kind(api_limits, "session"));
+    if let Some(limit) = five_hour.as_ref() {
         buckets.push(bucket_from_oauth_limit("session-5h", "5-hour", limit));
     }
-    if let Some(limit) = usage.usage.seven_day.as_ref() {
+    let seven_day = usage
+        .usage
+        .seven_day
+        .clone()
+        .or_else(|| api_limit_by_kind(api_limits, "weekly_all"));
+    if let Some(limit) = seven_day.as_ref() {
         buckets.push(bucket_from_oauth_limit("weekly", "Weekly", limit));
     }
     if let Some(limit) = usage.usage.seven_day_oauth_apps.as_ref() {
@@ -1256,6 +1564,50 @@ fn parse_claude_oauth_usage(account: &AccountConfig, usage: ClaudeOAuthUsage) ->
     }
     if let Some(limit) = usage.usage.seven_day_opus.as_ref() {
         buckets.push(bucket_from_oauth_limit("weekly-opus", "Weekly Opus", limit));
+    }
+    let mut seen_scoped = std::collections::HashSet::new();
+    for entry in api_limits {
+        if entry.kind.as_deref() != Some("weekly_scoped") {
+            continue;
+        }
+        let Some(utilization) = entry.percent else {
+            continue;
+        };
+        let Some(display_name) = entry
+            .scope
+            .as_ref()
+            .and_then(|s| s.model.as_ref())
+            .and_then(|m| m.display_name.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let mut slug: String = display_name
+            .to_ascii_lowercase()
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+            .collect();
+        while slug.contains("--") {
+            slug = slug.replace("--", "-");
+        }
+        let slug = slug.trim_matches('-').to_string();
+        if slug.is_empty() || !seen_scoped.insert(slug.clone()) {
+            continue;
+        }
+        // Skip duplicates already populated by legacy seven_day_sonnet / seven_day_opus.
+        let id = format!("weekly-{slug}");
+        if buckets.iter().any(|b| b.id == id) {
+            continue;
+        }
+        buckets.push(bucket_from_oauth_limit(
+            id,
+            format!("Weekly {display_name}"),
+            &ClaudeUsageLimit {
+                utilization,
+                resets_at: entry.resets_at.clone(),
+            },
+        ));
     }
     if let Some(extra) = usage
         .usage
@@ -1401,9 +1753,12 @@ fn detect_claude_cli_version() -> String {
     match output {
         Ok(output) if output.status.success() => {
             let raw = String::from_utf8_lossy(&output.stdout);
-            raw.split_whitespace().next().unwrap_or("0.0.0").to_string()
+            raw.split_whitespace()
+                .next()
+                .unwrap_or(FALLBACK_CLAUDE_CLI_VERSION)
+                .to_string()
         }
-        _ => "0.0.0".to_string(),
+        _ => FALLBACK_CLAUDE_CLI_VERSION.to_string(),
     }
 }
 
@@ -2210,5 +2565,220 @@ exit 0
 
         assert!(error.contains("Claude Code OAuth token is expired"));
         assert!(error.contains("claude auth login"));
+    }
+
+    #[tokio::test]
+    async fn setup_token_falls_back_to_messages_unified_headers_and_caches_scope() {
+        let server = MockServer::start().await;
+
+        // First poll hits `/api/oauth/usage` once and receives 403 user:profile scope error.
+        Mock::given(method("GET"))
+            .and(path("/api/oauth/usage"))
+            .and(header("authorization", "Bearer sk-ant-oat01-long-lived"))
+            .respond_with(ResponseTemplate::new(403).set_body_json(json!({
+                "type": "error",
+                "error": {
+                    "type": "permission_error",
+                    "message": "OAuth token does not meet scope requirement user:profile"
+                }
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        // Probe hits `/v1/messages` and parses both 5h and 7d unified rate-limit headers.
+        Mock::given(method("POST"))
+            .and(path("/v1/messages"))
+            .and(header("authorization", "Bearer sk-ant-oat01-long-lived"))
+            .and(header("anthropic-version", ANTHROPIC_VERSION))
+            .and(header("x-app", "cli"))
+            .and(body_partial_json(json!({
+                "model": MESSAGES_PROBE_MODEL,
+                "max_tokens": 1
+            })))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("anthropic-ratelimit-unified-5h-utilization", "0.18")
+                    .insert_header("anthropic-ratelimit-unified-5h-reset", "1797197400")
+                    .insert_header("anthropic-ratelimit-unified-5h-status", "allowed")
+                    .insert_header("anthropic-ratelimit-unified-7d-utilization", "0.81")
+                    .insert_header("anthropic-ratelimit-unified-7d-reset", "1797260400")
+                    .insert_header("anthropic-ratelimit-unified-7d-status", "allowed_warning")
+                    .set_body_json(json!({ "id": "msg_test", "type": "message" })),
+            )
+            .expect(2)
+            .mount(&server)
+            .await;
+
+        let mut account = account();
+        account.id = "claude-setup-token-test".to_string();
+        account.auto_detected = false;
+        account.secret_storage = SecretStorageMode::Plaintext;
+        account.plaintext_secret = Some("sk-ant-oat01-long-lived".to_string());
+        account.endpoint_override = Some(format!("{}/api/oauth/usage", server.uri()));
+        invalidate_cache(&account.id);
+
+        // First fetch: /api/oauth/usage (403) -> /v1/messages (200).
+        let snap1 = fetch_with_force(&Client::new(), &account, true)
+            .await
+            .unwrap();
+        assert_eq!(snap1.usage_buckets.len(), 2);
+        assert_eq!(snap1.usage_buckets[0].id, "session-5h");
+        assert!((snap1.usage_buckets[0].used - 18.0).abs() < 0.01);
+        assert_eq!(
+            snap1.usage_buckets[0].reset_at,
+            Utc.timestamp_opt(1_797_197_400, 0).single()
+        );
+        assert_eq!(snap1.usage_buckets[1].id, "weekly");
+        assert!((snap1.usage_buckets[1].used - 81.0).abs() < 0.01);
+        assert_eq!(snap1.status, SnapshotStatus::Warning);
+
+        // Second forced fetch: remembers inference-only scope and goes directly to /v1/messages
+        // (verified by `/api/oauth/usage` expect(1) and `/v1/messages` expect(2)).
+        let snap2 = fetch_with_force(&Client::new(), &account, true)
+            .await
+            .unwrap();
+        assert_eq!(snap2.usage_buckets.len(), 2);
+        assert!((snap2.usage_buckets[1].used - 81.0).abs() < 0.01);
+
+        invalidate_cache(&account.id);
+    }
+
+    #[tokio::test]
+    async fn setup_token_handles_7d_only_and_429_exhausted_headers() {
+        let server = MockServer::start().await;
+
+        Mock::given(method("GET"))
+            .and(path("/api/oauth/usage"))
+            .respond_with(ResponseTemplate::new(403).set_body_json(json!({
+                "error": { "type": "permission_error", "message": "requires user:profile" }
+            })))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("POST"))
+            .and(path("/v1/messages"))
+            .respond_with(
+                ResponseTemplate::new(429)
+                    .insert_header("anthropic-ratelimit-unified-7d-utilization", "1.0")
+                    .insert_header("anthropic-ratelimit-unified-7d-reset", "1797264000")
+                    .insert_header("anthropic-ratelimit-unified-7d-status", "rejected")
+                    .insert_header("anthropic-ratelimit-unified-status", "rejected")
+                    .set_body_json(json!({
+                        "error": { "type": "rate_limit_error", "message": "Rate limit exceeded" }
+                    })),
+            )
+            .mount(&server)
+            .await;
+
+        let mut account = account();
+        account.id = "claude-setup-token-429-test".to_string();
+        account.auto_detected = false;
+        account.secret_storage = SecretStorageMode::Plaintext;
+        account.plaintext_secret = Some("sk-ant-oat01-exhausted".to_string());
+        account.endpoint_override = Some(format!("{}/api/oauth/usage", server.uri()));
+        invalidate_cache(&account.id);
+
+        let snap = fetch_with_force(&Client::new(), &account, true)
+            .await
+            .unwrap();
+        assert_eq!(snap.status, SnapshotStatus::Exhausted);
+        assert_eq!(snap.usage_buckets.len(), 1);
+        assert_eq!(snap.usage_buckets[0].id, "weekly");
+        assert!((snap.usage_buckets[0].used - 100.0).abs() < 0.01);
+
+        invalidate_cache(&account.id);
+    }
+
+    #[test]
+    fn parses_new_limits_array_when_legacy_fields_are_null() {
+        let payload = json!({
+            "five_hour": null,
+            "seven_day": null,
+            "seven_day_opus": null,
+            "seven_day_sonnet": null,
+            "limits": [
+                {
+                    "kind": "session",
+                    "percent": 34.5,
+                    "resets_at": "2026-12-13T20:00:00Z"
+                },
+                {
+                    "kind": "weekly_all",
+                    "percent": 62.0,
+                    "resets_at": "2026-12-18T00:00:00Z"
+                },
+                {
+                    "kind": "weekly_scoped",
+                    "percent": 15.0,
+                    "resets_at": "2026-12-18T00:00:00Z",
+                    "scope": { "model": { "display_name": "Sonnet" } }
+                }
+            ]
+        });
+        let usage = parse_usage_data(&payload).unwrap();
+        let snap = parse_claude_oauth_usage(
+            &account(),
+            ClaudeOAuthUsage {
+                subscription_type: Some("max".to_string()),
+                rate_limit_tier: None,
+                usage,
+                email: None,
+            },
+        );
+        assert_eq!(snap.usage_buckets.len(), 3);
+        assert_eq!(snap.usage_buckets[0].id, "session-5h");
+        assert!((snap.usage_buckets[0].used - 34.5).abs() < 0.01);
+        assert_eq!(snap.usage_buckets[1].id, "weekly");
+        assert!((snap.usage_buckets[1].used - 62.0).abs() < 0.01);
+        assert_eq!(snap.usage_buckets[2].id, "weekly-sonnet");
+        assert_eq!(snap.usage_buckets[2].label, "Weekly Sonnet");
+    }
+
+    #[test]
+    fn handles_explicit_null_limits_and_derives_messages_url_safely() {
+        let payload = json!({
+            "five_hour": { "utilization": 12.0, "resets_at": "2026-12-13T20:00:00Z" },
+            "seven_day": null,
+            "limits": null
+        });
+        let usage = parse_usage_data(&payload).unwrap();
+        assert!(usage.limits.is_none());
+        assert_eq!(usage.five_hour.as_ref().unwrap().utilization, 12.0);
+
+        // Query strings and custom proxy prefixes rewrite cleanly without leaking to prod.
+        assert_eq!(
+            derive_messages_url_from_usage("https://proxy.example/claude/api/oauth/usage?v=1")
+                .unwrap(),
+            "https://proxy.example/claude/v1/messages"
+        );
+        assert_eq!(
+            derive_messages_url_from_usage(DEFAULT_USAGE_ENDPOINT).unwrap(),
+            DEFAULT_MESSAGES_ENDPOINT
+        );
+
+        // Non-scope permission_error must NOT be misclassified as missing user:profile.
+        assert!(!is_missing_profile_scope(
+            r#"{"error":{"type":"permission_error","message":"Organization suspended"}}"#
+        ));
+        assert!(is_missing_profile_scope(
+            r#"{"error":{"type":"permission_error","message":"OAuth token does not meet scope requirement user:profile"}}"#
+        ));
+
+        // Representative-claim-only 429 headers with zero reset clamp reset to None.
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "anthropic-ratelimit-unified-status",
+            "rejected".parse().unwrap(),
+        );
+        headers.insert(
+            "anthropic-ratelimit-unified-representative-claim",
+            "FIVE_HOUR".parse().unwrap(),
+        );
+        headers.insert("anthropic-ratelimit-unified-reset", "0".parse().unwrap());
+        let parsed = parse_unified_ratelimit_headers(&headers).unwrap();
+        let fh = parsed.five_hour.unwrap();
+        assert_eq!(fh.utilization, 100.0);
+        assert!(fh.resets_at.is_null());
     }
 }
