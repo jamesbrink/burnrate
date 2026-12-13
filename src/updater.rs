@@ -40,7 +40,7 @@ const MAX_REDIRECT_HOPS: usize = 10;
 const PROGRESS_EMIT_BYTES: u64 = 256 * 1024;
 const PROGRESS_EMIT_INTERVAL: Duration = Duration::from_millis(100);
 const LAST_INSTALLED_MARKER_FILE: &str = "last-installed-update.json";
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", test))]
 const BUNDLE_IDENTIFIER: &str = "com.jamesbrink.burnrate";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1342,6 +1342,15 @@ fn read_codesign_info(path: &Path) -> Option<CodesignInfo> {
     Some(parse_codesign_info(&stderr))
 }
 
+#[cfg(any(target_os = "macos", test))]
+fn developer_id_codesign_requirement(team_id: &str) -> String {
+    // Leading `=` instructs `codesign -R` to parse an inline requirement string
+    // rather than interpreting the argument as a filesystem path.
+    format!(
+        "=anchor apple generic and identifier \"{BUNDLE_IDENTIFIER}\" and certificate leaf[subject.OU] = \"{team_id}\""
+    )
+}
+
 #[cfg(target_os = "macos")]
 fn verify_macos_app_bundle(staged_app: &Path, current_signed_path: Option<&Path>) -> Result<()> {
     let exe = staged_app.join("Contents/MacOS/burnrate");
@@ -1369,9 +1378,7 @@ fn verify_macos_app_bundle(staged_app: &Path, current_signed_path: Option<&Path>
         && cur.is_developer_id
         && let Some(ref team) = cur.team_id
     {
-        let req = format!(
-            "anchor apple generic and identifier \"{BUNDLE_IDENTIFIER}\" and certificate leaf[subject.OU] = \"{team}\""
-        );
+        let req = developer_id_codesign_requirement(team);
         verify_cmd.args(["-R", &req]);
     }
     verify_cmd.arg(staged_app);
@@ -2608,5 +2615,39 @@ mod tests {
         let plist_still_v040 =
             fs::read_to_string(installed_app.join("Contents/Info.plist")).unwrap();
         assert!(plist_still_v040.contains("<string>0.4.0</string>"));
+    }
+
+    #[test]
+    fn developer_id_codesign_requirement_uses_inline_prefix_and_parses_in_codesign() {
+        let req = developer_id_codesign_requirement("28X9H69QGE");
+        assert!(
+            req.starts_with("=anchor apple generic "),
+            "codesign -R inline requirement MUST begin with '=': {req}"
+        );
+        assert!(req.contains(BUNDLE_IDENTIFIER));
+        assert!(req.contains("\"28X9H69QGE\""));
+
+        #[cfg(target_os = "macos")]
+        {
+            let tmp = tempdir().unwrap();
+            let valid_macho = fs::read("/usr/bin/true").unwrap();
+            let app = build_signed_test_macos_app(tmp.path(), "0.2.6", &valid_macho);
+            let output = Command::new("/usr/bin/codesign")
+                .args(["--verify", "--deep", "--strict", "-R", &req])
+                .arg(&app)
+                .output()
+                .unwrap();
+            assert!(!output.status.success());
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                !stderr.contains("No such file or directory")
+                    && !stderr.contains("invalid requirement specification"),
+                "codesign failed to parse inline -R requirement: {stderr}"
+            );
+            assert!(
+                stderr.contains("failed to satisfy"),
+                "expected codesign to evaluate requirement against ad-hoc app, got: {stderr}"
+            );
+        }
     }
 }

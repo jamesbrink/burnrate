@@ -37,6 +37,7 @@ pub(crate) enum HudAction {
     OpenDashboard,
     OpenAccounts,
     OpenSettings,
+    OpenUpdates,
 }
 
 /// Computes the ideal HUD viewport height so all accounts fit tightly with zero
@@ -197,7 +198,7 @@ pub(crate) fn render_hud_with_height(
                                 .on_hover_text(format!("Update {full_ver} available — open Settings"))
                                 .clicked()
                             {
-                                left = Some(HudAction::OpenSettings);
+                                left = Some(HudAction::OpenUpdates);
                             }
                         }
                     });

@@ -1384,6 +1384,7 @@ fn insights_and_settings_views_have_no_overlaps_or_overflow() {
                 false,
                 false,
                 None,
+                false,
             );
         });
         assert_no_overlapping_text(&settings_out, &tag);
@@ -1431,6 +1432,7 @@ fn insights_and_settings_views_have_no_overlaps_or_overflow() {
             false,
             false,
             None,
+            false,
         );
     });
 
@@ -1886,6 +1888,7 @@ fn settings_updater_card_renders_self_update_states_cleanly() {
                 false,
                 false,
                 None,
+                false,
             );
         });
         assert_no_overlapping_text(&out, &tag);
@@ -1919,6 +1922,7 @@ fn settings_updater_card_renders_self_update_states_cleanly() {
             false,
             false,
             None,
+            false,
         );
     });
     assert_no_overlapping_text(&dl_out, "settings-updater-downloading");
@@ -1953,6 +1957,7 @@ fn settings_updater_card_renders_self_update_states_cleanly() {
             false,
             false,
             None,
+            false,
         );
     });
     assert_no_overlapping_text(&rel_out, "settings-updater-relaunch");
@@ -2052,6 +2057,7 @@ fn settings_agent_integration_card_renders_cleanly_across_themes_and_widths() {
                 false,
                 false,
                 None,
+                false,
             );
         });
         assert_no_overlapping_text(&out, &tag);
@@ -2065,6 +2071,33 @@ fn settings_agent_integration_card_renders_cleanly_across_themes_and_widths() {
                 && txt.contains("Claude Code")
                 && txt.contains("Gemini CLI & Antigravity"),
             "[{tag}] expected full Agent Integration card controls, got:\n{txt}"
+        );
+    }
+
+    // Verify `scroll_to_updates` brings the Updates card into view inside a standard 720px window
+    // where Updates starts off-screen below the scroll fold.
+    #[cfg(feature = "updater")]
+    {
+        let scrolled_out = render_settled(840.0, 720.0, true, |ui, palette| {
+            let _ = settings_view::render_settings(
+                ui,
+                palette,
+                &accounts,
+                &settings,
+                &aws_usage,
+                &update_state,
+                &mut agent_state,
+                false,
+                false,
+                None,
+                true,
+            );
+        });
+        assert_no_overlapping_text(&scrolled_out, "settings-scroll-to-updates");
+        let scrolled_txt = all_visible_text_joined(&scrolled_out);
+        assert!(
+            scrolled_txt.contains("Updates") && scrolled_txt.contains("Check for Updates"),
+            "expected scroll_to_updates=true to scroll Updates card into a 720px viewport, got:\n{scrolled_txt}"
         );
     }
 }
