@@ -15,10 +15,12 @@ Built 100% in **pure Rust with egui (`eframe 0.38` + `wgpu`)** — zero WebView,
 - Free providers refresh on your configurable schedule (default 5 minutes); **AWS Cost Explorer** accounts default to **Daily (24h)**, persist cached snapshots in SQLite across restarts, and never re-poll on global Refresh.
 - Installed local harnesses and environment API keys are auto-discovered across macOS and Linux. Additional accounts sign in via browser OAuth, Codex device auth, long-lived tokens, or OS-keyring-stored API keys.
 - **Desktop Notifications** alert you per account and per quota type (e.g. 80% of 5-hour or Weekly) or on session expiry — using native macOS `UNUserNotificationCenter` (click any alert to jump straight to that account) and Linux `notify-send`.
+- **Agent Integration & CLI**: Optional 1-click [`agentskills.io`](https://agentskills.io) `SKILL.md` installer for Claude Code, Codex, Gemini CLI, Antigravity, Cursor, OpenCode, Pi, OMP, and Copilot, a JSON-first `burnrate` CLI synced live with the running GUI over local IPC, and an optional `burnrate mcp` stdio server.
 - Runs cleanly in menu-bar-only mode (**Hide Dock icon** on macOS) and supports **Open at Login**.
 
 ## Next steps
 
 - [Install Burnrate](/guide/installation)
 - [Add your accounts](/guide/getting-started)
+- [Expose Burnrate to AI agents & CLI](/guide/agent-integration)
 - [Provider specifics](/providers/claude-code)

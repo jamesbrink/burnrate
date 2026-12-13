@@ -10,7 +10,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicI64, Ordering},
     },
 };
 
@@ -38,6 +38,7 @@ use crate::{
 #[derive(Debug, Clone)]
 pub(crate) enum BackendEvent {
     DashboardUpdated(DashboardState),
+    ExternalStateSync(DashboardState),
     AccountsMutated(Vec<AccountView>),
     AccountSnapshotUpdated {
         snapshot: UsageSnapshot,
@@ -79,6 +80,7 @@ pub(crate) enum BackendEvent {
 pub(crate) struct AppState {
     config_store: Arc<ConfigStore>,
     config: Mutex<AppConfig>,
+    last_data_version: AtomicI64,
     provider_client: ProviderClient,
     login_manager: LoginManager,
     local_usage: tokio::sync::Mutex<Option<LocalUsageReport>>,
@@ -89,24 +91,78 @@ pub(crate) struct AppState {
 impl AppState {
     pub(crate) fn load() -> Result<Arc<Self>> {
         let config_store = Arc::new(ConfigStore::open()?);
-        let mut config = config_store.load_config()?;
-        let detected_changed = config.merge_detected(providers::detect_accounts());
-        if !config_store.created_database() {
-            gc_orphaned_cli_dirs(&config);
-        }
-        if detected_changed {
-            config_store.save_config(&config)?;
-        }
+        // Run filesystem/CLI auto-detection BEFORE acquiring SQLite's IMMEDIATE write lock.
+        let detected = providers::detect_accounts();
+        let (config, _) = config_store.update_config_if_changed_atomic(|config| {
+            let detected_changed = config.merge_detected(detected);
+            if !config_store.created_database() {
+                gc_orphaned_cli_dirs(config);
+            }
+            Ok(detected_changed)
+        })?;
+        let data_version = config_store.data_version().unwrap_or(0);
 
         Ok(Arc::new(Self {
             config_store,
             config: Mutex::new(config),
+            last_data_version: AtomicI64::new(data_version),
             provider_client: ProviderClient::new(),
             login_manager: LoginManager::new(),
             local_usage: tokio::sync::Mutex::new(None),
             notifier: Mutex::new(NotificationEvaluator::new()),
             notifications_dispatch_enabled: AtomicBool::new(false),
         }))
+    }
+
+    /// Lightweight headless open for CLI/MCP fallback commands: opens SQLite and loads
+    /// persisted state without running provider auto-detection, orphan GC, or write locks.
+    pub(crate) fn open_direct() -> Result<Arc<Self>> {
+        let config_store = Arc::new(ConfigStore::open()?);
+        let config = config_store.load_config()?;
+        let data_version = config_store.data_version().unwrap_or(0);
+
+        Ok(Arc::new(Self {
+            config_store,
+            config: Mutex::new(config),
+            last_data_version: AtomicI64::new(data_version),
+            provider_client: ProviderClient::new(),
+            login_manager: LoginManager::new(),
+            local_usage: tokio::sync::Mutex::new(None),
+            notifier: Mutex::new(NotificationEvaluator::new()),
+            notifications_dispatch_enabled: AtomicBool::new(false),
+        }))
+    }
+
+    /// Construct an `AppState` backed by an existing `ConfigStore` (used by tests).
+    #[cfg(test)]
+    pub(crate) fn from_store_for_tests(config_store: Arc<ConfigStore>) -> Result<Arc<Self>> {
+        let config = config_store.load_config()?;
+        let data_version = config_store.data_version().unwrap_or(0);
+        Ok(Arc::new(Self {
+            config_store,
+            config: Mutex::new(config),
+            last_data_version: AtomicI64::new(data_version),
+            provider_client: ProviderClient::new(),
+            login_manager: LoginManager::new(),
+            local_usage: tokio::sync::Mutex::new(None),
+            notifier: Mutex::new(NotificationEvaluator::new()),
+            notifications_dispatch_enabled: AtomicBool::new(false),
+        }))
+    }
+
+    /// While holding `self.config`, check `PRAGMA data_version` and reload from SQLite
+    /// if another process committed changes. Holding `self.config` first preserves the
+    /// global lock order (`self.config` -> `config_store.conn`) and prevents stale overwrites.
+    fn sync_if_external_changed_locked(&self, current: &mut AppConfig) {
+        let Ok(version) = self.config_store.data_version() else {
+            return;
+        };
+        if version != self.last_data_version.load(Ordering::Relaxed)
+            && let Ok(fresh) = self.config_store.load_config()
+        {
+            *current = fresh;
+            self.last_data_version.store(version, Ordering::Relaxed);
+        }
     }
 
     /// Returns `true` when Burnrate created a brand-new SQLite database on this launch.
@@ -122,11 +178,58 @@ impl AppState {
     }
 
     pub(crate) fn list_accounts(&self) -> Vec<AccountView> {
-        self.config.lock().expect("config lock").views()
+        let mut guard = self.config.lock().expect("config lock");
+        self.sync_if_external_changed_locked(&mut guard);
+        guard.views()
+    }
+
+    pub(crate) fn account_config(&self, id: &str) -> Option<AccountConfig> {
+        let mut guard = self.config.lock().expect("config lock");
+        self.sync_if_external_changed_locked(&mut guard);
+        guard.accounts.iter().find(|a| a.id == id).cloned()
     }
 
     pub(crate) fn settings(&self) -> AppSettings {
-        self.config.lock().expect("config lock").settings.clone()
+        let mut guard = self.config.lock().expect("config lock");
+        self.sync_if_external_changed_locked(&mut guard);
+        guard.settings.clone()
+    }
+
+    pub(crate) fn cached_snapshot(&self, account_id: &str) -> Option<UsageSnapshot> {
+        let settings = self.settings();
+        self.config_store
+            .load_cached_snapshot(account_id)
+            .ok()
+            .flatten()
+            .map(|persisted| providers::apply_thresholds(persisted.snapshot, &settings))
+    }
+
+    /// Read persisted cached snapshots for all enabled accounts without hitting
+    /// network APIs or mutating notification deduplication state.
+    pub(crate) fn cached_dashboard(&self) -> DashboardState {
+        let (accounts, enabled, settings) = {
+            let mut guard = self.config.lock().expect("config lock");
+            self.sync_if_external_changed_locked(&mut guard);
+            (
+                guard.views(),
+                guard.enabled_accounts_ordered(),
+                guard.settings.clone(),
+            )
+        };
+        let mut snapshots = Vec::new();
+        for account in &enabled {
+            if let Ok(Some(persisted)) = self.config_store.load_cached_snapshot(&account.id) {
+                snapshots.push(providers::apply_thresholds(persisted.snapshot, &settings));
+            }
+        }
+        let tray_summary = tray::summarize_with_display(&snapshots, settings.menubar_display);
+        DashboardState {
+            accounts,
+            snapshots,
+            tray_summary,
+            settings,
+            aws_api_usage: self.aws_api_usage(),
+        }
     }
 
     pub(crate) fn aws_api_usage(&self) -> AwsApiUsageStats {
@@ -150,10 +253,11 @@ impl AppState {
 
     fn update_config<R>(&self, update: impl FnOnce(&mut AppConfig) -> Result<R>) -> Result<R> {
         let mut current = self.config.lock().expect("config lock");
-        let mut next = current.clone();
-        let result = update(&mut next)?;
-        self.config_store.save_config(&next)?;
+        let (next, result) = self.config_store.update_config_atomic(update)?;
         *current = next;
+        if let Ok(ver) = self.config_store.data_version() {
+            self.last_data_version.store(ver, Ordering::Relaxed);
+        }
         Ok(result)
     }
 
@@ -162,15 +266,17 @@ impl AppState {
         update: impl FnOnce(&mut AppConfig) -> Result<bool>,
     ) -> Result<()> {
         let mut current = self.config.lock().expect("config lock");
-        let mut next = current.clone();
-        if update(&mut next)? {
-            self.config_store.save_config(&next)?;
+        let (next, changed) = self.config_store.update_config_if_changed_atomic(update)?;
+        if changed {
             *current = next;
+            if let Ok(ver) = self.config_store.data_version() {
+                self.last_data_version.store(ver, Ordering::Relaxed);
+            }
         }
         Ok(())
     }
 
-    pub(crate) fn save_account(&self, input: AccountInput) -> Result<Vec<AccountView>> {
+    pub(crate) fn save_account(&self, mut input: AccountInput) -> Result<Vec<AccountView>> {
         if input.provider == ProviderKind::Nous
             && input
                 .secret
@@ -181,7 +287,95 @@ impl AppState {
                 "Nous credentials are managed by Hermes; manual secrets are not supported."
             ));
         }
-        self.update_config(|config| {
+
+        // Pre-resolve the target account ID and execute OS keyring I/O OUTSIDE
+        // SQLite's `IMMEDIATE` write transaction so a slow macOS Keychain prompt
+        // can never stall concurrent Burnrate processes.
+        let previous = match input.id.as_deref() {
+            Some(id) => self.account_config(id),
+            None if input.provider == ProviderKind::Nous => {
+                let mut guard = self.config.lock().expect("config lock");
+                self.sync_if_external_changed_locked(&mut guard);
+                guard
+                    .accounts
+                    .iter()
+                    .find(|a| a.provider == ProviderKind::Nous)
+                    .cloned()
+            }
+            None => None,
+        };
+
+        if input.id.is_none() {
+            input.id = Some(if let Some(prev) = &previous {
+                prev.id.clone()
+            } else if input.provider == ProviderKind::Nous {
+                config::NOUS_ACCOUNT_ID.to_string()
+            } else {
+                format!(
+                    "{}-{}",
+                    input.provider.as_str(),
+                    uuid::Uuid::new_v4().simple()
+                )
+            });
+        }
+
+        let mut staged = previous.clone().unwrap_or_else(|| {
+            let now = Utc::now();
+            AccountConfig {
+                id: input.id.clone().expect("id assigned above"),
+                provider: input.provider,
+                label: input.label.clone(),
+                enabled: input.enabled,
+                auto_detected: false,
+                credential_path: None,
+                endpoint_override: input.endpoint_override.clone(),
+                secret_storage: input.secret_storage,
+                keyring_account: None,
+                plaintext_secret: None,
+                email: None,
+                config_dir: None,
+                aws_profile: input.aws_profile.clone(),
+                aws_region: input.aws_region.clone(),
+                aws_monthly_budget_usd: input.aws_monthly_budget_usd,
+                aws_categories: input.aws_categories.clone(),
+                copilot_plan: input.copilot_plan,
+                copilot_custom_limit: input.copilot_custom_limit,
+                refresh_policy: input.refresh_policy,
+                monthly_budget_usd: input.monthly_budget_usd,
+                notifications: input.notifications.clone(),
+                order_index: None,
+                created_at: now,
+                updated_at: now,
+            }
+        });
+        staged.provider = input.provider;
+        staged.secret_storage = input.secret_storage;
+
+        let incoming_secret = input.secret.take().filter(|s| !s.trim().is_empty());
+        if !staged.provider.supports_manual_secret() {
+            key_store::clear_secret(&mut staged)?;
+        } else if let Some(secret) = incoming_secret {
+            key_store::set_secret(&mut staged, Some(secret))?;
+            key_store::validate_plaintext_mode(&staged)?;
+        } else if let Some(ref prev) = previous {
+            key_store::migrate_secret(prev, &mut staged)?;
+        }
+
+        let final_keyring_account = staged.keyring_account;
+        let final_plaintext_secret = staged.plaintext_secret;
+
+        enum PostCacheAction {
+            None,
+            Delete(String),
+            PatchAwsMeta {
+                account_id: String,
+                label: String,
+                new_budget: Option<f64>,
+                revision_ms: i64,
+            },
+        }
+
+        let (views, saved_account, post_cache) = self.update_config(|config| {
             let previous = input.id.as_ref().and_then(|id| {
                 config
                     .accounts
@@ -197,6 +391,9 @@ impl AppState {
                 .find(|item| item.id == account.id)
                 .expect("upserted account exists");
 
+            account.keyring_account = final_keyring_account;
+            account.plaintext_secret = final_plaintext_secret;
+
             let aws_identity_changed = previous.as_ref().is_some_and(|prev| {
                 account.provider == ProviderKind::Aws
                     && (prev.aws_profile != account.aws_profile
@@ -208,53 +405,68 @@ impl AppState {
                         || prev.aws_monthly_budget_usd != account.aws_monthly_budget_usd)
             });
 
-            if !account.provider.supports_manual_secret() {
-                key_store::clear_secret(account)?;
-            } else if let Some(secret) = input.secret.filter(|s| !s.trim().is_empty()) {
-                key_store::set_secret(account, Some(secret))?;
-                key_store::validate_plaintext_mode(account)?;
-            } else if let Some(previous) = previous {
-                key_store::migrate_secret(&previous, account)?;
-            }
+            let post_cache = if aws_identity_changed {
+                PostCacheAction::Delete(account.id.clone())
+            } else if aws_meta_changed {
+                PostCacheAction::PatchAwsMeta {
+                    account_id: account.id.clone(),
+                    label: account.label.clone(),
+                    new_budget: account.aws_monthly_budget_usd,
+                    revision_ms: account.updated_at.timestamp_millis(),
+                }
+            } else {
+                PostCacheAction::None
+            };
 
-            if aws_identity_changed {
-                let _ = self.config_store.delete_cached_snapshot(&account.id);
-            } else if aws_meta_changed
-                && let Ok(Some(mut cached)) = self.config_store.load_cached_snapshot(&account.id)
-            {
-                cached.snapshot.label = account.label.clone();
-                // Patch AWS monthly budget in-place at $0.00 API cost so budget
-                // edits reflect immediately without forcing a billable fetch.
-                let new_budget = account.aws_monthly_budget_usd;
-                for bucket in &mut cached.snapshot.usage_buckets {
-                    if bucket.id == "aws-mtd" {
-                        bucket.limit = new_budget;
-                        bucket.remaining = new_budget.map(|b| (b - bucket.used).max(0.0));
-                        if new_budget.is_none() {
-                            bucket.status = crate::models::SnapshotStatus::Healthy;
+            let saved_account = account.clone();
+            Ok((config.views(), saved_account, post_cache))
+        })?;
+
+        match post_cache {
+            PostCacheAction::None => {}
+            PostCacheAction::Delete(id) => {
+                let _ = self.config_store.delete_cached_snapshot(&id);
+            }
+            PostCacheAction::PatchAwsMeta {
+                account_id,
+                label,
+                new_budget,
+                revision_ms,
+            } => {
+                if let Ok(Some(mut cached)) = self.config_store.load_cached_snapshot(&account_id) {
+                    cached.snapshot.label = label;
+                    // Patch AWS monthly budget in-place at $0.00 API cost so budget
+                    // edits reflect immediately without forcing a billable fetch.
+                    for bucket in &mut cached.snapshot.usage_buckets {
+                        if bucket.id == "aws-mtd" {
+                            bucket.limit = new_budget;
+                            bucket.remaining = new_budget.map(|b| (b - bucket.used).max(0.0));
+                            if new_budget.is_none() {
+                                bucket.status = crate::models::SnapshotStatus::Healthy;
+                            }
                         }
                     }
+                    if new_budget.is_none()
+                        && matches!(
+                            cached.snapshot.status,
+                            crate::models::SnapshotStatus::Warning
+                                | crate::models::SnapshotStatus::Exhausted
+                        )
+                    {
+                        cached.snapshot.status = crate::models::SnapshotStatus::Healthy;
+                    }
+                    let _ = self.config_store.save_cached_snapshot(
+                        &account_id,
+                        &cached.snapshot,
+                        cached.fetched_at_ms,
+                        revision_ms,
+                    );
                 }
-                if new_budget.is_none()
-                    && matches!(
-                        cached.snapshot.status,
-                        crate::models::SnapshotStatus::Warning
-                            | crate::models::SnapshotStatus::Exhausted
-                    )
-                {
-                    cached.snapshot.status = crate::models::SnapshotStatus::Healthy;
-                }
-                let _ = self.config_store.save_cached_snapshot(
-                    &account.id,
-                    &cached.snapshot,
-                    cached.fetched_at_ms,
-                    account.updated_at.timestamp_millis(),
-                );
             }
+        }
 
-            self.provider_client.invalidate_account(account);
-            Ok(config.views())
-        })
+        self.provider_client.invalidate_account(&saved_account);
+        Ok(views)
     }
 
     pub(crate) fn toggle_account(&self, id: &str, enabled: bool) -> Result<Vec<AccountView>> {
@@ -268,18 +480,15 @@ impl AppState {
     }
 
     pub(crate) fn detect_accounts(&self) -> Result<(Vec<AccountView>, usize)> {
-        let mut current = self.config.lock().expect("config lock");
-        let prev_len = current.accounts.len();
-        let mut next = current.clone();
-        if next.merge_detected(providers::detect_accounts()) {
-            let added = next.accounts.len().saturating_sub(prev_len);
-            let views = next.views();
-            self.config_store.save_config(&next)?;
-            *current = next;
-            Ok((views, added))
-        } else {
-            Ok((current.views(), 0))
-        }
+        let detected = providers::detect_accounts();
+        let mut added = 0usize;
+        self.update_config_if_changed(|config| {
+            let prev_len = config.accounts.len();
+            let changed = config.merge_detected(detected);
+            added = config.accounts.len().saturating_sub(prev_len);
+            Ok(changed)
+        })?;
+        Ok((self.list_accounts(), added))
     }
 
     pub(crate) fn reorder_accounts(&self, ids: &[String]) -> Result<Vec<AccountView>> {
@@ -317,7 +526,8 @@ impl AppState {
 
     pub(crate) async fn snapshots(&self, mode: FetchMode) -> Vec<UsageSnapshot> {
         let (accounts, settings) = {
-            let guard = self.config.lock().expect("config lock");
+            let mut guard = self.config.lock().expect("config lock");
+            self.sync_if_external_changed_locked(&mut guard);
             (guard.enabled_accounts_ordered(), guard.settings.clone())
         };
 
@@ -356,7 +566,8 @@ impl AppState {
     /// accounts when the user explicitly clicks Fetch on that card).
     pub(crate) async fn refresh_single_account(&self, account_id: &str) -> Result<UsageSnapshot> {
         let (account, settings) = {
-            let guard = self.config.lock().expect("config lock");
+            let mut guard = self.config.lock().expect("config lock");
+            self.sync_if_external_changed_locked(&mut guard);
             let account = guard
                 .accounts
                 .iter()
@@ -867,21 +1078,14 @@ mod tests {
 
     fn test_state() -> (tempfile::TempDir, Arc<AppState>) {
         let dir = tempdir().unwrap();
-        let store = ConfigStore::open_at(
-            dir.path().join("burnrate.sqlite"),
-            dir.path().join("accounts.json"),
-        )
-        .unwrap();
-        let config = store.load_config().unwrap();
-        let state = Arc::new(AppState {
-            config_store: Arc::new(store),
-            config: Mutex::new(config),
-            provider_client: ProviderClient::new(),
-            login_manager: LoginManager::new(),
-            local_usage: tokio::sync::Mutex::new(None),
-            notifier: Mutex::new(NotificationEvaluator::new()),
-            notifications_dispatch_enabled: AtomicBool::new(false),
-        });
+        let store = Arc::new(
+            ConfigStore::open_at(
+                dir.path().join("burnrate.sqlite"),
+                dir.path().join("accounts.json"),
+            )
+            .unwrap(),
+        );
+        let state = AppState::from_store_for_tests(store).unwrap();
         (dir, state)
     }
 
@@ -1006,5 +1210,41 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[test]
+    fn concurrent_app_states_do_not_clobber_each_others_mutations() {
+        let dir = tempdir().unwrap();
+        let db = dir.path().join("burnrate.sqlite");
+        let legacy = dir.path().join("accounts.json");
+
+        let store_gui = Arc::new(ConfigStore::open_at(db.clone(), legacy.clone()).unwrap());
+        let state_gui = AppState::from_store_for_tests(store_gui).unwrap();
+
+        let store_cli = Arc::new(ConfigStore::open_at(db, legacy).unwrap());
+        let state_cli = AppState::from_store_for_tests(store_cli).unwrap();
+
+        // Process A (GUI) adds an account.
+        let mut aws = base_input(ProviderKind::Aws, "AWS Prod");
+        aws.aws_profile = Some("prod".to_string());
+        state_gui.save_account(aws).unwrap();
+
+        // Process B (CLI) adds a second account without restarting.
+        let or = base_input(ProviderKind::OpenRouter, "OpenRouter");
+        state_cli.save_account(or).unwrap();
+
+        // Process A (GUI) now updates settings — must NOT clobber Process B's OpenRouter account!
+        let mut s = state_gui.settings();
+        s.default_refresh_secs = 900;
+        state_gui.save_settings(s).unwrap();
+
+        let gui_accounts = state_gui.list_accounts();
+        assert_eq!(gui_accounts.len(), 2);
+        assert!(gui_accounts.iter().any(|a| a.label == "AWS Prod"));
+        assert!(gui_accounts.iter().any(|a| a.label == "OpenRouter"));
+
+        let cli_accounts = state_cli.list_accounts();
+        assert_eq!(cli_accounts.len(), 2);
+        assert_eq!(state_cli.settings().default_refresh_secs, 900);
     }
 }

@@ -1,8 +1,11 @@
 //! Settings view: Appearance & Menu Bar, Open at Login, Local Insights,
-//! Refresh & AWS Cost Safety, unified Alerts & Notifications, and Updates.
+//! Refresh & AWS Cost Safety, unified Alerts & Notifications, Agent Integration, and Updates.
+
+use std::collections::BTreeSet;
 
 use egui::{ComboBox, Frame, Margin, RichText, ScrollArea, Ui, containers::Sides};
 
+use crate::agent_skill::{AgentIntegrationStatus, TargetInstallState};
 #[cfg(feature = "updater")]
 use crate::models::UpdateChannel;
 use crate::models::{
@@ -22,6 +25,38 @@ pub(crate) enum SettingsAction {
     RestartToApplyUpdate,
     SendTestNotification,
     ToggleOpenAtLogin(bool),
+    InstallAgentSkill(Vec<String>),
+    UninstallAgentSkill,
+    RefreshAgentIntegration,
+    InstallCliLink,
+    UninstallCliLink,
+    CopyMcpConfig,
+}
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct AgentIntegrationUiState {
+    pub status: Option<AgentIntegrationStatus>,
+    pub selected_targets: BTreeSet<String>,
+    pub known_targets: BTreeSet<String>,
+    pub feedback: Option<Result<String, String>>,
+    pub mcp_copied_note: bool,
+}
+
+impl AgentIntegrationUiState {
+    pub(crate) fn sync_from_status(&mut self, status: AgentIntegrationStatus) {
+        for target in &status.targets {
+            let is_present = target.detected
+                || matches!(
+                    target.state,
+                    TargetInstallState::Installed | TargetInstallState::UpdateAvailable
+                );
+            if is_present && self.known_targets.insert(target.id.clone()) {
+                self.selected_targets.insert(target.id.clone());
+            }
+        }
+        self.selected_targets.insert("universal".to_string());
+        self.status = Some(status);
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -51,6 +86,7 @@ pub(crate) fn render_settings(
     settings: &AppSettings,
     aws_usage: &AwsApiUsageStats,
     update_state: &UpdateUiState,
+    agent_state: &mut AgentIntegrationUiState,
     open_at_login: bool,
     sending_test_notif: bool,
     test_notif_feedback: Option<&Result<String, String>>,
@@ -683,7 +719,12 @@ pub(crate) fn render_settings(
 
             ui.add_space(12.0);
 
-            // 4. Updates (compiled out when built with `--no-default-features`)
+            // 4. Agent Integration (optional CLI link, standard SKILL.md installer, MCP snippet)
+            render_agent_integration_card(ui, palette, agent_state, &mut actions);
+
+            ui.add_space(12.0);
+
+            // 5. Updates (compiled out when built with `--no-default-features`)
             #[cfg(feature = "updater")]
             widgets::card_frame(palette).show(ui, |ui| {
                 ui.set_width(ui.available_width());
@@ -932,6 +973,289 @@ pub(crate) fn render_settings(
     }
 
     actions
+}
+
+fn render_agent_integration_card(
+    ui: &mut Ui,
+    palette: Palette,
+    agent_state: &mut AgentIntegrationUiState,
+    actions: &mut Vec<SettingsAction>,
+) {
+    widgets::card_frame(palette).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = 8.0;
+
+            let header_badge = agent_state.status.as_ref().map(|st| {
+                if st.canonical_installed {
+                    if st.canonical_needs_update {
+                        ("Update available", palette.warn, palette.warn_bg)
+                    } else {
+                        ("Skill installed", palette.ok, palette.ok_bg)
+                    }
+                } else {
+                    ("Optional", palette.fg_soft, palette.bg_elevated)
+                }
+            });
+
+            Sides::new().shrink_left().show(
+                ui,
+                |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("Agent Integration")
+                                .size(15.0)
+                                .strong()
+                                .color(palette.fg),
+                        );
+                        if let Some((text, fg, bg)) = header_badge {
+                            widgets::text_pill(ui, text, fg, bg);
+                        }
+                    });
+                },
+                |ui| {
+                    if widgets::subtle_button(ui, palette, "Rescan", true).clicked() {
+                        actions.push(SettingsAction::RefreshAgentIntegration);
+                    }
+                },
+            );
+
+            ui.add(
+                egui::Label::new(
+                    RichText::new(
+                        "Expose live quotas, spend, budgets, and alerts to AI coding agents via the open Agent Skills standard (SKILL.md), the local CLI, or optional MCP.",
+                    )
+                    .size(11.5)
+                    .color(palette.fg_soft),
+                )
+                .wrap(),
+            );
+
+            if let Some(status) = agent_state.status.clone() {
+                // Row 1: CLI symlink (~/.local/bin/burnrate)
+                Sides::new().shrink_left().show(
+                    ui,
+                    |ui| {
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 1.0;
+                            ui.label(
+                                RichText::new("CLI command (~/.local/bin/burnrate)")
+                                    .size(13.0)
+                                    .color(palette.fg),
+                            );
+                            let cli_sub = if status.cli_link.linked_to_current {
+                                if status.cli_link.local_bin_in_path {
+                                    "Linked to this Burnrate binary and available on PATH"
+                                } else {
+                                    "Linked — add ~/.local/bin to your shell PATH"
+                                }
+                            } else if status.cli_link.on_path {
+                                "A `burnrate` binary is already available on PATH"
+                            } else {
+                                "Symlink this binary so terminals and agents can invoke `burnrate`"
+                            };
+                            ui.label(
+                                RichText::new(cli_sub)
+                                    .size(11.0)
+                                    .color(if status.cli_link.linked_to_current {
+                                        palette.ok
+                                    } else {
+                                        palette.fg_soft
+                                    }),
+                            );
+                        });
+                    },
+                    |ui| {
+                        if status.cli_link.linked_to_current {
+                            if widgets::subtle_button(ui, palette, "Remove Link", true).clicked() {
+                                actions.push(SettingsAction::UninstallCliLink);
+                            }
+                        } else if widgets::subtle_button(ui, palette, "Install CLI Link", true)
+                            .clicked()
+                        {
+                            actions.push(SettingsAction::InstallCliLink);
+                        }
+                    },
+                );
+
+                ui.separator();
+
+                // Row 2: Agent Skill (SKILL.md) install / update / uninstall
+                Sides::new().shrink_left().show(
+                    ui,
+                    |ui| {
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 1.0;
+                            ui.label(
+                                RichText::new("Agent Skill (SKILL.md)")
+                                    .size(13.0)
+                                    .color(palette.fg),
+                            );
+                            ui.label(
+                                RichText::new(
+                                    "Writes ~/.agents/skills/burnrate/SKILL.md and links selected agents",
+                                )
+                                .size(11.0)
+                                .color(palette.fg_soft),
+                            );
+                        });
+                    },
+                    |ui| {
+                        ui.horizontal(|ui| {
+                            let cta_label = if status.canonical_needs_update {
+                                "Update Skill"
+                            } else if status.canonical_installed {
+                                "Reinstall Skill"
+                            } else {
+                                "Install Skill"
+                            };
+                            if widgets::primary_button(ui, palette, cta_label).clicked() {
+                                let mut ids: Vec<String> =
+                                    agent_state.selected_targets.iter().cloned().collect();
+                                if !ids.iter().any(|id| id == "universal") {
+                                    ids.insert(0, "universal".to_string());
+                                }
+                                actions.push(SettingsAction::InstallAgentSkill(ids));
+                            }
+                            if status.canonical_installed
+                                && widgets::subtle_button(ui, palette, "Uninstall", true).clicked()
+                            {
+                                actions.push(SettingsAction::UninstallAgentSkill);
+                            }
+                        });
+                    },
+                );
+
+                // Detected agent targets list
+                let visible_targets: Vec<_> = status
+                    .targets
+                    .iter()
+                    .filter(|t| {
+                        t.id == "universal"
+                            || t.detected
+                            || !matches!(t.state, TargetInstallState::NotInstalled)
+                    })
+                    .collect();
+
+                if !visible_targets.is_empty() {
+                    widgets::compact_card_frame(palette).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 5.0;
+                            for target in visible_targets {
+                                Sides::new().shrink_left().show(
+                                    ui,
+                                    |ui| {
+                                        if target.id == "universal" {
+                                            ui.label(
+                                                RichText::new(&target.display_name)
+                                                    .size(12.0)
+                                                    .strong()
+                                                    .color(palette.fg),
+                                            );
+                                        } else if target.state
+                                            == TargetInstallState::SharedWithUniversal
+                                        {
+                                            ui.label(
+                                                RichText::new(&target.display_name)
+                                                    .size(12.0)
+                                                    .color(palette.fg),
+                                            );
+                                        } else {
+                                            let mut checked =
+                                                agent_state.selected_targets.contains(&target.id);
+                                            if ui
+                                                .checkbox(&mut checked, &target.display_name)
+                                                .changed()
+                                            {
+                                                if checked {
+                                                    agent_state
+                                                        .selected_targets
+                                                        .insert(target.id.clone());
+                                                } else {
+                                                    agent_state
+                                                        .selected_targets
+                                                        .remove(&target.id);
+                                                }
+                                            }
+                                        }
+                                    },
+                                    |ui| {
+                                        let (label, color) = match target.state {
+                                            TargetInstallState::Installed => {
+                                                ("Installed", palette.ok)
+                                            }
+                                            TargetInstallState::UpdateAvailable => {
+                                                ("Update available", palette.warn)
+                                            }
+                                            TargetInstallState::SharedWithUniversal => {
+                                                ("Shared via ~/.agents/skills", palette.ok)
+                                            }
+                                            TargetInstallState::ConflictUnmanaged => {
+                                                ("Unmanaged file", palette.crit)
+                                            }
+                                            TargetInstallState::NotInstalled => {
+                                                ("Not installed", palette.fg_faint)
+                                            }
+                                        };
+                                        ui.label(RichText::new(label).size(11.0).color(color));
+                                    },
+                                );
+                            }
+                        });
+                    });
+                }
+
+                ui.separator();
+
+                // Row 3: Optional MCP Server config snippet
+                Sides::new().shrink_left().show(
+                    ui,
+                    |ui| {
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 1.0;
+                            ui.label(
+                                RichText::new("MCP server (burnrate mcp)")
+                                    .size(13.0)
+                                    .color(palette.fg),
+                            );
+                            ui.label(
+                                RichText::new(
+                                    "Optional stdio server for Claude Desktop or sandboxed agents without shell access",
+                                )
+                                .size(11.0)
+                                .color(palette.fg_soft),
+                            );
+                        });
+                    },
+                    |ui| {
+                        let copy_label = if agent_state.mcp_copied_note {
+                            "Copied!"
+                        } else {
+                            "Copy MCP Config"
+                        };
+                        if widgets::subtle_button(ui, palette, copy_label, true).clicked() {
+                            actions.push(SettingsAction::CopyMcpConfig);
+                        }
+                    },
+                );
+            } else {
+                ui.label(
+                    RichText::new("Unable to inspect local agent skill directories.")
+                        .size(11.5)
+                        .color(palette.fg_faint),
+                );
+            }
+
+            if let Some(feedback) = &agent_state.feedback {
+                let (msg, color) = match feedback {
+                    Ok(ok) => (ok.as_str(), palette.ok),
+                    Err(err) => (err.as_str(), palette.crit),
+                };
+                ui.add(egui::Label::new(RichText::new(msg).size(11.5).color(color)).wrap());
+            }
+        });
+    });
 }
 
 fn total_inherited_aws_requests(accounts: &[AccountView]) -> u32 {

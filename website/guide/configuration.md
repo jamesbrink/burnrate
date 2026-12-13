@@ -47,6 +47,10 @@ Under **Settings → Alerts & Desktop Notifications**, configure:
 - **Open at Login**: creates a macOS LaunchAgent or Linux XDG autostart `.desktop` entry.
 - **Hide Dock icon (macOS)**: keeps Burnrate in menu-bar-only mode (`NSApplicationActivationPolicy::Accessory`) even while the Dashboard is open.
 
+## Agent integration & local IPC
+
+Under **Settings → Agent Integration**, you can optionally symlink `~/.local/bin/burnrate`, install the standard `SKILL.md` into `~/.agents/skills/burnrate/` and your detected coding agents, or copy a `burnrate mcp` config snippet. When the GUI app is running, it hosts a `0600` peer-UID-verified Unix socket at `<config_dir>/burnrate.sock` so CLI and MCP commands stay live-synced with the open app. See [Agent Integration & CLI](/guide/agent-integration).
+
 ## Environment variables
 
 | Variable                             | Purpose                                                      |

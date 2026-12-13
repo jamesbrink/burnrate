@@ -30,7 +30,7 @@ use super::{
     accounts_view::{self, AccountEditorState, ActiveLoginUi},
     dashboard::{self, DashboardFilter},
     hud, insights_view,
-    settings_view::{self, UpdateUiState},
+    settings_view::{self, AgentIntegrationUiState, UpdateUiState},
     theme::{self, Palette},
     widgets,
 };
@@ -1369,9 +1369,10 @@ fn insights_and_settings_views_have_no_overlaps_or_overflow() {
         monthly_cap: 60,
     };
     let update_state = UpdateUiState::default();
+    let mut agent_state = AgentIntegrationUiState::default();
     for dark in [true, false] {
         let tag = format!("settings-view-dark={dark}");
-        let settings_out = render_settled(1040.0, 1600.0, dark, |ui, palette| {
+        let settings_out = render_settled(1040.0, 2200.0, dark, |ui, palette| {
             let _ = settings_view::render_settings(
                 ui,
                 palette,
@@ -1379,6 +1380,7 @@ fn insights_and_settings_views_have_no_overlaps_or_overflow() {
                 &settings,
                 &aws_usage,
                 &update_state,
+                &mut agent_state,
                 false,
                 false,
                 None,
@@ -1417,7 +1419,7 @@ fn insights_and_settings_views_have_no_overlaps_or_overflow() {
         }
     }
 
-    let settings_out = render_settled(1040.0, 1600.0, true, |ui, palette| {
+    let settings_out = render_settled(1040.0, 2200.0, true, |ui, palette| {
         let _ = settings_view::render_settings(
             ui,
             palette,
@@ -1425,6 +1427,7 @@ fn insights_and_settings_views_have_no_overlaps_or_overflow() {
             &settings,
             &aws_usage,
             &update_state,
+            &mut agent_state,
             false,
             false,
             None,
@@ -1868,9 +1871,10 @@ fn settings_updater_card_renders_self_update_states_cleanly() {
         up_to_date_note: None,
         error: None,
     };
+    let mut agent_state = AgentIntegrationUiState::default();
     for dark in [true, false] {
         let tag = format!("settings-updater-ready-dark={dark}");
-        let out = render_settled(1040.0, 1800.0, dark, |ui, palette| {
+        let out = render_settled(1040.0, 2400.0, dark, |ui, palette| {
             let _ = settings_view::render_settings(
                 ui,
                 palette,
@@ -1878,6 +1882,7 @@ fn settings_updater_card_renders_self_update_states_cleanly() {
                 &settings,
                 &aws_usage,
                 &state_ready,
+                &mut agent_state,
                 false,
                 false,
                 None,
@@ -1902,7 +1907,7 @@ fn settings_updater_card_renders_self_update_states_cleanly() {
         }),
         ..state_ready.clone()
     };
-    let dl_out = render_settled(1040.0, 1800.0, true, |ui, palette| {
+    let dl_out = render_settled(1040.0, 2400.0, true, |ui, palette| {
         let _ = settings_view::render_settings(
             ui,
             palette,
@@ -1910,6 +1915,7 @@ fn settings_updater_card_renders_self_update_states_cleanly() {
             &settings,
             &aws_usage,
             &state_downloading,
+            &mut agent_state,
             false,
             false,
             None,
@@ -1935,7 +1941,7 @@ fn settings_updater_card_renders_self_update_states_cleanly() {
         }),
         ..state_ready
     };
-    let rel_out = render_settled(1040.0, 1800.0, true, |ui, palette| {
+    let rel_out = render_settled(1040.0, 2400.0, true, |ui, palette| {
         let _ = settings_view::render_settings(
             ui,
             palette,
@@ -1943,6 +1949,7 @@ fn settings_updater_card_renders_self_update_states_cleanly() {
             &settings,
             &aws_usage,
             &state_relaunch,
+            &mut agent_state,
             false,
             false,
             None,
@@ -1955,4 +1962,109 @@ fn settings_updater_card_renders_self_update_states_cleanly() {
         rel_txt.contains("Restart Now") && rel_txt.contains("ready to relaunch"),
         "expected Restart Now prompt, got:\n{rel_txt}"
     );
+}
+
+#[test]
+fn settings_agent_integration_card_renders_cleanly_across_themes_and_widths() {
+    use std::path::PathBuf;
+
+    use crate::agent_skill::{
+        AgentIntegrationStatus, CliLinkStatus, SkillTargetStatus, TargetInstallState,
+    };
+
+    let (accounts, _) = sample_accounts_and_snapshots();
+    let settings = AppSettings::default();
+    let aws_usage = AwsApiUsageStats {
+        month_key: "2026-12".to_string(),
+        requests_used: 3,
+        monthly_cap: 60,
+    };
+    let update_state = UpdateUiState::default();
+
+    let status = AgentIntegrationStatus {
+        current_version: "0.2.4".to_string(),
+        canonical_path: PathBuf::from("/Users/test/.agents/skills/burnrate/SKILL.md"),
+        canonical_installed: true,
+        canonical_version: Some("0.2.3".to_string()),
+        canonical_needs_update: true,
+        targets: vec![
+            SkillTargetStatus {
+                id: "universal".to_string(),
+                display_name: "Universal (~/.agents/skills)".to_string(),
+                skills_dir: PathBuf::from("/Users/test/.agents/skills"),
+                skill_path: PathBuf::from("/Users/test/.agents/skills/burnrate/SKILL.md"),
+                detected: true,
+                state: TargetInstallState::UpdateAvailable,
+                installed_version: Some("0.2.3".to_string()),
+            },
+            SkillTargetStatus {
+                id: "claude".to_string(),
+                display_name: "Claude Code".to_string(),
+                skills_dir: PathBuf::from("/Users/test/.claude/skills"),
+                skill_path: PathBuf::from("/Users/test/.claude/skills/burnrate/SKILL.md"),
+                detected: true,
+                state: TargetInstallState::SharedWithUniversal,
+                installed_version: Some("0.2.3".to_string()),
+            },
+            SkillTargetStatus {
+                id: "gemini".to_string(),
+                display_name: "Gemini CLI & Antigravity".to_string(),
+                skills_dir: PathBuf::from("/Users/test/.gemini/skills"),
+                skill_path: PathBuf::from("/Users/test/.gemini/skills/burnrate/SKILL.md"),
+                detected: true,
+                state: TargetInstallState::NotInstalled,
+                installed_version: None,
+            },
+        ],
+        cli_link: CliLinkStatus {
+            link_path: PathBuf::from("/Users/test/.local/bin/burnrate"),
+            current_exe: PathBuf::from("/Applications/Burnrate.app/Contents/MacOS/burnrate"),
+            linked_to_current: false,
+            symlink_target: None,
+            regular_file_exists: false,
+            on_path: false,
+            local_bin_in_path: true,
+        },
+    };
+
+    let mut agent_state = AgentIntegrationUiState::default();
+    agent_state.sync_from_status(status);
+    agent_state.feedback = Some(Ok(
+        "Installed Burnrate Agent Skill v0.2.4 (universal, gemini).".to_string(),
+    ));
+
+    for (width, dark) in [
+        (570.0, true),
+        (820.0, true),
+        (1040.0, true),
+        (1040.0, false),
+    ] {
+        let tag = format!("settings-agent-card-w={width}-dark={dark}");
+        let out = render_settled(width, 2600.0, dark, |ui, palette| {
+            let _ = settings_view::render_settings(
+                ui,
+                palette,
+                &accounts,
+                &settings,
+                &aws_usage,
+                &update_state,
+                &mut agent_state,
+                false,
+                false,
+                None,
+            );
+        });
+        assert_no_overlapping_text(&out, &tag);
+        assert_no_horizontal_overflow(&out, width, &tag);
+        let txt = all_visible_text_joined(&out);
+        assert!(
+            txt.contains("Agent Integration")
+                && txt.contains("Install CLI Link")
+                && txt.contains("Update Skill")
+                && txt.contains("Copy MCP Config")
+                && txt.contains("Claude Code")
+                && txt.contains("Gemini CLI & Antigravity"),
+            "[{tag}] expected full Agent Integration card controls, got:\n{txt}"
+        );
+    }
 }

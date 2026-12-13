@@ -29,7 +29,8 @@ use tokio::sync::mpsc;
 #[cfg(feature = "updater")]
 use crate::updater;
 use crate::{
-    autostart,
+    agent_skill::{self, SkillEnv},
+    autostart, ipc,
     models::{
         AccountInput, AccountNotificationConfig, AccountView, AppSettings, AwsApiUsageStats,
         DashboardState, LocalUsageReport, LoginMethod, ProviderKind, RefreshPolicy, SnapshotStatus,
@@ -46,7 +47,7 @@ use self::{
     dashboard::{DashboardAction, DashboardFilter},
     hud::HudAction,
     insights_view::InsightsAction,
-    settings_view::{SettingsAction, UpdateUiState},
+    settings_view::{AgentIntegrationUiState, SettingsAction, UpdateUiState},
     theme::Palette,
 };
 
@@ -139,6 +140,8 @@ pub(crate) struct BurnrateApp {
     login_focus_frames: u8,
     login_activate_app: bool,
     dialog_needs_close_pass: bool,
+    agent_state: AgentIntegrationUiState,
+    _ipc_server: Option<ipc::IpcServerHandle>,
     update_state: UpdateUiState,
     #[cfg(feature = "updater")]
     update_capability: updater::SelfUpdateCapability,
@@ -234,6 +237,23 @@ impl BurnrateApp {
         #[cfg(not(feature = "updater"))]
         let initial_update_state = UpdateUiState::default();
 
+        let mut agent_state = AgentIntegrationUiState::default();
+        if let Ok(skill_env) = SkillEnv::current() {
+            agent_state.sync_from_status(agent_skill::inspect_status(&skill_env));
+        }
+        let ipc_server = match ipc::start_server(
+            &runtime,
+            Arc::clone(&state),
+            event_tx.clone(),
+            Arc::clone(&wake_ui),
+        ) {
+            Ok(handle) => handle,
+            Err(err) => {
+                eprintln!("Burnrate: local IPC socket unavailable: {err:#}");
+                None
+            }
+        };
+
         let mut app = Self {
             state,
             runtime,
@@ -284,6 +304,8 @@ impl BurnrateApp {
             login_focus_frames: 0,
             login_activate_app: false,
             dialog_needs_close_pass: false,
+            agent_state,
+            _ipc_server: ipc_server,
             update_state: initial_update_state,
             #[cfg(feature = "updater")]
             update_capability,
@@ -1089,6 +1111,73 @@ impl BurnrateApp {
                     }
                     if let Some(next_mode) = self.pending_dashboard_refresh.take() {
                         self.trigger_dashboard_refresh(next_mode);
+                    }
+                }
+                BackendEvent::ExternalStateSync(dashboard) => {
+                    let dock_changed =
+                        self.settings.hide_from_dock != dashboard.settings.hide_from_dock;
+                    let insights_enabled_now =
+                        !self.settings.local_insights && dashboard.settings.local_insights;
+                    #[cfg(feature = "updater")]
+                    let channel_changed =
+                        self.settings.update_channel != dashboard.settings.update_channel;
+                    self.accounts = dashboard.accounts;
+                    self.snapshots = dashboard.snapshots;
+                    self.settings = dashboard.settings;
+                    self.aws_api_usage = dashboard.aws_api_usage;
+
+                    let valid_ids: HashSet<&str> =
+                        self.accounts.iter().map(|a| a.id.as_str()).collect();
+                    if self
+                        .selected_account_id
+                        .as_deref()
+                        .is_some_and(|id| !valid_ids.contains(id))
+                    {
+                        self.selected_account_id = None;
+                    }
+                    if self
+                        .confirm_delete_id
+                        .as_deref()
+                        .is_some_and(|id| !valid_ids.contains(id))
+                    {
+                        self.confirm_delete_id = None;
+                    }
+                    if self
+                        .hud_expanded_id
+                        .as_deref()
+                        .is_some_and(|id| !valid_ids.contains(id))
+                    {
+                        self.hud_expanded_id = None;
+                    }
+
+                    if dock_changed {
+                        let hide_dock = self.settings.hide_from_dock && self.tray_handle.is_some();
+                        tray::apply_activation_policy(hide_dock);
+                        if !hide_dock {
+                            tray::set_dock_icon_if_unbundled();
+                        }
+                    }
+                    if !self.settings.local_insights {
+                        self.local_usage = None;
+                    } else if insights_enabled_now {
+                        self.trigger_insights_refresh();
+                    }
+                    #[cfg(feature = "updater")]
+                    if channel_changed {
+                        self.update_state.available = None;
+                        self.update_state.up_to_date_note = None;
+                        self.update_state.error = None;
+                    }
+                    if let Some(ref tray) = self.tray_handle {
+                        tray.update_summary(&dashboard.tray_summary);
+                    }
+                    // If an account was added or enabled over IPC and has no snapshot yet,
+                    // kick off a scheduled refresh (respects AWS Daily/Manual policies).
+                    let missing_snapshot = self.accounts.iter().any(|acc| {
+                        acc.enabled && !self.snapshots.iter().any(|s| s.account_id == acc.id)
+                    });
+                    if missing_snapshot {
+                        self.trigger_dashboard_refresh(FetchMode::Scheduled);
                     }
                 }
                 BackendEvent::AccountsMutated(accounts) => {
@@ -2026,6 +2115,7 @@ impl eframe::App for BurnrateApp {
                                 &self.settings,
                                 &self.aws_api_usage,
                                 &self.update_state,
+                                &mut self.agent_state,
                                 self.open_at_login,
                                 self.sending_test_notif,
                                 self.test_notif_feedback.as_ref(),
@@ -2042,6 +2132,132 @@ impl eframe::App for BurnrateApp {
                                             }
                                             Err(err) => {
                                                 self.status_error = Some(err.to_string());
+                                            }
+                                        }
+                                    }
+                                    SettingsAction::RefreshAgentIntegration => {
+                                        self.agent_state.mcp_copied_note = false;
+                                        match SkillEnv::current() {
+                                            Ok(env) => {
+                                                self.agent_state.sync_from_status(
+                                                    agent_skill::inspect_status(&env),
+                                                );
+                                                self.agent_state.feedback = None;
+                                            }
+                                            Err(err) => {
+                                                self.agent_state.feedback =
+                                                    Some(Err(format!("{err:#}")));
+                                            }
+                                        }
+                                    }
+                                    SettingsAction::InstallAgentSkill(targets) => {
+                                        self.agent_state.mcp_copied_note = false;
+                                        match SkillEnv::current().and_then(|env| {
+                                            let report = agent_skill::install_skill(
+                                                &env,
+                                                Some(&targets),
+                                                false,
+                                            )?;
+                                            let status = agent_skill::inspect_status(&env);
+                                            Ok((report, status))
+                                        }) {
+                                            Ok((report, status)) => {
+                                                self.agent_state.sync_from_status(status);
+                                                self.agent_state.feedback = Some(Ok(format!(
+                                                    "Installed Burnrate Agent Skill v{} ({}).",
+                                                    report.version,
+                                                    report.installed_targets.join(", ")
+                                                )));
+                                            }
+                                            Err(err) => {
+                                                self.agent_state.feedback =
+                                                    Some(Err(format!("{err:#}")));
+                                            }
+                                        }
+                                    }
+                                    SettingsAction::UninstallAgentSkill => {
+                                        self.agent_state.mcp_copied_note = false;
+                                        match SkillEnv::current().and_then(|env| {
+                                            let report =
+                                                agent_skill::uninstall_skill(&env, None)?;
+                                            let status = agent_skill::inspect_status(&env);
+                                            Ok((report, status))
+                                        }) {
+                                            Ok((report, status)) => {
+                                                self.agent_state.sync_from_status(status);
+                                                self.agent_state.feedback = Some(Ok(format!(
+                                                    "Removed {} Burnrate skill path(s).",
+                                                    report.removed_paths.len()
+                                                )));
+                                            }
+                                            Err(err) => {
+                                                self.agent_state.feedback =
+                                                    Some(Err(format!("{err:#}")));
+                                            }
+                                        }
+                                    }
+                                    SettingsAction::InstallCliLink => {
+                                        self.agent_state.mcp_copied_note = false;
+                                        match SkillEnv::current().and_then(|env| {
+                                            let link = agent_skill::install_cli_link(&env, false)?;
+                                            let status = agent_skill::inspect_status(&env);
+                                            Ok((link, status))
+                                        }) {
+                                            Ok((link, status)) => {
+                                                self.agent_state.sync_from_status(status);
+                                                let note = if link.local_bin_in_path {
+                                                    format!(
+                                                        "Linked {} -> {}",
+                                                        link.link_path.display(),
+                                                        link.current_exe.display()
+                                                    )
+                                                } else {
+                                                    format!(
+                                                        "Linked {}. Add ~/.local/bin to your shell PATH to invoke `burnrate` directly.",
+                                                        link.link_path.display()
+                                                    )
+                                                };
+                                                self.agent_state.feedback = Some(Ok(note));
+                                            }
+                                            Err(err) => {
+                                                self.agent_state.feedback =
+                                                    Some(Err(format!("{err:#}")));
+                                            }
+                                        }
+                                    }
+                                    SettingsAction::UninstallCliLink => {
+                                        self.agent_state.mcp_copied_note = false;
+                                        match SkillEnv::current().and_then(|env| {
+                                            let _ = agent_skill::uninstall_cli_link(&env)?;
+                                            Ok(agent_skill::inspect_status(&env))
+                                        }) {
+                                            Ok(status) => {
+                                                self.agent_state.sync_from_status(status);
+                                                self.agent_state.feedback = Some(Ok(
+                                                    "Removed ~/.local/bin/burnrate symlink."
+                                                        .to_string(),
+                                                ));
+                                            }
+                                            Err(err) => {
+                                                self.agent_state.feedback =
+                                                    Some(Err(format!("{err:#}")));
+                                            }
+                                        }
+                                    }
+                                    SettingsAction::CopyMcpConfig => {
+                                        match SkillEnv::current() {
+                                            Ok(env) => {
+                                                let snippet = agent_skill::mcp_config_snippet(&env);
+                                                ctx.copy_text(snippet);
+                                                self.agent_state.mcp_copied_note = true;
+                                                self.agent_state.feedback = Some(Ok(
+                                                    "Copied `burnrate mcp` JSON config to clipboard."
+                                                        .to_string(),
+                                                ));
+                                            }
+                                            Err(err) => {
+                                                self.agent_state.feedback =
+                                                    Some(Err(format!("{err:#}")));
                                             }
                                         }
                                     }
