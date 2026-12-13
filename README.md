@@ -53,7 +53,8 @@
 - **OS Keyring Secret Storage**: stores API keys and manual tokens in the OS keyring by default, with an explicit plaintext fallback.
 - **Keyboard Shortcuts**: `⌘/Ctrl+1–4` switch views, `⌘/Ctrl+N` Add Account, `⌘/Ctrl+F` search Dashboard, `⌘/Ctrl+R` refresh, `⌘/Ctrl+,` Settings, `⌘/Ctrl+W`/`Q` hide to menu bar.
 - **Optional GitHub Releases Update Checker**: checks Stable or Nightly releases with inline changelog preview; disable background checks via **Settings → Automatically check for updates on launch** or `BURNRATE_NO_UPDATE_CHECK=1`, or compile out the updater completely with `cargo install burnrate --no-default-features`.
-- **Headless Diagnostics CLI**: `burnrate debug <env|detect|load|snapshot|insights|aws-budget>`.
+- **Optional Agent Integration, JSON CLI & MCP**: 1-click `agentskills.io` `SKILL.md` installer in **Settings → Agent Integration** (or `burnrate skill install`) for Claude Code, Codex, Gemini CLI, Antigravity, Cursor, OpenCode, Pi, OMP, and Copilot; full JSON-first CLI (`burnrate status|alerts|refresh|accounts|insights|aws-budget|settings`) with live Unix-socket IPC sync to the running desktop app; `~/.local/bin/burnrate` CLI symlink helper; and an optional `burnrate mcp` stdio server for Claude Desktop or sandboxed agents.
+- **Headless Diagnostics CLI**: `burnrate debug <env|detect|load|snapshot|insights|aws-budget|update-status>`.
 
 ## Install & Run
 

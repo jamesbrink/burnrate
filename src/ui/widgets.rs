@@ -464,6 +464,28 @@ pub(crate) fn status_pill(ui: &mut Ui, palette: Palette, status: SnapshotStatus,
     painter.galley(text_pos, galley, fg);
 }
 
+/// Compact exact-sized text pill badge that never expands inside `Sides`.
+pub(crate) fn text_pill(ui: &mut Ui, text: &str, fg: Color32, bg: Color32) {
+    let font = FontId::proportional(11.0);
+    let galley = ui.painter().layout_no_wrap(text.to_string(), font, fg);
+    let pad_x = 8.0;
+    let width = pad_x + galley.size().x + pad_x;
+    let height = 20.0;
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
+    let radius = CornerRadius::same(10);
+    let border = Color32::from_rgba_unmultiplied(fg.r(), fg.g(), fg.b(), 65);
+    let painter = ui.painter();
+    painter.rect_filled(rect, radius, bg);
+    painter.rect_stroke(
+        rect,
+        radius,
+        Stroke::new(1.0, border),
+        egui::StrokeKind::Inside,
+    );
+    let text_pos = Pos2::new(rect.left() + pad_x, rect.center().y - galley.size().y * 0.5);
+    painter.galley(text_pos, galley, fg);
+}
+
 /// Clean macOS-style segmented control pill group.
 pub(crate) fn segmented_control<T: Copy + PartialEq>(
     ui: &mut Ui,

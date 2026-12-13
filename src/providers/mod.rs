@@ -358,7 +358,10 @@ fn manual_pending_snapshot(account: &AccountConfig) -> UsageSnapshot {
 
 /// Re-evaluate bucket & overall statuses against the user's configured
 /// warning/critical thresholds while preserving non-quota states (Error, Stale, ManualPending).
-fn apply_thresholds(mut snapshot: UsageSnapshot, settings: &AppSettings) -> UsageSnapshot {
+pub(crate) fn apply_thresholds(
+    mut snapshot: UsageSnapshot,
+    settings: &AppSettings,
+) -> UsageSnapshot {
     if matches!(
         snapshot.status,
         SnapshotStatus::Error

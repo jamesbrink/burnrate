@@ -1,10 +1,15 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod agent_api;
+mod agent_skill;
 mod autostart;
+mod cli;
 mod config;
 mod debug;
 mod insights;
+mod ipc;
 mod key_store;
+mod mcp;
 mod models;
 mod notifications;
 mod providers;
@@ -56,12 +61,8 @@ fn show_fatal_alert(message: &str) {
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    if matches!(args.get(1).map(String::as_str), Some("--version" | "-V")) {
-        println!("burnrate {}", env!("CARGO_PKG_VERSION"));
-        return;
-    }
-    if args.get(1).map(String::as_str) == Some("debug") {
-        std::process::exit(debug::run(&args[2..]));
+    if let Some(code) = cli::maybe_run(&args) {
+        std::process::exit(code);
     }
 
     let state = match AppState::load() {

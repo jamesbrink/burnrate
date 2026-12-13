@@ -19,9 +19,12 @@ independent VitePress documentation site).
 
 ### Core Backend (`src/`)
 
-- `main.rs` — Entrypoint. Dispatches headless `burnrate debug ...` commands or
-  launches the Tokio runtime + `eframe::run_native` with `BurnrateApp`. Surfaces
-  startup failures via native macOS `NSAlert` when detached from a terminal.
+- `main.rs` — Entrypoint. Dispatches CLI/agent/MCP/debug subcommands via `cli::maybe_run` (preserving macOS LaunchServices `-psn_*`/`-NS*` GUI launches) or launches the Tokio runtime + `eframe::run_native` with `BurnrateApp`. Surfaces startup failures via native macOS `NSAlert` when detached from a terminal.
+- `agent_api.rs` — Unified, GUI-independent JSON request/response layer (`AgentRequest`) shared by the CLI, local IPC server, and optional MCP server, enforcing `AccountView` redaction and AWS cost safety across every surface.
+- `ipc.rs` — Local Unix-domain-socket IPC bridge (`<config_dir>/burnrate.sock`, `0600`, mutual peer-UID verified, bounded concurrency) hosted by the running GUI app so CLI/MCP commands read live state and immediately repaint the UI, falling back to `AppState::open_direct()` only on pre-connect unavailability.
+- `agent_skill.rs` + `assets/SKILL.md` — Cross-agent `agentskills.io` `SKILL.md` installer (`~/.agents/skills/burnrate/SKILL.md` + smart per-harness symlinks with version-drift detection), `~/.local/bin/burnrate` CLI symlink helper, and `burnrate mcp` JSON snippet generator.
+- `cli.rs` — First-class headless CLI (`status`, `alerts`, `refresh`, `accounts`, `insights`, `aws-budget`, `settings`, `skill`, `cli-link`, `mcp`, `debug`) supporting `--json` and `--flag=value`.
+- `mcp.rs` — Optional stdio Model Context Protocol (MCP `2025-03-26`) server (`burnrate mcp`) over `agent_api` + local IPC, with strict argument typing and a hardened boundary (disabling `endpointOverride`, arbitrary `secretEnv`, and `awsMonthlyRequestCap: 0`).
 - `models.rs` — All domain, settings, account, snapshot, refresh-policy, and
   insights types. `ProviderKind` covers all 18 providers across three categories:
   - **Quota Harnesses**: `ClaudeCode`, `Codex`, `Antigravity`, `Copilot`, `Nous`
@@ -122,7 +125,9 @@ independent VitePress documentation site).
   Interactive Login / Device-Auth window.
 - `settings_view.rs` — Appearance, Menu Bar Indicator, Open at Login, Hide Dock
   icon, Refresh & AWS Cost Safety defaults/cap, unified Alerts & Desktop
-  Notifications card with live Send Test delivery feedback, and Updates checker.
+  Notifications card with live Send Test delivery feedback, Agent Integration
+  (1-click `SKILL.md` installer, `~/.local/bin/burnrate` CLI link, and Copy MCP
+  Config), and Updates checker.
 - `layout_tests.rs` — Headless multi-viewport egui geometry regression tests
   asserting zero text overlap, zero horizontal overflow, disjoint card geometry,
   HIG button ordering, and truthful stale/loading states.
@@ -135,6 +140,8 @@ independent VitePress documentation site).
   `rusqlite = "=0.39.0"` aligned to prevent `libsqlite3-sys` link conflicts.
 - **Credential env stripping**: Spawned provider CLIs strip `CREDENTIAL_ENV_OVERRIDES`
   so inherited agent tokens never hijack CLI auth status or sign-in flows.
+- **Atomic cross-process config & IPC safety**: `ConfigStore::update_config_atomic` runs inside SQLite `BEGIN IMMEDIATE` transactions (never holding the DB write lock during OS Keychain I/O or CLI auto-detection), and `AppState` syncs external writes via `PRAGMA data_version` under `self.config`. The IPC bridge (`ipc.rs`) verifies peer UID on both sides and never re-executes requests locally after a post-connect timeout/I/O error.
+- **Hardened MCP boundary**: `burnrate mcp` rejects `endpointOverride`, `secretEnv`, and `awsMonthlyRequestCap: 0` to prevent prompt-injected clients from exfiltrating credentials or disabling AWS cost guardrails.
 - **Packaged `.cargo/config.toml`**: Pins `/usr/bin/cc` on Apple Darwin targets
   for `cargo install --path/--git`; Nix builds override via `CARGO_TARGET_*_LINKER`.
 
@@ -150,7 +157,9 @@ independent VitePress documentation site).
 ./scripts/package-dmg  # macOS .app + .dmg bundle
 cargo package --allow-dirty
 nix flake check
-./target/debug/burnrate debug <env|detect|load|snapshot|insights|aws-budget>
+./target/debug/burnrate status --cached --json
+./target/debug/burnrate skill status
+./target/debug/burnrate debug <env|detect|load|snapshot|insights|aws-budget|update-status>
 ```
 
 ## Git

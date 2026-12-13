@@ -95,13 +95,58 @@ impl ConfigStore {
         load_config_from_conn(&conn)
     }
 
+    /// SQLite `PRAGMA data_version` increments whenever another connection commits
+    /// changes to this database, allowing in-memory caches to detect external edits.
+    pub(crate) fn data_version(&self) -> Result<i64> {
+        let conn = self.conn.lock().expect("config store lock");
+        let version: i64 = conn.pragma_query_value(None, "data_version", |row| row.get(0))?;
+        Ok(version)
+    }
+
+    #[cfg(test)]
     pub(crate) fn save_config(&self, config: &AppConfig) -> Result<()> {
         let mut conn = self.conn.lock().expect("config store lock");
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         save_config_tx(&tx, config)?;
         tx.commit()?;
         harden_database_files(&self.db_path)?;
         Ok(())
+    }
+
+    /// Atomically reload the latest persisted `AppConfig`, apply `update`, and commit
+    /// inside an `IMMEDIATE` transaction so concurrent Burnrate processes (GUI + CLI/MCP)
+    /// can never clobber each other's account or settings mutations.
+    pub(crate) fn update_config_atomic<R>(
+        &self,
+        update: impl FnOnce(&mut AppConfig) -> Result<R>,
+    ) -> Result<(AppConfig, R)> {
+        let mut conn = self.conn.lock().expect("config store lock");
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let mut config = load_config_from_conn(&tx)?;
+        let result = update(&mut config)?;
+        save_config_tx(&tx, &config)?;
+        tx.commit()?;
+        harden_database_files(&self.db_path)?;
+        Ok((config, result))
+    }
+
+    /// Atomic read-modify-write that only persists when `update` returns `Ok(true)`.
+    pub(crate) fn update_config_if_changed_atomic(
+        &self,
+        update: impl FnOnce(&mut AppConfig) -> Result<bool>,
+    ) -> Result<(AppConfig, bool)> {
+        let mut conn = self.conn.lock().expect("config store lock");
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let mut config = load_config_from_conn(&tx)?;
+        let changed = update(&mut config)?;
+        if changed {
+            save_config_tx(&tx, &config)?;
+            tx.commit()?;
+            harden_database_files(&self.db_path)?;
+        } else {
+            tx.rollback()?;
+        }
+        Ok((config, changed))
     }
 
     /// Load a persisted snapshot for `account_id`, surviving restarts so billable

@@ -74,6 +74,7 @@ export default defineConfig({
           { text: "Getting Started", link: "/guide/getting-started" },
           { text: "Configuration", link: "/guide/configuration" },
           { text: "Local Insights", link: "/guide/local-insights" },
+          { text: "Agent Integration & CLI", link: "/guide/agent-integration" },
           { text: "Troubleshooting", link: "/guide/troubleshooting" },
         ],
       },

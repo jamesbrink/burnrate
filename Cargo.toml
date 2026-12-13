@@ -18,6 +18,7 @@ include = [
   "/Cargo.toml",
   "/Cargo.lock",
   "/entitlements.macos.plist",
+  "/assets/**",
   "/icons/**",
   "/README.md",
   "/LICENSE",
@@ -81,6 +82,7 @@ thiserror = "2"
 tokio = { version = "1", features = [
   "io-util",
   "macros",
+  "net",
   "process",
   "rt-multi-thread",
   "sync",
