@@ -90,6 +90,7 @@ pub(crate) fn render_settings(
     open_at_login: bool,
     sending_test_notif: bool,
     test_notif_feedback: Option<&Result<String, String>>,
+    scroll_to_updates: bool,
 ) -> Vec<SettingsAction> {
     let mut actions: Vec<SettingsAction> = Vec::new();
     let mut draft = settings.clone();
@@ -726,8 +727,9 @@ pub(crate) fn render_settings(
 
             // 5. Updates (compiled out when built with `--no-default-features`)
             #[cfg(feature = "updater")]
-            widgets::card_frame(palette).show(ui, |ui| {
-                ui.set_width(ui.available_width());
+            {
+                let updates_card = widgets::card_frame(palette).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 8.0;
                     Sides::new().shrink_left().show(
@@ -962,9 +964,17 @@ pub(crate) fn render_settings(
                         );
                     }
                 });
-            });
+                });
+                if scroll_to_updates {
+                    ui.scroll_to_rect_animation(
+                        updates_card.response.rect,
+                        Some(egui::Align::BOTTOM),
+                        egui::style::ScrollAnimation::none(),
+                    );
+                }
+            }
             #[cfg(not(feature = "updater"))]
-            let _ = update_state;
+            let _ = (update_state, scroll_to_updates);
                 });
         });
 
