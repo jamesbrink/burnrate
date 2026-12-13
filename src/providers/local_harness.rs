@@ -131,10 +131,17 @@ fn read_gemini_active_email(home: &Path) -> Option<String> {
 
 pub(crate) async fn fetch(account: &AccountConfig) -> Result<UsageSnapshot> {
     let usage = insights::collect_single_provider_usage(account.provider).await?;
+    Ok(build_snapshot(account, usage.as_ref()))
+}
+
+fn build_snapshot(
+    account: &AccountConfig,
+    usage: Option<&crate::models::ProviderLocalUsage>,
+) -> UsageSnapshot {
     let budget = account.effective_budget_usd().filter(|b| *b > 0.0);
 
     let Some(usage) = usage else {
-        return Ok(UsageSnapshot {
+        return UsageSnapshot {
             account_id: account.id.clone(),
             provider: account.provider,
             label: account.label.clone(),
@@ -161,7 +168,7 @@ pub(crate) async fn fetch(account: &AccountConfig) -> Result<UsageSnapshot> {
             }),
             message: Some("No local sessions recorded this month yet.".to_string()),
             fetched_at: Utc::now(),
-        });
+        };
     };
 
     let mtd_remaining = budget.map(|b| (b - usage.month_cost_usd).max(0.0));
@@ -214,7 +221,7 @@ pub(crate) async fn fetch(account: &AccountConfig) -> Result<UsageSnapshot> {
     let status = overall_status(&buckets);
     let quota = primary_quota(&buckets);
 
-    Ok(UsageSnapshot {
+    UsageSnapshot {
         account_id: account.id.clone(),
         provider: account.provider,
         label: account.label.clone(),
@@ -225,5 +232,120 @@ pub(crate) async fn fetch(account: &AccountConfig) -> Result<UsageSnapshot> {
         quota,
         message,
         fetched_at: Utc::now(),
-    })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tempfile::tempdir;
+
+    use super::*;
+    use crate::models::{ProviderLocalUsage, RefreshPolicy, SecretStorageMode};
+
+    fn sample_local_account(budget: Option<f64>) -> AccountConfig {
+        AccountConfig {
+            id: "gemini-local".to_string(),
+            provider: ProviderKind::GeminiCli,
+            label: "Gemini CLI".to_string(),
+            enabled: true,
+            auto_detected: true,
+            credential_path: None,
+            endpoint_override: None,
+            secret_storage: SecretStorageMode::Keyring,
+            keyring_account: None,
+            plaintext_secret: None,
+            email: Some("dev@example.com".to_string()),
+            config_dir: None,
+            aws_profile: None,
+            aws_region: None,
+            aws_monthly_budget_usd: None,
+            monthly_budget_usd: budget,
+            aws_categories: Vec::new(),
+            copilot_plan: None,
+            copilot_custom_limit: None,
+            refresh_policy: RefreshPolicy::Inherit,
+            notifications: Default::default(),
+            order_index: Some(0),
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        }
+    }
+
+    fn sample_usage(month_cost_usd: f64) -> ProviderLocalUsage {
+        ProviderLocalUsage {
+            provider: Some(ProviderKind::GeminiCli),
+            source_id: "gemini".to_string(),
+            display_name: "Gemini CLI".to_string(),
+            today_cost_usd: 4.5,
+            today_sessions: 2,
+            week_cost_usd: 18.0,
+            month_cost_usd,
+            projected_month_cost_usd: Some(month_cost_usd * 2.0),
+            month_input_tokens: 1_000_000,
+            month_output_tokens: 250_000,
+            month_cache_read_tokens: 500_000,
+            month_cache_creation_tokens: 50_000,
+            median_turn_duration_ms: Some(12_000.0),
+            files_modified_count: 14,
+            pr_count: 2,
+            top_tools: Vec::new(),
+            top_model: Some("gemini-2.5-pro".to_string()),
+            model_distribution: Vec::new(),
+            top_projects: Vec::new(),
+            daily: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn empty_local_usage_returns_healthy_zero_bucket_with_budget() {
+        let acc = sample_local_account(Some(100.0));
+        let snap = build_snapshot(&acc, None);
+        assert_eq!(snap.status, SnapshotStatus::Healthy);
+        assert_eq!(snap.usage_buckets.len(), 1);
+        assert_eq!(snap.usage_buckets[0].used, 0.0);
+        assert_eq!(snap.usage_buckets[0].remaining, Some(100.0));
+        assert!(snap.message.unwrap().contains("No local sessions"));
+    }
+
+    #[test]
+    fn local_usage_computes_healthy_warning_and_exhausted_from_budget() {
+        let acc = sample_local_account(Some(100.0));
+
+        let ok_snap = build_snapshot(&acc, Some(&sample_usage(40.0)));
+        assert_eq!(ok_snap.status, SnapshotStatus::Healthy);
+        assert_eq!(ok_snap.usage_buckets.len(), 3);
+        assert!(ok_snap.message.unwrap().contains("gemini-2.5-pro"));
+
+        let warn_snap = build_snapshot(&acc, Some(&sample_usage(85.0)));
+        assert_eq!(warn_snap.status, SnapshotStatus::Warning);
+        assert_eq!(warn_snap.usage_buckets[0].remaining, Some(15.0));
+
+        let crit_snap = build_snapshot(&acc, Some(&sample_usage(110.0)));
+        assert_eq!(crit_snap.status, SnapshotStatus::Exhausted);
+        assert_eq!(crit_snap.usage_buckets[0].remaining, Some(0.0));
+    }
+
+    #[test]
+    fn read_gemini_active_email_handles_valid_blank_and_missing() {
+        let dir = tempdir().unwrap();
+        assert_eq!(read_gemini_active_email(dir.path()), None);
+
+        std::fs::create_dir_all(dir.path().join(".gemini")).unwrap();
+        std::fs::write(
+            dir.path().join(".gemini/google_accounts.json"),
+            r#"{"active":"  user@example.com  "}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            read_gemini_active_email(dir.path()).as_deref(),
+            Some("user@example.com")
+        );
+
+        std::fs::write(
+            dir.path().join(".gemini/google_accounts.json"),
+            r#"{"active":"   "}"#,
+        )
+        .unwrap();
+        assert_eq!(read_gemini_active_email(dir.path()), None);
+    }
 }

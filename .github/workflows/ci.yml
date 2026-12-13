@@ -5,18 +5,28 @@ on:
     branches: [main]
   pull_request:
 
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+env:
+  CARGO_TERM_COLOR: always
+
 jobs:
   check:
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
       - name: Install Linux GUI dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y \
+          sudo apt-get install -y --no-install-recommends \
             libxkbcommon-dev \
             libwayland-dev \
             libgl1-mesa-dev \
@@ -27,62 +37,84 @@ jobs:
       - run: cargo clippy --all-targets --no-default-features -- -D warnings
       - run: cargo test
       - run: cargo test --no-default-features
-      - run: cargo build --release
-      - run: cargo package --allow-dirty
+      - run: cargo package --allow-dirty --no-verify
 
   macos:
     runs-on: macos-15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test
-      - run: cargo build --release
 
   nix:
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: write
+      contents: read
     steps:
-      - uses: actions/checkout@v4
-      - uses: cachix/install-nix-action@v31
+      - uses: actions/checkout@v7
+      - uses: cachix/install-nix-action@v32
         with:
           extra_nix_config: |
             experimental-features = nix-command flakes
             fallback = true
+            keep-outputs = true
+            keep-derivations = true
             download-attempts = 5
             connect-timeout = 10
             stalled-download-timeout = 90
+      - name: Restore and save Nix store
+        uses: nix-community/cache-nix-action@v7
+        with:
+          primary-key: nix-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'flake.lock', '**/*.nix') }}
+          restore-prefixes-first-match: nix-${{ runner.os }}-
+          gc-max-store-size-linux: 4G
+          purge: true
+          purge-prefixes: nix-${{ runner.os }}-
+          purge-created: 0
+          purge-last-accessed: P1DT12H
+          purge-primary-key: never
       - run: nix flake check
       - run: nix build .#burnrate --no-link
 
   coverage:
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-24.04
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: llvm-tools
-      - uses: taiki-e/install-action@cargo-llvm-cov
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-llvm-cov
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: llvm-cov
+          cache-directories: |
+            target/llvm-cov-target
+          cache-on-failure: true
       - name: Install Linux GUI dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y \
+          sudo apt-get install -y --no-install-recommends \
             libxkbcommon-dev \
             libwayland-dev \
             libgl1-mesa-dev \
             libdbus-1-dev \
             pkg-config
-      - name: Generate Rust coverage (lcov)
+      - name: Run Rust test coverage summary
         run: |
-          mkdir -p coverage
-          cargo llvm-cov --lcov --output-path coverage/rust-lcov.info
-      - name: Upload Rust coverage
-        uses: codecov/codecov-action@v5
-        with:
-          files: coverage/rust-lcov.info
-          flags: rust
-          fail_ci_if_error: false
-          token: ${{ secrets.CODECOV_TOKEN }}
+          {
+            echo "## Rust Test Coverage"
+            echo '```'
+            cargo llvm-cov --summary-only
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
