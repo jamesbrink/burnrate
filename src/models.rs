@@ -221,7 +221,10 @@ impl ProviderKind {
             Self::Copilot => &[("copilot-premium-mtd", "Premium requests")],
             Self::Nous => &[("subscription-credits", "Subscription credits")],
             Self::OpenRouter => &[("credits", "Credits")],
-            Self::Aws => &[("aws-mtd", "AWS month-to-date")],
+            Self::Aws => &[
+                ("aws-mtd", "AWS month-to-date"),
+                ("aws-projected", "Projected month"),
+            ],
             // Unbounded balance-only providers only get per-bucket rules when a
             // live bounded limit bucket (e.g. Runpod spend limit) is present.
             Self::Runpod | Self::DeepSeek => &[],
@@ -563,6 +566,18 @@ impl Default for AccountNotificationConfig {
     }
 }
 
+/// Returns the default usage-percentage notification threshold for a given
+/// bucket key. `aws-projected` defaults to `100%` (alert only when month-end
+/// spend is projected to reach or exceed the configured budget), while other
+/// buckets inherit the account/global default threshold.
+pub fn default_bucket_threshold_pct(bucket_key: &str, fallback_pct: f64) -> f64 {
+    if bucket_key.eq_ignore_ascii_case("aws-projected") {
+        100.0
+    } else {
+        fallback_pct.clamp(1.0, 100.0)
+    }
+}
+
 impl AccountNotificationConfig {
     /// Resolves `(enabled, threshold_used_pct)` for a specific usage bucket.
     /// Returns `(false, ...)` if account-level notifications are disabled.
@@ -571,13 +586,13 @@ impl AccountNotificationConfig {
         bucket: &UsageBucketSnapshot,
         global_default_pct: f64,
     ) -> (bool, f64) {
+        let fallback = self
+            .default_threshold_used_pct
+            .unwrap_or(global_default_pct)
+            .clamp(1.0, 100.0);
+        let default_for_bucket = default_bucket_threshold_pct(&bucket.id, fallback);
         if !self.enabled {
-            return (
-                false,
-                self.default_threshold_used_pct
-                    .unwrap_or(global_default_pct)
-                    .clamp(1.0, 100.0),
-            );
+            return (false, default_for_bucket);
         }
         let found = self.bucket_rules.iter().find(|r| {
             r.bucket_key.eq_ignore_ascii_case(&bucket.id)
@@ -590,12 +605,7 @@ impl AccountNotificationConfig {
         if let Some(rule) = found {
             (rule.enabled, rule.threshold_used_pct.clamp(1.0, 100.0))
         } else {
-            (
-                true,
-                self.default_threshold_used_pct
-                    .unwrap_or(global_default_pct)
-                    .clamp(1.0, 100.0),
-            )
+            (true, default_for_bucket)
         }
     }
 }

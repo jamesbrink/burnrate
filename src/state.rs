@@ -435,26 +435,68 @@ impl AppState {
             } => {
                 if let Ok(Some(mut cached)) = self.config_store.load_cached_snapshot(&account_id) {
                     cached.snapshot.label = label;
+                    let valid_budget = new_budget.filter(|b| b.is_finite() && *b > 0.0);
                     // Patch AWS monthly budget in-place at $0.00 API cost so budget
                     // edits reflect immediately without forcing a billable fetch.
-                    for bucket in &mut cached.snapshot.usage_buckets {
+                    let mut mtd_info: Option<(usize, f64, String)> = None;
+                    let mut has_projected = false;
+                    for (idx, bucket) in cached.snapshot.usage_buckets.iter_mut().enumerate() {
                         if bucket.id == "aws-mtd" {
-                            bucket.limit = new_budget;
-                            bucket.remaining = new_budget.map(|b| (b - bucket.used).max(0.0));
-                            if new_budget.is_none() {
+                            bucket.limit = valid_budget;
+                            bucket.remaining = valid_budget.map(|b| (b - bucket.used).max(0.0));
+                            if valid_budget.is_none() {
                                 bucket.status = crate::models::SnapshotStatus::Healthy;
                             }
+                            mtd_info = Some((idx, bucket.used, bucket.unit.clone()));
+                        } else if bucket.id.eq_ignore_ascii_case("aws-projected") {
+                            has_projected = true;
+                            bucket.limit = valid_budget;
+                            bucket.remaining = valid_budget.map(|b| (b - bucket.used).max(0.0));
                         }
                     }
-                    if new_budget.is_none()
-                        && matches!(
+                    if valid_budget.is_none() {
+                        cached
+                            .snapshot
+                            .usage_buckets
+                            .retain(|b| !b.id.eq_ignore_ascii_case("aws-projected"));
+                        if matches!(
                             cached.snapshot.status,
                             crate::models::SnapshotStatus::Warning
                                 | crate::models::SnapshotStatus::Exhausted
-                        )
+                        ) {
+                            cached.snapshot.status = crate::models::SnapshotStatus::Healthy;
+                        }
+                    } else if !has_projected
+                        && cached.snapshot.status != crate::models::SnapshotStatus::Stale
+                        && let Some((mtd_idx, mtd_used, mtd_unit)) = mtd_info
                     {
-                        cached.snapshot.status = crate::models::SnapshotStatus::Healthy;
+                        use chrono::Datelike;
+                        let snap_day = cached.snapshot.fetched_at.date_naive();
+                        let now_day = Utc::now().date_naive();
+                        if (snap_day.year(), snap_day.month()) == (now_day.year(), now_day.month())
+                            && let Some(proj) = providers::aws::synthesize_projected_bucket(
+                                mtd_used,
+                                &mtd_unit,
+                                valid_budget,
+                                snap_day,
+                            )
+                        {
+                            cached.snapshot.usage_buckets.insert(mtd_idx + 1, proj);
+                        }
                     }
+                    let settings = self.settings();
+                    if cached.snapshot.status == crate::models::SnapshotStatus::Stale {
+                        // Preserve `Stale` on the snapshot while keeping bucket statuses
+                        // consistent with the updated budget.
+                        providers::apply_bucket_thresholds(
+                            &mut cached.snapshot.usage_buckets,
+                            &settings,
+                        );
+                    } else {
+                        cached.snapshot = providers::apply_thresholds(cached.snapshot, &settings);
+                    }
+                    cached.snapshot.quota =
+                        providers::primary_quota(&cached.snapshot.usage_buckets);
                     let _ = self.config_store.save_cached_snapshot(
                         &account_id,
                         &cached.snapshot,
@@ -1159,6 +1201,11 @@ mod tests {
         let views = state.save_account(aws.clone()).unwrap();
         let id = views[0].id.clone();
 
+        use chrono::Datelike;
+        let now_day = Utc::now().date_naive();
+        let mid_month =
+            chrono::TimeZone::with_ymd_and_hms(&Utc, now_day.year(), now_day.month(), 15, 12, 0, 0)
+                .unwrap();
         let snap = UsageSnapshot {
             account_id: id.clone(),
             provider: ProviderKind::Aws,
@@ -1179,14 +1226,15 @@ mod tests {
             }],
             quota: None,
             message: None,
-            fetched_at: Utc::now(),
+            fetched_at: mid_month,
         };
         state
             .config_store
             .save_cached_snapshot(&id, &snap, 1_000, 1_000)
             .unwrap();
 
-        // Editing budget & label patches cached snapshot in-place at $0.00 API cost.
+        // Editing budget & label patches cached snapshot in-place at $0.00 API cost,
+        // updates `quota.limit`, and synthesizes `aws-projected` for current-month caches.
         aws.id = Some(id.clone());
         aws.label = "AWS Production".to_string();
         aws.aws_monthly_budget_usd = Some(250.0);
@@ -1199,6 +1247,109 @@ mod tests {
         assert_eq!(patched.snapshot.label, "AWS Production");
         assert_eq!(patched.snapshot.usage_buckets[0].limit, Some(250.0));
         assert_eq!(patched.snapshot.usage_buckets[0].remaining, Some(165.0));
+        assert_eq!(patched.snapshot.quota.as_ref().unwrap().limit, Some(250.0));
+        assert_eq!(patched.snapshot.status, SnapshotStatus::Healthy);
+        let proj = patched
+            .snapshot
+            .usage_buckets
+            .iter()
+            .find(|b| b.id == "aws-projected")
+            .expect("synthesized projected bucket");
+        assert_eq!(proj.limit, Some(250.0));
+        assert!(proj.used >= 158.0 && proj.used <= 176.0);
+        assert_eq!(proj.status, SnapshotStatus::Healthy);
+
+        // Lowering budget below projected spend escalates to Warning immediately.
+        aws.aws_monthly_budget_usd = Some(150.0);
+        state.save_account(aws.clone()).unwrap();
+        let lowered = state
+            .config_store
+            .load_cached_snapshot(&id)
+            .unwrap()
+            .expect("cache preserved on budget lower");
+        assert_eq!(lowered.snapshot.status, SnapshotStatus::Warning);
+        assert_eq!(
+            lowered
+                .snapshot
+                .usage_buckets
+                .iter()
+                .find(|b| b.id == "aws-projected")
+                .unwrap()
+                .status,
+            SnapshotStatus::Warning
+        );
+
+        // Clearing budget removes `aws-projected` and resets status to Healthy.
+        aws.aws_monthly_budget_usd = None;
+        state.save_account(aws.clone()).unwrap();
+        let cleared = state
+            .config_store
+            .load_cached_snapshot(&id)
+            .unwrap()
+            .expect("cache preserved on budget clear");
+        assert!(
+            cleared
+                .snapshot
+                .usage_buckets
+                .iter()
+                .all(|b| b.id != "aws-projected")
+        );
+        assert_eq!(cleared.snapshot.status, SnapshotStatus::Healthy);
+        assert_eq!(cleared.snapshot.quota.as_ref().unwrap().limit, None);
+
+        // Previous-month or Stale cached snapshots must NOT synthesize stale `aws-projected`.
+        let prev_month_snap = UsageSnapshot {
+            fetched_at: chrono::TimeZone::with_ymd_and_hms(&Utc, 2025, 1, 15, 12, 0, 0).unwrap(),
+            ..snap.clone()
+        };
+        state
+            .config_store
+            .save_cached_snapshot(&id, &prev_month_snap, 1_000, 1_000)
+            .unwrap();
+        aws.aws_monthly_budget_usd = Some(250.0);
+        state.save_account(aws.clone()).unwrap();
+        let prev_patched = state
+            .config_store
+            .load_cached_snapshot(&id)
+            .unwrap()
+            .unwrap();
+        assert!(
+            prev_patched
+                .snapshot
+                .usage_buckets
+                .iter()
+                .all(|b| b.id != "aws-projected"),
+            "previous-month cached snapshot must not synthesize expired projected bucket"
+        );
+
+        let stale_snap = UsageSnapshot {
+            status: SnapshotStatus::Stale,
+            ..snap
+        };
+        state
+            .config_store
+            .save_cached_snapshot(&id, &stale_snap, 1_000, 1_000)
+            .unwrap();
+        aws.aws_monthly_budget_usd = Some(50.0);
+        state.save_account(aws.clone()).unwrap();
+        let stale_patched = state
+            .config_store
+            .load_cached_snapshot(&id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(stale_patched.snapshot.status, SnapshotStatus::Stale);
+        assert_eq!(
+            stale_patched.snapshot.usage_buckets[0].status,
+            SnapshotStatus::Exhausted
+        );
+        assert!(
+            stale_patched
+                .snapshot
+                .usage_buckets
+                .iter()
+                .all(|b| b.id != "aws-projected"),
+            "stale snapshot must not synthesize projected bucket from partial data"
+        );
 
         // Changing AWS profile invalidates the cached snapshot cleanly.
         aws.aws_profile = Some("staging".to_string());

@@ -307,7 +307,7 @@ pub(crate) fn summarize_with_display(
             if error_count > 0 {
                 Some(format!("!{error_count}"))
             } else {
-                // Find the lowest remaining % across ALL bounded buckets (skipping local-projected).
+                // Find the lowest remaining % across ALL bounded live buckets (skipping projections).
                 let worst_rem = snapshots
                     .iter()
                     .filter(|s| {
@@ -317,7 +317,10 @@ pub(crate) fn summarize_with_display(
                         )
                     })
                     .flat_map(|s| s.usage_buckets.iter())
-                    .filter(|b| !b.id.eq_ignore_ascii_case("local-projected"))
+                    .filter(|b| {
+                        !b.id.eq_ignore_ascii_case("local-projected")
+                            && !b.id.eq_ignore_ascii_case("aws-projected")
+                    })
                     .filter_map(|b| {
                         crate::notifications::bucket_used_pct(b)
                             .map(|used| (100.0 - used).clamp(0.0, 100.0))
