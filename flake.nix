@@ -193,7 +193,7 @@
           };
 
           devshells.default = {
-            name = cargoPackage.name;
+            name = "${cargoPackage.name}-dev";
 
             motd = ''
               {202}${cargoPackage.name}{reset} — native egui usage monitor ({bold}${system}{reset})

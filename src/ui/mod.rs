@@ -1129,6 +1129,7 @@ impl BurnrateApp {
                     self.snapshots = dashboard.snapshots;
                     self.settings = dashboard.settings;
                     self.aws_api_usage = dashboard.aws_api_usage;
+                    self.open_at_login = crate::autostart::is_enabled();
 
                     let valid_ids: HashSet<&str> =
                         self.accounts.iter().map(|a| a.id.as_str()).collect();

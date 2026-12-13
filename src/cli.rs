@@ -13,15 +13,17 @@ use crate::{
     agent_api::{
         AccountAddParams, AccountIdParams, AccountStatusItem, AccountToggleParams,
         AccountUpdateParams, AccountsReorderParams, AgentRequest, AlertsParams, AlertsResponse,
-        AwsBudgetResponse, DetectResponse, RefreshParams, RefreshResponse, RemoveResponse,
-        SettingsPatch, StatusParams, StatusResponse, parse_copilot_plan, parse_duration_secs,
-        parse_provider_kind, parse_refresh_policy,
+        AwsBudgetResponse, AwsProfilesResponse, DetectResponse, RefreshParams, RefreshResponse,
+        RemoveResponse, SettingsPatch, StatusParams, StatusResponse, TestNotificationResponse,
+        parse_aws_service_category_spec, parse_bucket_rule_spec, parse_bucket_rule_upsert_spec,
+        parse_copilot_plan, parse_duration_secs, parse_provider_kind, parse_refresh_policy,
     },
     agent_skill::{self, SkillEnv, TargetInstallState},
-    debug, ipc, mcp,
+    autostart, debug, ipc, mcp,
     models::{
-        AccountNotificationConfig, AccountView, AppSettings, LocalUsageReport, MenuBarDisplay,
-        SecretStorageMode, SnapshotStatus, ThemePreference, UpdateChannel,
+        AccountNotificationConfig, AccountView, AppSettings, AwsCategoryConfig,
+        BucketNotificationRule, LocalUsageReport, MenuBarDisplay, SecretStorageMode,
+        SnapshotStatus, ThemePreference, UpdateChannel,
     },
 };
 
@@ -43,8 +45,8 @@ pub(crate) fn maybe_run(args: &[String]) -> Option<i32> {
         }
         "debug" => Some(debug::run(&args[2..])),
         "mcp" => Some(mcp::run_stdio(&args[2..])),
-        "status" | "alerts" | "refresh" | "accounts" | "insights" | "aws-budget" | "settings"
-        | "skill" | "cli-link" => {
+        "status" | "alerts" | "refresh" | "accounts" | "insights" | "aws-budget"
+        | "aws-profiles" | "settings" | "skill" | "cli-link" => {
             let expanded = expand_long_equals(&args[2..]);
             Some(run_subcommand(first, &expanded))
         }
@@ -142,6 +144,22 @@ fn run_async_command(cmd: &str, args: &[String]) -> Result<()> {
             Ok(())
         }
         "alerts" => {
+            if args.first().map(String::as_str) == Some("test") {
+                if wants_help(&args[1..]) {
+                    print_subcommand_help("alerts");
+                    return Ok(());
+                }
+                let json_out = parse_json_only_flag(&args[1..], "burnrate alerts test")?;
+                let val =
+                    runtime.block_on(ipc::dispatch_request(AgentRequest::SendTestNotification))?;
+                if json_out {
+                    print_json(&val);
+                } else {
+                    let resp: TestNotificationResponse = serde_json::from_value(val)?;
+                    println!("{} (via {})", resp.detail, resp.source);
+                }
+                return Ok(());
+            }
             let mut json_out = false;
             let mut cached = false;
             for arg in args {
@@ -262,6 +280,23 @@ fn run_async_command(cmd: &str, args: &[String]) -> Result<()> {
                         ""
                     }
                 );
+            }
+            Ok(())
+        }
+        "aws-profiles" => {
+            let json_out = parse_json_only_flag(args, "burnrate aws-profiles")?;
+            let val = runtime.block_on(ipc::dispatch_request(AgentRequest::AwsProfiles))?;
+            if json_out {
+                print_json(&val);
+            } else {
+                let resp: AwsProfilesResponse = serde_json::from_value(val)?;
+                if resp.profiles.is_empty() {
+                    println!("No AWS profiles discovered in ~/.aws/config or ~/.aws/credentials.");
+                } else {
+                    for profile in &resp.profiles {
+                        println!("{profile}");
+                    }
+                }
             }
             Ok(())
         }
@@ -422,10 +457,14 @@ fn run_account_add(runtime: &tokio::runtime::Runtime, args: &[String]) -> Result
     let mut secret: Option<String> = None;
     let mut aws_profile = None;
     let mut aws_region = None;
+    let mut aws_categories: Vec<AwsCategoryConfig> = Vec::new();
+    let mut copy_aws_categories_from: Option<String> = None;
     let mut monthly_budget_usd = None;
     let mut copilot_plan = None;
     let mut copilot_custom_limit = None;
     let mut refresh_policy = crate::models::RefreshPolicy::Inherit;
+    let mut notifications = AccountNotificationConfig::default();
+    let mut raw_bucket_rule_specs: Vec<String> = Vec::new();
     let mut json_out = false;
 
     let mut i = 1;
@@ -454,6 +493,20 @@ fn run_account_add(runtime: &tokio::runtime::Runtime, args: &[String]) -> Result
             "--aws-region" => {
                 aws_region = Some(next_arg(args, &mut i, "--aws-region")?.to_string());
             }
+            "--aws-category" => {
+                let raw = next_arg(args, &mut i, "--aws-category")?;
+                aws_categories.push(parse_aws_service_category_spec(raw)?);
+            }
+            "--aws-categories-json" => {
+                let raw = next_arg(args, &mut i, "--aws-categories-json")?;
+                let parsed: Vec<AwsCategoryConfig> =
+                    serde_json::from_str(raw).context("invalid JSON for --aws-categories-json")?;
+                aws_categories.extend(parsed);
+            }
+            "--copy-aws-categories-from" => {
+                copy_aws_categories_from =
+                    Some(next_arg(args, &mut i, "--copy-aws-categories-from")?.to_string());
+            }
             "--copilot-plan" => {
                 let raw = next_arg(args, &mut i, "--copilot-plan")?;
                 copilot_plan = Some(parse_copilot_plan(raw)?);
@@ -464,6 +517,28 @@ fn run_account_add(runtime: &tokio::runtime::Runtime, args: &[String]) -> Result
                     raw.parse::<f64>()
                         .map_err(|_| anyhow!("invalid copilot limit `{raw}`"))?,
                 );
+            }
+            "--notify" => {
+                let raw = next_arg(args, &mut i, "--notify")?;
+                notifications.enabled = parse_bool(raw, "--notify")?;
+            }
+            "--notify-threshold" => {
+                let raw = next_arg(args, &mut i, "--notify-threshold")?;
+                notifications.default_threshold_used_pct =
+                    parse_optional_f64(raw, "--notify-threshold")?;
+            }
+            "--notify-errors" => {
+                let raw = next_arg(args, &mut i, "--notify-errors")?;
+                notifications.notify_on_error = parse_bool(raw, "--notify-errors")?;
+            }
+            "--bucket-rule" => {
+                raw_bucket_rule_specs.push(next_arg(args, &mut i, "--bucket-rule")?.to_string());
+            }
+            "--bucket-rules-json" => {
+                let raw = next_arg(args, &mut i, "--bucket-rules-json")?;
+                let parsed: Vec<BucketNotificationRule> =
+                    serde_json::from_str(raw).context("invalid JSON for --bucket-rules-json")?;
+                notifications.bucket_rules.extend(parsed);
             }
             "--secret-storage" => {
                 let raw = next_arg(args, &mut i, "--secret-storage")?;
@@ -494,6 +569,16 @@ fn run_account_add(runtime: &tokio::runtime::Runtime, args: &[String]) -> Result
         i += 1;
     }
 
+    // Resolve `--bucket-rule` specs after parsing `--notify-threshold` so flag order never matters.
+    let fallback_threshold = notifications.default_threshold_used_pct.unwrap_or(80.0);
+    for spec in &raw_bucket_rule_specs {
+        notifications.bucket_rules.push(parse_bucket_rule_spec(
+            spec,
+            Some(provider),
+            fallback_threshold,
+        )?);
+    }
+
     let val = runtime.block_on(ipc::dispatch_request(AgentRequest::AccountAdd(
         AccountAddParams {
             provider,
@@ -504,11 +589,13 @@ fn run_account_add(runtime: &tokio::runtime::Runtime, args: &[String]) -> Result
             secret,
             aws_profile,
             aws_region,
+            aws_categories,
+            copy_aws_categories_from,
             monthly_budget_usd,
             copilot_plan,
             copilot_custom_limit,
             refresh_policy,
-            notifications: AccountNotificationConfig::default(),
+            notifications,
         },
     )))?;
     if json_out {
@@ -564,6 +651,22 @@ fn run_account_update(runtime: &tokio::runtime::Runtime, args: &[String]) -> Res
                 let raw = next_arg(args, &mut i, "--aws-region")?;
                 params.aws_region = Some(parse_optional_string(raw));
             }
+            "--aws-category" => {
+                let raw = next_arg(args, &mut i, "--aws-category")?;
+                params
+                    .aws_category_upserts
+                    .push(parse_aws_service_category_spec(raw)?);
+            }
+            "--aws-categories-json" => {
+                let raw = next_arg(args, &mut i, "--aws-categories-json")?;
+                let parsed: Vec<AwsCategoryConfig> =
+                    serde_json::from_str(raw).context("invalid JSON for --aws-categories-json")?;
+                params.aws_categories = Some(parsed);
+            }
+            "--copy-aws-categories-from" => {
+                params.copy_aws_categories_from =
+                    Some(next_arg(args, &mut i, "--copy-aws-categories-from")?.to_string());
+            }
             "--copilot-plan" => {
                 let raw = next_arg(args, &mut i, "--copilot-plan")?;
                 params.copilot_plan = Some(if is_none_sentinel(raw) {
@@ -588,6 +691,22 @@ fn run_account_update(runtime: &tokio::runtime::Runtime, args: &[String]) -> Res
             "--notify-errors" => {
                 let raw = next_arg(args, &mut i, "--notify-errors")?;
                 params.notify_on_error = Some(parse_bool(raw, "--notify-errors")?);
+            }
+            "--bucket-rule" => {
+                let raw = next_arg(args, &mut i, "--bucket-rule")?;
+                params
+                    .bucket_rule_upserts
+                    .push(parse_bucket_rule_upsert_spec(raw)?);
+            }
+            "--clear-bucket-rule" => {
+                let raw = next_arg(args, &mut i, "--clear-bucket-rule")?;
+                params.bucket_rule_removals.push(raw.to_string());
+            }
+            "--bucket-rules-json" => {
+                let raw = next_arg(args, &mut i, "--bucket-rules-json")?;
+                let parsed: Vec<BucketNotificationRule> =
+                    serde_json::from_str(raw).context("invalid JSON for --bucket-rules-json")?;
+                params.bucket_rules = Some(parsed);
             }
             "--secret-storage" => {
                 let raw = next_arg(args, &mut i, "--secret-storage")?;
@@ -757,6 +876,11 @@ fn run_settings_command(runtime: &tokio::runtime::Runtime, args: &[String]) -> R
                     "--start-in-tray" => {
                         let raw = next_arg(rest, &mut i, "--start-in-tray")?;
                         patch.start_in_tray = Some(parse_bool(raw, "--start-in-tray")?);
+                        any_change = true;
+                    }
+                    "--open-at-login" => {
+                        let raw = next_arg(rest, &mut i, "--open-at-login")?;
+                        patch.open_at_login = Some(parse_bool(raw, "--open-at-login")?);
                         any_change = true;
                     }
                     "--auto-check-updates" => {
@@ -1190,6 +1314,32 @@ fn print_account_detail(item: &AccountStatusItem) {
     if let Some(email) = &acc.email {
         println!("Email:    {email}");
     }
+    if let Some(profile) = &acc.aws_profile {
+        println!("Profile:  {profile}");
+    }
+    if let Some(region) = &acc.aws_region {
+        println!("Region:   {region}");
+    }
+    if !acc.aws_categories.is_empty() {
+        let names: Vec<&str> = acc
+            .aws_categories
+            .iter()
+            .map(|c| c.label.as_str())
+            .collect();
+        println!("AWS cats: {}", names.join(", "));
+    }
+    println!(
+        "Notify:   enabled={}, threshold={:?}, errors={}",
+        acc.notifications.enabled,
+        acc.notifications.default_threshold_used_pct,
+        acc.notifications.notify_on_error
+    );
+    for rule in &acc.notifications.bucket_rules {
+        println!(
+            "  - rule `{}` ({}): enabled={}, threshold={:.0}%",
+            rule.bucket_key, rule.label, rule.enabled, rule.threshold_used_pct
+        );
+    }
     if let Some(snap) = &item.snapshot {
         println!("Status:   {}", snap.status.long_label());
         for b in &snap.usage_buckets {
@@ -1256,6 +1406,7 @@ fn print_settings_summary(s: &AppSettings) {
         "Notifications:    enabled={}, default_used>={}%, errors={}",
         s.notifications_enabled, s.default_notification_threshold_pct, s.notify_on_errors
     );
+    println!("Open at login:    {}", autostart::is_enabled());
 }
 
 fn print_root_help() {
@@ -1267,24 +1418,31 @@ fn print_root_help() {
     println!("  burnrate <command> [options]      Run a headless CLI or agent command");
     println!();
     println!("COMMANDS:");
-    println!("  status       Show account quotas, balances, and spend (supports --cached, --json)");
-    println!("  alerts       List accounts in Warning, Critical, Stale, or Error state");
     println!(
-        "  refresh      Refresh free providers (or a single account; --force-billable for AWS)"
+        "  status        Show account quotas, balances, and spend (supports --cached, --json)"
     );
     println!(
-        "  accounts     Manage accounts (list, get, detect, enable, disable, add, update, remove, reorder)"
+        "  alerts        List active alerts or send a desktop test notification (`alerts test`)"
     );
-    println!("  insights     Show scriber-powered local usage insights across 21 harnesses");
-    println!("  aws-budget   Show monthly AWS Cost Explorer API request count and cap");
-    println!("  settings     Inspect or update Burnrate settings (get, set)");
     println!(
-        "  skill        Install, update, inspect, or remove the Burnrate Agent Skill (SKILL.md)"
+        "  refresh       Refresh free providers (or a single account; --force-billable for AWS)"
     );
-    println!("  cli-link     Manage the ~/.local/bin/burnrate symlink to this binary");
-    println!("  mcp          Start the optional stdio Model Context Protocol (MCP) server");
     println!(
-        "  debug        Low-level diagnostics CLI (env, detect, load, snapshot, insights, aws-budget)"
+        "  accounts      Manage accounts (list, get, detect, enable, disable, add, update, remove, reorder)"
+    );
+    println!("  insights      Show scriber-powered local usage insights across 21 harnesses");
+    println!("  aws-budget    Show monthly AWS Cost Explorer API request count and cap");
+    println!(
+        "  aws-profiles  List locally configured AWS CLI profiles (~/.aws/config & credentials)"
+    );
+    println!("  settings      Inspect or update Burnrate settings (get, set)");
+    println!(
+        "  skill         Install, update, inspect, or remove the Burnrate Agent Skill (SKILL.md)"
+    );
+    println!("  cli-link      Manage the ~/.local/bin/burnrate symlink to this binary");
+    println!("  mcp           Start the optional stdio Model Context Protocol (MCP) server");
+    println!(
+        "  debug         Low-level diagnostics CLI (env, detect, load, snapshot, insights, aws-budget)"
     );
     println!();
     println!("Run `burnrate <command> --help` for detailed options.");
@@ -1297,6 +1455,7 @@ fn print_subcommand_help(cmd: &str) {
         }
         "alerts" => {
             println!("usage: burnrate alerts [--cached] [--json]");
+            println!("       burnrate alerts test [--json]");
         }
         "refresh" => {
             println!("usage: burnrate refresh [account-id-or-label] [--force-billable] [--json]");
@@ -1315,21 +1474,40 @@ fn print_subcommand_help(cmd: &str) {
             println!("  enable <id-or-label> [--json]");
             println!("  disable <id-or-label> [--json]");
             println!("  add <provider> --label <name> [--budget <usd>] [--refresh <policy>]");
-            println!("      [--aws-profile <p>] [--aws-region <r>] [--copilot-plan <plan>]");
+            println!(
+                "      [--aws-profile <p>] [--aws-region <r>] [--aws-category <Label=Service>]"
+            );
+            println!(
+                "      [--aws-categories-json <json>] [--copy-aws-categories-from <id-or-label>]"
+            );
+            println!(
+                "      [--copilot-plan <plan>] [--notify on|off] [--notify-threshold <pct|none>]"
+            );
+            println!(
+                "      [--notify-errors on|off] [--bucket-rule <key>:<pct|on|off>] [--bucket-rules-json <json>]"
+            );
             println!(
                 "      [--secret-env <VAR> | --secret-stdin] [--secret-storage keyring|plaintext] [--json]"
             );
             println!(
                 "  update <id-or-label> [--label <name>] [--enable|--disable] [--budget <usd|none>]"
             );
+            println!("      [--refresh <policy>] [--aws-profile <p|none>] [--aws-region <r|none>]");
             println!(
-                "      [--refresh <policy>] [--notify on|off] [--notify-threshold <pct|none>] [--json]"
+                "      [--aws-category <Label=Service>] [--aws-categories-json <json>] [--copy-aws-categories-from <id>]"
+            );
+            println!(
+                "      [--notify on|off] [--notify-threshold <pct|none>] [--notify-errors on|off]"
+            );
+            println!(
+                "      [--bucket-rule <key>:<pct|on|off>] [--clear-bucket-rule <key>] [--bucket-rules-json <json>] [--json]"
             );
             println!("  remove <id-or-label> [--json]");
-            println!("  reorder <id1> <id2> ... [--json]");
+            println!("  reorder <id-or-label-1> <id-or-label-2> ... [--json]");
         }
         "insights" => println!("usage: burnrate insights [--json]"),
         "aws-budget" => println!("usage: burnrate aws-budget [--json]"),
+        "aws-profiles" => println!("usage: burnrate aws-profiles [--json]"),
         "settings" => {
             println!("usage: burnrate settings <get|set> [options]");
             println!("  get [--json]");
@@ -1342,8 +1520,15 @@ fn print_subcommand_help(cmd: &str) {
             println!(
                 "      [--notifications on|off] [--notify-threshold <pct>] [--notify-errors on|off]"
             );
-            println!("      [--local-insights on|off] [--theme system|dark|light]");
-            println!("      [--menubar icon-only|status-badge|worst-quota] [--json]");
+            println!(
+                "      [--local-insights on|off] [--theme system|dark|light] [--menubar icon-only|status-badge|worst-quota]"
+            );
+            println!(
+                "      [--hide-dock on|off] [--start-in-tray on|off] [--open-at-login on|off]"
+            );
+            println!(
+                "      [--update-channel stable|nightly] [--auto-check-updates on|off] [--auto-install-updates on|off] [--json]"
+            );
         }
         "skill" => {
             println!("usage: burnrate skill <status|install|uninstall|print> [options]");
