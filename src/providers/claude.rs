@@ -26,6 +26,7 @@ use crate::{
 use super::{bucket_from_parts, endpoint, overall_status, primary_quota, subscription_from_json};
 
 const DEFAULT_USAGE_ENDPOINT: &str = "https://api.anthropic.com/api/oauth/usage";
+const DEFAULT_PROFILE_ENDPOINT: &str = "https://api.anthropic.com/api/oauth/profile";
 const DEFAULT_MESSAGES_ENDPOINT: &str = "https://api.anthropic.com/v1/messages";
 const DEFAULT_TOKEN_ENDPOINT: &str = "https://platform.claude.com/v1/oauth/token";
 /// Claude Code's public OAuth client (PKCE, no secret) — the same client the CLI
@@ -42,6 +43,7 @@ const FALLBACK_CLAUDE_CLI_VERSION: &str = "2.1.321";
 const INFERENCE_SCOPE: &str = "user:inference";
 const PROFILE_SCOPE: &str = "user:profile";
 const USAGE_CACHE_TTL_MS: u64 = 5 * 60 * 1000;
+const PROFILE_CACHE_TTL_MS: u64 = 15 * 60 * 1000;
 const USAGE_ERROR_BACKOFF_MS: u64 = 2 * 60 * 1000;
 /// Refresh when the access token is within this margin of expiry (tokens live
 /// 8 hours; the background poll runs every 5 minutes, so a 10-minute margin
@@ -56,6 +58,24 @@ struct ClaudeUsageCacheEntry {
     snapshot: Option<UsageSnapshot>,
     last_attempt_at: u64,
     last_error: Option<String>,
+}
+
+/// Live subscription & identity metadata resolved from `/api/oauth/profile`.
+/// Anthropic's CLI caches `subscriptionType` / `rateLimitTier` in Keychain only
+/// at initial sign-in (`subscriptionTypeSource: "sign_in"`), so downgrades or
+/// upgrades (e.g. Max 20x → Pro) go stale locally unless refreshed from `/profile`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ClaudeOAuthProfile {
+    subscription_type: Option<String>,
+    rate_limit_tier: Option<String>,
+    email: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+struct ClaudeProfileCacheEntry {
+    token_fingerprint: String,
+    profile: ClaudeOAuthProfile,
+    fetched_at: u64,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -269,6 +289,10 @@ pub(crate) fn invalidate_cache(account_id: &str) {
         .lock()
         .expect("Claude inference-only token map should not be poisoned")
         .remove(account_id);
+    profile_cache()
+        .lock()
+        .expect("Claude profile cache should not be poisoned")
+        .remove(account_id);
 }
 
 #[cfg(test)]
@@ -286,7 +310,7 @@ pub(crate) async fn fetch_with_force(
         return Ok(cached);
     }
 
-    match fetch_oauth_usage(http, account).await {
+    match fetch_oauth_usage(http, account, force).await {
         Ok(usage) => {
             let snapshot = parse_claude_oauth_usage(account, usage);
             remember_success(account, snapshot.clone(), now);
@@ -303,7 +327,11 @@ pub(crate) async fn fetch_with_force(
     }
 }
 
-async fn fetch_oauth_usage(http: &Client, account: &AccountConfig) -> Result<ClaudeOAuthUsage> {
+async fn fetch_oauth_usage(
+    http: &Client,
+    account: &AccountConfig,
+    force: bool,
+) -> Result<ClaudeOAuthUsage> {
     // 1. Direct manual long-lived setup token (`claude setup-token` / sk-ant-oat01-...)
     // stored explicitly by the user in Burnrate's keyring or plaintext storage.
     if let Some(manual_token) = crate::key_store::get_secret(account)? {
@@ -315,6 +343,7 @@ async fn fetch_oauth_usage(http: &Client, account: &AccountConfig) -> Result<Cla
             None,
             account.email.clone(),
             true,
+            force,
         )
         .await;
     }
@@ -341,6 +370,7 @@ async fn fetch_oauth_usage(http: &Client, account: &AccountConfig) -> Result<Cla
                     None,
                     account.email.clone(),
                     true,
+                    force,
                 )
                 .await;
             }
@@ -381,10 +411,12 @@ async fn fetch_oauth_usage(http: &Client, account: &AccountConfig) -> Result<Cla
         oauth.rate_limit_tier,
         email.or_else(|| account.email.clone()),
         false,
+        force,
     )
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn fetch_usage_with_bearer(
     http: &Client,
     account: &AccountConfig,
@@ -393,6 +425,7 @@ async fn fetch_usage_with_bearer(
     rate_limit_tier: Option<String>,
     email: Option<String>,
     allow_messages_fallback: bool,
+    force: bool,
 ) -> Result<ClaudeOAuthUsage> {
     let fingerprint = token_fingerprint(bearer_token);
     if allow_messages_fallback && is_known_inference_only(&account.id, &fingerprint) {
@@ -462,10 +495,200 @@ async fn fetch_usage_with_bearer(
 
     let usage = parse_usage_data(&value)?;
 
+    // Resolve live subscription plan & tier from `/api/oauth/profile` (best-effort,
+    // 15-minute TTL) so upgrades/downgrades (e.g. Max 20x → Pro) reflect accurately
+    // instead of remaining stuck on stale Keychain sign-in metadata.
+    let (subscription_type, rate_limit_tier, email) = if let Some(profile) =
+        fetch_oauth_profile_cached(http, account, bearer_token, &fingerprint, force).await
+    {
+        let next_tier = if profile.subscription_type.is_some() {
+            profile.rate_limit_tier
+        } else {
+            profile.rate_limit_tier.or(rate_limit_tier)
+        };
+        let next_sub = profile.subscription_type.or(subscription_type);
+        let next_email = profile.email.or(email);
+        (next_sub, next_tier, next_email)
+    } else {
+        (subscription_type, rate_limit_tier, email)
+    };
+
     Ok(ClaudeOAuthUsage {
         subscription_type,
         rate_limit_tier,
         usage,
+        email,
+    })
+}
+
+fn profile_cache() -> &'static Mutex<HashMap<String, ClaudeProfileCacheEntry>> {
+    static CACHE: OnceLock<Mutex<HashMap<String, ClaudeProfileCacheEntry>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn profile_endpoint(account: &AccountConfig) -> Result<Option<String>> {
+    if let Ok(env_url) = std::env::var("BURNRATE_CLAUDE_PROFILE_URL")
+        && !env_url.trim().is_empty()
+    {
+        let trimmed = env_url.trim().to_string();
+        super::validate_endpoint(&trimmed)?;
+        return Ok(Some(trimmed));
+    }
+    let usage_url = endpoint(account, "BURNRATE_CLAUDE_USAGE_URL", DEFAULT_USAGE_ENDPOINT)?;
+    derive_profile_url_from_usage(&usage_url)
+}
+
+fn derive_profile_url_from_usage(usage_url: &str) -> Result<Option<String>> {
+    if usage_url == DEFAULT_USAGE_ENDPOINT {
+        return Ok(Some(DEFAULT_PROFILE_ENDPOINT.to_string()));
+    }
+    let mut parsed =
+        url::Url::parse(usage_url).with_context(|| format!("invalid Claude URL `{usage_url}`"))?;
+    let trimmed_path = parsed.path().trim_end_matches('/');
+    let Some(base_path) = trimmed_path.strip_suffix("/usage") else {
+        return Ok(None);
+    };
+    let next_path = format!("{base_path}/profile");
+    parsed.set_path(&next_path);
+    parsed.set_query(None);
+    parsed.set_fragment(None);
+    let derived = parsed.to_string();
+    super::validate_endpoint(&derived)?;
+    Ok(Some(derived))
+}
+
+async fn fetch_oauth_profile_cached(
+    http: &Client,
+    account: &AccountConfig,
+    bearer_token: &str,
+    fingerprint: &str,
+    force: bool,
+) -> Option<ClaudeOAuthProfile> {
+    let now = now_millis();
+    let cached_match = {
+        let cache = profile_cache()
+            .lock()
+            .expect("Claude profile cache should not be poisoned");
+        cache
+            .get(&account.id)
+            .filter(|entry| entry.token_fingerprint == fingerprint)
+            .cloned()
+    };
+    if !force
+        && let Some(entry) = cached_match.as_ref()
+        && now.saturating_sub(entry.fetched_at) < PROFILE_CACHE_TTL_MS
+    {
+        return Some(entry.profile.clone());
+    }
+
+    let url = profile_endpoint(account).ok().flatten()?;
+    let resp = match http
+        .get(&url)
+        .bearer_auth(bearer_token)
+        .header("anthropic-beta", ANTHROPIC_BETA)
+        .header("Accept", "application/json, text/plain, */*")
+        .header("User-Agent", claude_code_user_agent())
+        .send()
+        .await
+    {
+        Ok(resp) => resp,
+        Err(_) => return cached_match.map(|e| e.profile),
+    };
+
+    if matches!(
+        resp.status(),
+        StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
+    ) {
+        profile_cache()
+            .lock()
+            .expect("Claude profile cache should not be poisoned")
+            .remove(&account.id);
+        return None;
+    }
+
+    if !resp.status().is_success() {
+        return cached_match.map(|e| e.profile);
+    }
+
+    let value: serde_json::Value = match resp.json().await {
+        Ok(v) => v,
+        Err(_) => return cached_match.map(|e| e.profile),
+    };
+    let parsed = parse_claude_oauth_profile(&value)?;
+    profile_cache()
+        .lock()
+        .expect("Claude profile cache should not be poisoned")
+        .insert(
+            account.id.clone(),
+            ClaudeProfileCacheEntry {
+                token_fingerprint: fingerprint.to_string(),
+                profile: parsed.clone(),
+                fetched_at: now,
+            },
+        );
+    Some(parsed)
+}
+
+fn parse_claude_oauth_profile(value: &serde_json::Value) -> Option<ClaudeOAuthProfile> {
+    let org_type = value
+        .pointer("/organization/organization_type")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let has_max = value
+        .pointer("/account/has_claude_max")
+        .and_then(serde_json::Value::as_bool);
+    let has_pro = value
+        .pointer("/account/has_claude_pro")
+        .and_then(serde_json::Value::as_bool);
+
+    let subscription_type = org_type
+        .and_then(|raw| {
+            let lower = raw.to_ascii_lowercase();
+            if lower.contains("max") {
+                Some("max")
+            } else if lower.contains("pro") {
+                Some("pro")
+            } else if lower.contains("enterprise") {
+                Some("enterprise")
+            } else if lower.contains("team") {
+                Some("team")
+            } else if lower.contains("free") {
+                Some("free")
+            } else {
+                None
+            }
+        })
+        .or(match (has_max, has_pro) {
+            (Some(true), _) => Some("max"),
+            (_, Some(true)) => Some("pro"),
+            (Some(false), Some(false)) => Some("free"),
+            _ => None,
+        })
+        .map(ToString::to_string);
+
+    let rate_limit_tier = value
+        .pointer("/organization/rate_limit_tier")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+
+    let email = value
+        .pointer("/account/email")
+        .or_else(|| value.pointer("/email"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+
+    if subscription_type.is_none() && rate_limit_tier.is_none() && email.is_none() {
+        return None;
+    }
+
+    Some(ClaudeOAuthProfile {
+        subscription_type,
+        rate_limit_tier,
         email,
     })
 }
@@ -740,6 +963,10 @@ fn forget_cached_usage(account: &AccountConfig) {
     inference_only_tokens()
         .lock()
         .expect("Claude inference-only token map should not be poisoned")
+        .remove(&account.id);
+    profile_cache()
+        .lock()
+        .expect("Claude profile cache should not be poisoned")
         .remove(&account.id);
 }
 
@@ -2780,5 +3007,86 @@ exit 0
         let fh = parsed.five_hour.unwrap();
         assert_eq!(fh.utilization, 100.0);
         assert!(fh.resets_at.is_null());
+    }
+
+    #[tokio::test]
+    async fn live_oauth_profile_overrides_stale_keychain_subscription_after_downgrade() {
+        let dir = tempfile::tempdir().unwrap();
+        let credentials = dir.path().join(".credentials.json");
+        // Simulates a user who originally logged in on Max 20x (stale Keychain metadata)
+        // and later downgraded to Claude Pro ($20/mo).
+        std::fs::write(
+            &credentials,
+            serde_json::to_string(&json!({
+                "claudeAiOauth": {
+                    "accessToken": "sk-ant-oat01-downgraded",
+                    "refreshToken": "refresh",
+                    "expiresAt": now_millis() + 120_000,
+                    "scopes": ["user:inference", "user:profile"],
+                    "subscriptionType": "max",
+                    "rateLimitTier": "default_claude_max_20x"
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/oauth/usage"))
+            .and(header("authorization", "Bearer sk-ant-oat01-downgraded"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "five_hour": { "utilization": 1.0, "resets_at": "2026-12-13T23:30:00Z" },
+                "seven_day": { "utilization": 2.0, "resets_at": "2026-12-18T08:00:00Z" }
+            })))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/api/oauth/profile"))
+            .and(header("authorization", "Bearer sk-ant-oat01-downgraded"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "account": {
+                    "email": "brink.james@gmail.com",
+                    "has_claude_max": false,
+                    "has_claude_pro": true
+                },
+                "organization": {
+                    "organization_type": "claude_pro",
+                    "rate_limit_tier": "default_claude_ai"
+                }
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let mut account = account();
+        account.id = "claude-downgrade-test".to_string();
+        account.credential_path = Some(credentials.to_string_lossy().to_string());
+        account.endpoint_override = Some(format!("{}/api/oauth/usage", server.uri()));
+        invalidate_cache(&account.id);
+
+        let snap = fetch_with_force(&Client::new(), &account, true)
+            .await
+            .unwrap();
+        let sub = snap.subscription.unwrap();
+        assert_eq!(sub.plan, SubscriptionPlan::Pro);
+        assert_eq!(sub.plan_label, "Pro");
+        assert_eq!(sub.rate_limit_tier.as_deref(), Some("default_claude_ai"));
+        assert_eq!(snap.email.as_deref(), Some("brink.james@gmail.com"));
+
+        // Verify URL derivation for custom proxies and non-/usage single-endpoint mocks
+        assert_eq!(
+            derive_profile_url_from_usage("https://proxy.example/claude/api/oauth/usage?v=1")
+                .unwrap()
+                .as_deref(),
+            Some("https://proxy.example/claude/api/oauth/profile")
+        );
+        assert_eq!(
+            derive_profile_url_from_usage("http://127.0.0.1:9999").unwrap(),
+            None
+        );
+
+        invalidate_cache(&account.id);
     }
 }

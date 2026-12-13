@@ -27,12 +27,13 @@ use crate::{
     agent_api::{
         AccountAddParams, AccountIdParams, AccountToggleParams, AccountUpdateParams,
         AccountsReorderParams, AgentRequest, AlertsParams, BucketRuleUpsert, RefreshParams,
-        SettingsPatch, StatusParams, parse_copilot_plan, parse_provider_kind, parse_refresh_policy,
+        SettingsPatch, StatusParams, UpdateCheckParams, parse_copilot_plan, parse_provider_kind,
+        parse_refresh_policy,
     },
     ipc,
     models::{
         AccountNotificationConfig, AwsCategoryConfig, AwsCostFilter, BucketNotificationRule,
-        MenuBarDisplay, SecretStorageMode, ThemePreference,
+        MenuBarDisplay, SecretStorageMode, ThemePreference, UpdateChannel,
     },
 };
 
@@ -294,6 +295,7 @@ fn is_known_tool(name: &str) -> bool {
             | "burnrate_aws_budget"
             | "burnrate_aws_profiles"
             | "burnrate_get_settings"
+            | "burnrate_update_check"
             | "burnrate_refresh"
             | "burnrate_detect_accounts"
             | "burnrate_toggle_account"
@@ -425,6 +427,17 @@ fn tool_definitions() -> Value {
             "description": "Read current Burnrate settings (refresh intervals, AWS defaults/cap, alert thresholds, notifications).",
             "inputSchema": { "type": "object", "properties": {} },
             "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false }
+        },
+        {
+            "name": "burnrate_update_check",
+            "description": "Check GitHub Releases for a newer Burnrate version and report self-update capability (read-only; installing updates is restricted to the GUI or CLI).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "channel": { "type": "string", "enum": ["stable", "nightly"], "description": "Optional release channel override." }
+                }
+            },
+            "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": true }
         },
         {
             "name": "burnrate_refresh",
@@ -590,6 +603,16 @@ fn build_tool_request(name: &str, args: &Value) -> Result<AgentRequest> {
         "burnrate_aws_budget" => Ok(AgentRequest::AwsBudget),
         "burnrate_aws_profiles" => Ok(AgentRequest::AwsProfiles),
         "burnrate_get_settings" => Ok(AgentRequest::SettingsGet),
+        "burnrate_update_check" => {
+            let channel = opt_str(args, "channel")?
+                .map(|raw| match raw {
+                    "stable" => Ok(UpdateChannel::Stable),
+                    "nightly" => Ok(UpdateChannel::Nightly),
+                    other => bail!("invalid channel `{other}`"),
+                })
+                .transpose()?;
+            Ok(AgentRequest::UpdateCheck(UpdateCheckParams { channel }))
+        }
         "burnrate_refresh" => Ok(AgentRequest::Refresh(RefreshParams {
             account_id: opt_str(args, "accountId")?.map(ToString::to_string),
             force_billable: opt_bool(args, "forceBillable")?.unwrap_or(false),
@@ -1021,6 +1044,8 @@ mod tests {
             list.iter()
                 .any(|t| t["name"] == "burnrate_test_notification")
         );
+        assert!(list.iter().any(|t| t["name"] == "burnrate_update_check"));
+        assert!(!list.iter().any(|t| t["name"] == "burnrate_update_install"));
         let unknown = handle_message(
             json!({
                 "jsonrpc": "2.0",

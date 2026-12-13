@@ -31,6 +31,15 @@ burnrate insights --json                # Cross-harness local usage report (21 h
 burnrate aws-budget --json              # Monthly AWS Cost Explorer API request count & cap
 burnrate aws-profiles --json            # Local AWS CLI profiles (~/.aws/config & credentials)
 burnrate settings get --json            # Current app settings & thresholds
+burnrate update check --json            # Check GitHub Releases & self-update capability
+```
+
+### Self-Update Burnrate & Skill
+```bash
+burnrate update check --json            # Check for a newer signed Burnrate release
+burnrate update install --json          # Download, verify SHA-256 + signature, swap, and relaunch
+# After updating, refresh the installed SKILL.md to the new version:
+burnrate skill install --json
 ```
 
 ### Refresh Usage

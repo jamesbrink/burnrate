@@ -7,6 +7,8 @@
 //!   (`forceBillable: true`), while still enforcing the hard monthly API cap.
 //! - Supports partial account & settings patches without clobbering other fields.
 
+#[cfg(feature = "updater")]
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::{fmt, sync::Arc};
 
 use anyhow::{Result, anyhow, bail};
@@ -14,6 +16,8 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+#[cfg(feature = "updater")]
+use crate::updater::{self, PreparedRelaunch, SelfUpdateCapability};
 use crate::{
     autostart,
     models::{
@@ -21,12 +25,24 @@ use crate::{
         AccountView, AppSettings, AwsApiUsageStats, AwsCategoryConfig, AwsCostFilter,
         BucketNotificationRule, CopilotPlan, DashboardState, LocalUsageReport, MenuBarDisplay,
         ProviderKind, RefreshPolicy, SecretStorageMode, SnapshotStatus, ThemePreference,
-        TraySummary, UpdateChannel, UsageBucketSnapshot, UsageSnapshot,
+        TraySummary, UpdateChannel, UpdateInfo, UsageBucketSnapshot, UsageSnapshot,
     },
     notifications,
     providers::{FetchMode, aws as aws_provider},
     state::AppState,
 };
+
+#[cfg(feature = "updater")]
+static UPDATE_INSTALL_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
+
+/// Result of executing an `AgentRequest`: JSON response payload, optional updated
+/// dashboard for live GUI sync, and optional prepared self-update relaunch.
+pub(crate) struct ExecutionOutcome {
+    pub value: Value,
+    pub sync_dashboard: Option<DashboardState>,
+    #[cfg(feature = "updater")]
+    pub relaunch: Option<PreparedRelaunch>,
+}
 
 /// Wire-level request dispatched over local IPC or executed directly in-process.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -49,6 +65,8 @@ pub(crate) enum AgentRequest {
     AwsProfiles,
     SettingsGet,
     SettingsUpdate(SettingsPatch),
+    UpdateCheck(UpdateCheckParams),
+    UpdateInstall(UpdateInstallParams),
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -402,6 +420,49 @@ pub(crate) struct TestNotificationResponse {
     pub detail: String,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct UpdateCheckParams {
+    #[serde(default)]
+    pub channel: Option<UpdateChannel>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct UpdateInstallParams {
+    #[serde(default)]
+    pub channel: Option<UpdateChannel>,
+    #[serde(default = "default_true")]
+    pub relaunch: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct UpdateCheckResponse {
+    pub source: String,
+    pub current_version: String,
+    pub build_sha: Option<String>,
+    pub channel: UpdateChannel,
+    pub can_self_update: bool,
+    pub install_target: Option<String>,
+    pub unsupported_reason: Option<String>,
+    pub update_available: bool,
+    pub update: Option<UpdateInfo>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct UpdateInstallResponse {
+    pub source: String,
+    pub updated: bool,
+    pub from_version: String,
+    pub to_version: String,
+    pub channel: UpdateChannel,
+    pub install_target: Option<String>,
+    pub relaunching: bool,
+    pub message: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct RemoveResponse {
@@ -467,9 +528,57 @@ pub(crate) fn resolve_account(state: &AppState, selector: &str) -> Result<Accoun
     bail!("account `{trimmed}` not found")
 }
 
-/// Execute an `AgentRequest` directly against `state`, returning JSON output and an
-/// optional updated `DashboardState` when the GUI shell should sync immediately.
+/// Execute an `AgentRequest` directly against `state`, returning JSON output and
+/// any live GUI side-effects (dashboard sync or self-update relaunch).
+pub(crate) async fn execute_with_effects(
+    state: &Arc<AppState>,
+    request: AgentRequest,
+    source: &str,
+) -> Result<ExecutionOutcome> {
+    match request {
+        AgentRequest::UpdateCheck(params) => {
+            let channel = params
+                .channel
+                .unwrap_or_else(|| state.settings().update_channel);
+            let resp = run_update_check(channel, source).await?;
+            Ok(ExecutionOutcome {
+                value: serde_json::to_value(resp)?,
+                sync_dashboard: None,
+                #[cfg(feature = "updater")]
+                relaunch: None,
+            })
+        }
+        AgentRequest::UpdateInstall(params) => {
+            let channel = params
+                .channel
+                .unwrap_or_else(|| state.settings().update_channel);
+            run_update_install(channel, params.relaunch, source).await
+        }
+        other => {
+            let (value, sync_dashboard) = execute_standard(state, other, source).await?;
+            Ok(ExecutionOutcome {
+                value,
+                sync_dashboard,
+                #[cfg(feature = "updater")]
+                relaunch: None,
+            })
+        }
+    }
+}
+
+/// Convenience wrapper for callers (such as unit tests or read/write MCP handlers)
+/// that only need the JSON payload and optional dashboard sync.
+#[cfg(test)]
 pub(crate) async fn execute(
+    state: &Arc<AppState>,
+    request: AgentRequest,
+    source: &str,
+) -> Result<(Value, Option<DashboardState>)> {
+    let out = execute_with_effects(state, request, source).await?;
+    Ok((out.value, out.sync_dashboard))
+}
+
+async fn execute_standard(
     state: &Arc<AppState>,
     request: AgentRequest,
     source: &str,
@@ -1029,6 +1138,141 @@ pub(crate) async fn execute(
             let sync = state.cached_dashboard();
             Ok((serde_json::to_value(saved)?, Some(sync)))
         }
+        AgentRequest::UpdateCheck(_) | AgentRequest::UpdateInstall(_) => {
+            unreachable!("handled in execute_with_effects")
+        }
+    }
+}
+
+async fn run_update_check(channel: UpdateChannel, source: &str) -> Result<UpdateCheckResponse> {
+    #[cfg(feature = "updater")]
+    {
+        let capability = updater::self_update_capability();
+        let (can_self_update, install_target, unsupported_reason) = match &capability {
+            SelfUpdateCapability::Supported(target) => (
+                true,
+                Some(target.display_path().display().to_string()),
+                None,
+            ),
+            SelfUpdateCapability::Unsupported { reason } => (false, None, Some(reason.clone())),
+        };
+        let update = updater::check_for_updates(channel).await?;
+        let sha = updater::build_git_sha();
+        Ok(UpdateCheckResponse {
+            source: source.to_string(),
+            current_version: env!("CARGO_PKG_VERSION").to_string(),
+            build_sha: (!sha.is_empty()).then(|| sha.to_string()),
+            channel,
+            can_self_update,
+            install_target,
+            unsupported_reason,
+            update_available: update.is_some(),
+            update,
+        })
+    }
+    #[cfg(not(feature = "updater"))]
+    {
+        Ok(UpdateCheckResponse {
+            source: source.to_string(),
+            current_version: env!("CARGO_PKG_VERSION").to_string(),
+            build_sha: None,
+            channel,
+            can_self_update: false,
+            install_target: None,
+            unsupported_reason: Some(
+                "Self-updater is disabled in this build (compiled without the `updater` feature)."
+                    .to_string(),
+            ),
+            update_available: false,
+            update: None,
+        })
+    }
+}
+
+async fn run_update_install(
+    channel: UpdateChannel,
+    relaunch: bool,
+    source: &str,
+) -> Result<ExecutionOutcome> {
+    #[cfg(feature = "updater")]
+    {
+        if UPDATE_INSTALL_IN_PROGRESS
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            bail!("a Burnrate self-update is already in progress");
+        }
+        struct ResetGuard;
+        impl Drop for ResetGuard {
+            fn drop(&mut self) {
+                UPDATE_INSTALL_IN_PROGRESS.store(false, Ordering::Release);
+            }
+        }
+        let _guard = ResetGuard;
+
+        let target = match updater::self_update_capability() {
+            SelfUpdateCapability::Supported(target) => target,
+            SelfUpdateCapability::Unsupported { reason } => {
+                bail!("self-update is not supported for this install: {reason}")
+            }
+        };
+        let target_display = target.display_path().display().to_string();
+        let current = env!("CARGO_PKG_VERSION").to_string();
+        let Some(info) = updater::check_for_updates(channel).await? else {
+            let resp = UpdateInstallResponse {
+                source: source.to_string(),
+                updated: false,
+                from_version: current.clone(),
+                to_version: current,
+                channel,
+                install_target: Some(target_display),
+                relaunching: false,
+                message: "Burnrate is already up to date.".to_string(),
+            };
+            return Ok(ExecutionOutcome {
+                value: serde_json::to_value(resp)?,
+                sync_dashboard: None,
+                relaunch: None,
+            });
+        };
+
+        let to_version = info.version.clone();
+        let prepared = updater::download_and_install_update(&info, &target, |_| {}).await?;
+        let pending_relaunch = if relaunch {
+            Some(prepared)
+        } else {
+            updater::remove_backup_path(&prepared.backup_path);
+            None
+        };
+        let message = if relaunch {
+            format!("Installed Burnrate {to_version} at {target_display}; relaunching.")
+        } else {
+            format!(
+                "Installed Burnrate {to_version} at {target_display} (--no-relaunch; restart Burnrate to activate)."
+            )
+        };
+        let resp = UpdateInstallResponse {
+            source: source.to_string(),
+            updated: true,
+            from_version: current,
+            to_version,
+            channel,
+            install_target: Some(target_display),
+            relaunching: relaunch,
+            message,
+        };
+        Ok(ExecutionOutcome {
+            value: serde_json::to_value(resp)?,
+            sync_dashboard: None,
+            relaunch: pending_relaunch,
+        })
+    }
+    #[cfg(not(feature = "updater"))]
+    {
+        let _ = (channel, relaunch, source);
+        bail!(
+            "self-update is disabled in this build (compiled without the `updater` feature); update via your package manager."
+        );
     }
 }
 

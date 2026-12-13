@@ -841,7 +841,16 @@ fn plan_from_text(value: Option<&str>) -> SubscriptionPlan {
 fn plan_label(plan: SubscriptionPlan, raw: Option<&str>) -> String {
     match plan {
         SubscriptionPlan::Free => "Free".to_string(),
-        SubscriptionPlan::Pro => "Pro".to_string(),
+        SubscriptionPlan::Pro => {
+            if raw.is_some_and(|v| {
+                let lower = v.to_ascii_lowercase();
+                lower.contains("plus") && !lower.contains("pro")
+            }) {
+                "Plus".to_string()
+            } else {
+                "Pro".to_string()
+            }
+        }
         SubscriptionPlan::Max => raw
             .and_then(|value| {
                 value.split('_').rev().find_map(|part| {

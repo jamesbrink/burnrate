@@ -42,6 +42,8 @@ burnrate insights --json                      # Cross-harness scriber local usag
 burnrate aws-budget --json                    # Monthly Cost Explorer request count & cap
 burnrate aws-profiles --json                  # Discover local AWS CLI profiles
 burnrate settings get --json
+burnrate update check --json                  # Check for newer releases & self-update support
+burnrate update install --json                # Download, verify signature/SHA-256, install & relaunch
 ```
 
 ### Refresh usage
@@ -94,7 +96,7 @@ On macOS `.app` installs without `~/.local/bin/burnrate` on `PATH`, set `"comman
 
 ### Exposed MCP Tools & Resources
 
-- **Read-only tools** (`readOnlyHint: true`): `burnrate_status`, `burnrate_alerts`, `burnrate_list_accounts`, `burnrate_get_account`, `burnrate_insights`, `burnrate_aws_budget`, `burnrate_aws_profiles`, `burnrate_get_settings`
+- **Read-only tools** (`readOnlyHint: true`): `burnrate_status`, `burnrate_alerts`, `burnrate_list_accounts`, `burnrate_get_account`, `burnrate_insights`, `burnrate_aws_budget`, `burnrate_aws_profiles`, `burnrate_get_settings`, `burnrate_update_check`
 - **Action / management tools**: `burnrate_refresh`, `burnrate_detect_accounts`, `burnrate_toggle_account`, `burnrate_add_account`, `burnrate_update_account`, `burnrate_reorder_accounts`, `burnrate_remove_account` (`destructiveHint: true`), `burnrate_update_settings`, `burnrate_test_notification`
 - **JSON resources**: `burnrate://status`, `burnrate://accounts`, `burnrate://settings`, `burnrate://aws-budget`
 
