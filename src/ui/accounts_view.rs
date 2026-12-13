@@ -174,11 +174,15 @@ impl AccountEditorState {
         let endpoint = non_empty(&self.endpoint_override);
         let secret = non_empty(&self.secret_input);
 
-        // Only persist per-bucket overrides that actually differ from the global
-        // default so untouched accounts keep tracking Settings threshold changes!
+        // Only persist per-bucket overrides that actually differ from each bucket's
+        // default threshold so untouched accounts keep tracking Settings threshold changes!
         let mut notifications = self.notifications.clone();
         notifications.bucket_rules.retain(|r| {
-            !r.enabled || (r.threshold_used_pct - global_default_notification_pct).abs() > 0.01
+            let bucket_default = crate::models::default_bucket_threshold_pct(
+                &r.bucket_key,
+                global_default_notification_pct,
+            );
+            !r.enabled || (r.threshold_used_pct - bucket_default).abs() > 0.01
         });
 
         Ok(AccountInput {
@@ -669,7 +673,12 @@ fn render_account_row_status(
             );
             let buckets = format::display_buckets(snap);
             if let Some(primary) = format::pick_primary_bucket(&buckets) {
-                let label = format!("Stale · {}", format::format_compact_bucket_value(primary));
+                let compact = format::format_compact_bucket_value(primary);
+                let label = if primary.id.eq_ignore_ascii_case("aws-projected") {
+                    format!("Stale · Proj {compact}")
+                } else {
+                    format!("Stale · {compact}")
+                };
                 paint_compact_badge(ui, &label, palette.warn, palette.warn_bg, Some(&tip))
             } else {
                 paint_compact_badge(ui, "Stale", palette.warn, palette.warn_bg, Some(&tip))
@@ -703,7 +712,12 @@ fn render_account_row_status(
             };
 
             let (status_fg, _) = palette.status_colors(primary.status);
-            let val_text = format::format_compact_bucket_value(primary);
+            let compact = format::format_compact_bucket_value(primary);
+            let val_text = if primary.id.eq_ignore_ascii_case("aws-projected") {
+                format!("Proj {compact}")
+            } else {
+                compact
+            };
             let val_color = match primary.status {
                 SnapshotStatus::Warning | SnapshotStatus::Exhausted | SnapshotStatus::Error => {
                     status_fg
@@ -1324,7 +1338,10 @@ pub(super) fn render_editor_body(
     // Per-account refresh policy (AWS gets custom interval dial + live monthly API cost readout)
     ui.add_space(6.0);
     if state.provider.is_billable() {
-        let aws_req_est = estimate_editor_aws_requests(&state.aws_categories);
+        let budget_opt = parse_opt_f64(&state.monthly_budget_str, "Monthly budget")
+            .ok()
+            .flatten();
+        let aws_req_est = aws::estimate_requests_for(&state.aws_categories, budget_opt);
         ui.label(
             RichText::new("Refresh schedule (AWS Cost Explorer)")
                 .size(12.5)
@@ -1536,6 +1553,18 @@ pub(super) fn render_editor_body(
                     .desired_width(130.0),
             );
         });
+        if state.provider == ProviderKind::Aws {
+            ui.add(
+                egui::Label::new(
+                    RichText::new(
+                        "Setting a budget enables AWS Cost Explorer month-end forecast (+$0.01/fetch) and alerts when projected to exceed 100%.",
+                    )
+                    .size(11.0)
+                    .color(palette.fg_faint),
+                )
+                .wrap(),
+            );
+        }
     }
 
     // Collapsible Advanced section (Endpoint Override + Secret Storage mode)
@@ -1623,37 +1652,67 @@ fn seed_notification_buckets(
         }
     }
 
+    let default_buckets = provider.default_notification_buckets();
     if !live_bounded_buckets.is_empty() {
-        // Prune any stale placeholder rules that no longer match real live buckets
+        // Prune stale placeholder rules that match neither live buckets nor known
+        // provider default buckets (so custom rules like `aws-projected` survive
+        // editing before a snapshot includes that bucket).
         notifications.bucket_rules.retain(|r| {
             live_bounded_buckets.iter().any(|(id, label)| {
                 r.bucket_key.eq_ignore_ascii_case(id) || r.label.eq_ignore_ascii_case(label)
+            }) || default_buckets.iter().any(|&(key, label)| {
+                r.bucket_key.eq_ignore_ascii_case(key) || r.label.eq_ignore_ascii_case(label)
             })
         });
         for (id, label) in live_bounded_buckets {
-            let exists = notifications.bucket_rules.iter().any(|r| {
+            if let Some(existing) = notifications.bucket_rules.iter_mut().find(|r| {
                 r.bucket_key.eq_ignore_ascii_case(&id) || r.label.eq_ignore_ascii_case(&label)
-            });
-            if !exists {
+            }) {
+                // Keep checkbox labels fresh (e.g. `Projected month (est.)` -> `Projected month`).
+                if existing.bucket_key.eq_ignore_ascii_case(&id) {
+                    existing.label = label;
+                }
+            } else {
+                let threshold_used_pct =
+                    crate::models::default_bucket_threshold_pct(&id, fallback_pct);
                 notifications.bucket_rules.push(BucketNotificationRule {
                     bucket_key: id,
                     label,
                     enabled: true,
-                    threshold_used_pct: fallback_pct,
+                    threshold_used_pct,
                 });
             }
         }
-    } else {
-        for &(key, label) in provider.default_notification_buckets() {
+        // Also ensure provider default buckets (such as `aws-projected` on budgeted
+        // AWS accounts before the first forecast fetch) are visible and editable.
+        for &(key, label) in default_buckets {
             let exists = notifications.bucket_rules.iter().any(|r| {
                 r.bucket_key.eq_ignore_ascii_case(key) || r.label.eq_ignore_ascii_case(label)
             });
             if !exists {
+                let threshold_used_pct =
+                    crate::models::default_bucket_threshold_pct(key, fallback_pct);
                 notifications.bucket_rules.push(BucketNotificationRule {
                     bucket_key: key.to_string(),
                     label: label.to_string(),
                     enabled: true,
-                    threshold_used_pct: fallback_pct,
+                    threshold_used_pct,
+                });
+            }
+        }
+    } else {
+        for &(key, label) in default_buckets {
+            let exists = notifications.bucket_rules.iter().any(|r| {
+                r.bucket_key.eq_ignore_ascii_case(key) || r.label.eq_ignore_ascii_case(label)
+            });
+            if !exists {
+                let threshold_used_pct =
+                    crate::models::default_bucket_threshold_pct(key, fallback_pct);
+                notifications.bucket_rules.push(BucketNotificationRule {
+                    bucket_key: key.to_string(),
+                    label: label.to_string(),
+                    enabled: true,
+                    threshold_used_pct,
                 });
             }
         }
@@ -1737,8 +1796,12 @@ fn render_account_notifications_editor(
                     );
                     for rule in &mut state.notifications.bucket_rules {
                         let rule_enabled = rule.enabled;
-                        let is_inherited =
-                            rule_enabled && (rule.threshold_used_pct - global_pct).abs() <= 0.01;
+                        let bucket_default = crate::models::default_bucket_threshold_pct(
+                            &rule.bucket_key,
+                            global_pct,
+                        );
+                        let is_inherited = rule_enabled
+                            && (rule.threshold_used_pct - bucket_default).abs() <= 0.01;
                         Sides::new().shrink_left().show(
                             ui,
                             |ui| {
@@ -1816,7 +1879,8 @@ fn render_account_notifications_editor(
     if reset_thresholds {
         state.notifications.default_threshold_used_pct = None;
         for rule in &mut state.notifications.bucket_rules {
-            rule.threshold_used_pct = global_pct;
+            rule.threshold_used_pct =
+                crate::models::default_bucket_threshold_pct(&rule.bucket_key, global_pct);
         }
     }
 
@@ -2201,21 +2265,6 @@ fn render_aws_cost_box(
                 }
             });
         });
-}
-
-fn estimate_editor_aws_requests(categories: &[AwsCategoryConfig]) -> u32 {
-    let extra = categories
-        .iter()
-        .filter(|c| c.enabled && c.id != "all-aws")
-        .filter(|c| {
-            !matches!(
-                &c.filter,
-                AwsCostFilter::Dimension { key, values }
-                    if key.eq_ignore_ascii_case("SERVICE") && !values.is_empty()
-            )
-        })
-        .count() as u32;
-    1 + extra
 }
 
 fn non_empty(s: &str) -> Option<String> {

@@ -80,8 +80,8 @@ burnrate accounts update <id-or-label> \
   --bucket-rule session-5h:85 \
   --bucket-rule weekly:75 \
   --json
-# Silence or clear a specific quota window rule:
-#   --bucket-rule session-5h:off   |   --clear-bucket-rule session-5h
+# Silence or clear a specific quota window rule (AWS supports `aws-mtd` and `aws-projected`, defaulting to 100% of budget):
+#   --bucket-rule session-5h:off   |   --bucket-rule aws-projected:100   |   --clear-bucket-rule session-5h
 
 # Reorder accounts in the Dashboard & Quick HUD (accepts IDs, labels, or unambiguous provider slugs)
 burnrate accounts reorder "Antigravity" "Claude Code" "AWS" --json
@@ -108,7 +108,7 @@ Supported providers: `claude-code`, `codex`, `antigravity`, `copilot`, `nous`, `
 
 Supported refresh policies: `inherit`, `manual`, `daily`, `weekly`, or durations like `5m`, `30m`, `1h`, `12h`, `7d` (minimum `5m` for AWS).
 
-Common `--bucket-rule` keys (shorthands `5h`/`7d` also accepted): `claude-code`: `session-5h`, `weekly`; `codex`: `codex-primary`, `codex-secondary`; `antigravity`: `gemini-5h`, `gemini-weekly`, `3p-weekly`; `copilot`: `copilot-premium-mtd`; `aws`: `aws-mtd`; `openrouter`: `credits`; APIs: `anthropic-mtd`, `openai-mtd`; local harnesses: `local-mtd`.
+Common `--bucket-rule` keys (shorthands `5h`/`7d` also accepted): `claude-code`: `session-5h`, `weekly`; `codex`: `codex-primary`, `codex-secondary`; `antigravity`: `gemini-5h`, `gemini-weekly`, `3p-weekly`; `copilot`: `copilot-premium-mtd`; `aws`: `aws-mtd`, `aws-projected`; `openrouter`: `credits`; APIs: `anthropic-mtd`, `openai-mtd`; local harnesses: `local-mtd`.
 
 ## Safety Rules
 

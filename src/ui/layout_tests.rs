@@ -1209,7 +1209,7 @@ fn aws_editor_shows_live_monthly_cost_across_default_manual_and_custom_intervals
         .unwrap();
     let settings = AppSettings::default(); // aws_default_policy = Daily (24h), cap = 60
 
-    // 1. Inherit (Default -> Daily 24h) explicitly shows ~$0.30/mo and Remove Account button
+    // 1. Inherit (Default -> Daily 24h) with a $500 budget (MTD + GetCostForecast = 2 req/fetch -> ~$0.60/mo)
     let mut state_default = AccountEditorState::from_account(aws_acc, None, 80.0);
     state_default.refresh_policy = RefreshPolicy::Inherit;
     let default_out = render_settled_raw(540.0, 760.0, true, |ui, palette| {
@@ -1220,10 +1220,30 @@ fn aws_editor_shows_live_monthly_cost_across_default_manual_and_custom_intervals
     assert_no_horizontal_overflow(&default_out, 540.0, "aws-editor-default");
     let default_txt = all_visible_text_joined(&default_out);
     assert!(
-        default_txt.contains("$0.30/mo")
+        default_txt.contains("$0.60/mo")
             && default_txt.contains("Daily (24h)")
             && default_txt.contains("Remove Account"),
-        "AWS Default policy must reveal resolved Daily cost and Remove Account button, got:\n{default_txt}"
+        "AWS Default policy with budget must reveal resolved Daily cost ($0.60/mo) and Remove Account button, got:\n{default_txt}"
+    );
+
+    // 1a. Clearing the monthly budget drops the forecast request back to 1 req/fetch (~$0.30/mo)
+    let mut state_no_budget = AccountEditorState::from_account(aws_acc, None, 80.0);
+    state_no_budget.refresh_policy = RefreshPolicy::Inherit;
+    state_no_budget.monthly_budget_str.clear();
+    let no_budget_out = render_settled_raw(540.0, 760.0, true, |ui, palette| {
+        let _ = accounts_view::render_account_editor_window(
+            ui,
+            palette,
+            &mut state_no_budget,
+            &settings,
+        );
+    });
+    assert_no_overlapping_text(&no_budget_out, "aws-editor-no-budget");
+    assert_no_horizontal_overflow(&no_budget_out, 540.0, "aws-editor-no-budget");
+    let no_budget_txt = all_visible_text_joined(&no_budget_out);
+    assert!(
+        no_budget_txt.contains("$0.30/mo"),
+        "AWS Default policy without budget must show $0.30/mo, got:\n{no_budget_txt}"
     );
 
     // 1b. Explicit Manual only shows $0.00/mo automatically
@@ -1241,7 +1261,7 @@ fn aws_editor_shows_live_monthly_cost_across_default_manual_and_custom_intervals
         "AWS Manual policy must reveal $0.00/mo automatically, got:\n{manual_txt}"
     );
 
-    // 2. Custom 30-minute schedule shows ~$14.40/mo and cap warning
+    // 2. Custom 30-minute schedule with budget shows ~$28.80/mo and cap warning
     let mut state_30m = AccountEditorState::from_account(aws_acc, None, 80.0);
     state_30m.refresh_policy = RefreshPolicy::Interval { seconds: 1_800 };
     for dark in [true, false] {
@@ -1254,8 +1274,8 @@ fn aws_editor_shows_live_monthly_cost_across_default_manual_and_custom_intervals
         assert_no_horizontal_overflow(&out, 540.0, &tag);
         let txt = all_visible_text_joined(&out);
         assert!(
-            txt.contains("$14.40/mo") && txt.contains("Exceeds your 60 req/mo"),
-            "[{tag}] expected live $14.40/mo cost & cap warning, got:\n{txt}"
+            txt.contains("$28.80/mo") && txt.contains("Exceeds your 60 req/mo"),
+            "[{tag}] expected live $28.80/mo cost & cap warning, got:\n{txt}"
         );
     }
 

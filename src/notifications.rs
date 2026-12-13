@@ -155,26 +155,46 @@ impl NotificationEvaluator {
                         let pct_round = used_pct.round() as u32;
                         let thr_round = threshold_pct.round() as u32;
                         let remaining_pct = (100.0 - used_pct).max(0.0).round() as u32;
-                        let body = if bucket.unit == "%" {
-                            format!(
-                                "{} reached {pct_round}% used ({remaining_pct}% left — threshold {thr_round}%).",
-                                bucket.label
-                            )
-                        } else if let Some(limit) = bucket.limit {
-                            format!(
-                                "{} reached {pct_round}% of {:.0} {} limit (threshold {thr_round}%).",
-                                bucket.label, limit, bucket.unit
-                            )
+                        let (subtitle, body) = if bucket.id.eq_ignore_ascii_case("aws-projected")
+                            && let Some(limit) = bucket.limit.filter(|l| *l > 0.0)
+                        {
+                            let raw_pct = ((bucket.used / limit) * 100.0).max(0.0).round() as u32;
+                            let subtitle = format!("Projected spend at {raw_pct}% of budget");
+                            let body = if bucket.unit.eq_ignore_ascii_case("USD") {
+                                format!(
+                                    "{} is ${:.2} vs ${:.2} monthly budget ({raw_pct}% — threshold {thr_round}%).",
+                                    bucket.label, bucket.used, limit
+                                )
+                            } else {
+                                format!(
+                                    "{} is {:.2} {} vs {:.2} {} monthly budget ({raw_pct}% — threshold {thr_round}%).",
+                                    bucket.label, bucket.used, bucket.unit, limit, bucket.unit
+                                )
+                            };
+                            (subtitle, body)
                         } else {
-                            format!(
-                                "{} reached {pct_round}% used (threshold {thr_round}%).",
-                                bucket.label
-                            )
+                            let body = if bucket.unit == "%" {
+                                format!(
+                                    "{} reached {pct_round}% used ({remaining_pct}% left — threshold {thr_round}%).",
+                                    bucket.label
+                                )
+                            } else if let Some(limit) = bucket.limit {
+                                format!(
+                                    "{} reached {pct_round}% of {:.0} {} limit (threshold {thr_round}%).",
+                                    bucket.label, limit, bucket.unit
+                                )
+                            } else {
+                                format!(
+                                    "{} reached {pct_round}% used (threshold {thr_round}%).",
+                                    bucket.label
+                                )
+                            };
+                            (format!("{} quota at {pct_round}%", bucket.label), body)
                         };
                         out.push(NotificationMessage {
                             account_id: Some(account.id.clone()),
                             title: format!("Burnrate — {}", account.label),
-                            subtitle: format!("{} quota at {pct_round}%", bucket.label),
+                            subtitle,
                             body,
                             is_critical: used_pct >= 95.0,
                         });
@@ -233,8 +253,11 @@ pub(crate) fn bucket_used_pct(bucket: &UsageBucketSnapshot) -> Option<f64> {
         return Some(used.clamp(0.0, 100.0));
     }
     let limit = bucket.limit.filter(|l| *l > 0.0)?;
-    let is_remaining_balance =
-        bucket.unit == "credits" || (bucket.used <= 0.0 && bucket.remaining.is_some());
+    let is_remaining_balance = bucket.unit == "credits"
+        || (!bucket.id.eq_ignore_ascii_case("aws-projected")
+            && !bucket.id.eq_ignore_ascii_case("aws-mtd")
+            && bucket.used <= 0.0
+            && bucket.remaining.is_some());
     let used = if is_remaining_balance {
         if let Some(rem) = bucket.remaining {
             (limit - rem).max(0.0)
@@ -1012,5 +1035,94 @@ mod tests {
             second.is_empty(),
             "Identical expired reset_at must not spam duplicate alerts"
         );
+    }
+
+    #[test]
+    fn aws_projected_defaults_to_100_percent_and_alerts_when_projected_over_budget() {
+        let mut eval = NotificationEvaluator::new();
+        let mut acc = make_account("aws-1", AccountNotificationConfig::default());
+        acc.provider = ProviderKind::Aws;
+        acc.label = "Quantierra AWS".to_string();
+        let settings = AppSettings::default(); // global default = 80%
+        let month_end = Utc::now() + ChronoDuration::days(18);
+        let next_month_end = month_end + ChronoDuration::days(31);
+
+        let proj_bucket = |used: f64, reset_at: DateTime<Utc>| UsageBucketSnapshot {
+            id: "aws-projected".to_string(),
+            label: "Projected month".to_string(),
+            window: Some("month-end forecast".to_string()),
+            used,
+            limit: Some(3000.0),
+            remaining: Some((3000.0 - used).max(0.0)),
+            unit: "USD".to_string(),
+            reset_at: Some(reset_at),
+            status: if used >= 3000.0 {
+                SnapshotStatus::Warning
+            } else {
+                SnapshotStatus::Healthy
+            },
+        };
+
+        // 87% ($2,618 / $3,000) must NOT fire even though global default is 80%.
+        let under = make_snapshot(
+            "aws-1",
+            vec![proj_bucket(2618.0, month_end)],
+            SnapshotStatus::Healthy,
+        );
+        assert!(
+            eval.evaluate(std::slice::from_ref(&acc), &[under], &settings)
+                .is_empty(),
+            "aws-projected under 100% must stay silent by default"
+        );
+
+        // 104% ($3,120 / $3,000) MUST fire with unclamped percentage and dollar figures.
+        let over = make_snapshot(
+            "aws-1",
+            vec![proj_bucket(3120.0, month_end)],
+            SnapshotStatus::Warning,
+        );
+        let alerts = eval.evaluate(
+            std::slice::from_ref(&acc),
+            std::slice::from_ref(&over),
+            &settings,
+        );
+        assert_eq!(alerts.len(), 1);
+        assert_eq!(alerts[0].subtitle, "Projected spend at 104% of budget");
+        assert!(alerts[0].body.contains("$3120.00"));
+        assert!(alerts[0].body.contains("$3000.00"));
+        assert!(alerts[0].body.contains("104%"));
+
+        // Duplicate poll in the same billing month is deduplicated.
+        assert!(
+            eval.evaluate(std::slice::from_ref(&acc), &[over], &settings)
+                .is_empty()
+        );
+
+        // Rolling into the next billing month re-arms the alert.
+        let next_month_over = make_snapshot(
+            "aws-1",
+            vec![proj_bucket(3050.0, next_month_end)],
+            SnapshotStatus::Warning,
+        );
+        assert_eq!(
+            eval.evaluate(std::slice::from_ref(&acc), &[next_month_over], &settings)
+                .len(),
+            1
+        );
+
+        // Explicit per-bucket override (90%) is respected.
+        let mut custom_eval = NotificationEvaluator::new();
+        acc.notifications.bucket_rules.push(BucketNotificationRule {
+            bucket_key: "aws-projected".to_string(),
+            label: "Projected month".to_string(),
+            enabled: true,
+            threshold_used_pct: 90.0,
+        });
+        let at_92 = make_snapshot(
+            "aws-1",
+            vec![proj_bucket(2760.0, month_end)],
+            SnapshotStatus::Healthy,
+        );
+        assert_eq!(custom_eval.evaluate(&[acc], &[at_92], &settings).len(), 1);
     }
 }

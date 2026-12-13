@@ -9,8 +9,8 @@ use crate::agent_skill::{AgentIntegrationStatus, TargetInstallState};
 #[cfg(feature = "updater")]
 use crate::models::UpdateChannel;
 use crate::models::{
-    AccountView, AppSettings, AwsApiUsageStats, AwsCostFilter, MenuBarDisplay, ProviderKind,
-    RefreshPolicy, ThemePreference, UpdateInfo, format_duration_short,
+    AccountView, AppSettings, AwsApiUsageStats, MenuBarDisplay, ProviderKind, RefreshPolicy,
+    ThemePreference, UpdateInfo, format_duration_short,
 };
 
 use super::{accounts_view::aws_refresh_policy_editor, format, theme::Palette, widgets};
@@ -1277,19 +1277,10 @@ fn total_inherited_aws_requests(accounts: &[AccountView]) -> u32 {
                 && a.refresh_policy == RefreshPolicy::Inherit
         })
         .map(|a| {
-            let extra = a
-                .aws_categories
-                .iter()
-                .filter(|c| c.enabled && c.id != "all-aws")
-                .filter(|c| {
-                    !matches!(
-                        &c.filter,
-                        AwsCostFilter::Dimension { key, values }
-                            if key.eq_ignore_ascii_case("SERVICE") && !values.is_empty()
-                    )
-                })
-                .count() as u32;
-            1 + extra
+            crate::providers::aws::estimate_requests_for(
+                &a.aws_categories,
+                a.aws_monthly_budget_usd,
+            )
         })
         .sum();
     total.max(1)

@@ -985,8 +985,14 @@ async fn execute_standard(
                         .or_else(|| {
                             existing_pos.map(|i| notifications.bucket_rules[i].threshold_used_pct)
                         })
-                        .or(notifications.default_threshold_used_pct)
-                        .unwrap_or(global_default);
+                        .unwrap_or_else(|| {
+                            crate::models::default_bucket_threshold_pct(
+                                &canonical_key,
+                                notifications
+                                    .default_threshold_used_pct
+                                    .unwrap_or(global_default),
+                            )
+                        });
                     let mut rule = BucketNotificationRule {
                         bucket_key: upsert.bucket_key,
                         label: upsert.label.unwrap_or_default(),
@@ -1553,6 +1559,17 @@ fn canonicalize_bucket_key(raw: &str, provider: Option<ProviderKind>) -> String 
                 return "codex-secondary".to_string();
             }
             (ProviderKind::Aws, "mtd" | "month-to-date" | "aws") => return "aws-mtd".to_string(),
+            (
+                ProviderKind::Aws,
+                "projected"
+                | "forecast"
+                | "aws-projected"
+                | "projected month (est.)"
+                | "month-end forecast"
+                | "month-end estimate",
+            ) => {
+                return "aws-projected".to_string();
+            }
             _ => {}
         }
     }
@@ -1638,7 +1655,10 @@ pub(crate) fn parse_bucket_rule_spec(
     default_threshold_pct: f64,
 ) -> Result<BucketNotificationRule> {
     let upsert = parse_bucket_rule_upsert_spec(spec)?;
-    let threshold = upsert.threshold_used_pct.unwrap_or(default_threshold_pct);
+    let canonical_key = canonicalize_bucket_key(&upsert.bucket_key, provider);
+    let threshold = upsert.threshold_used_pct.unwrap_or_else(|| {
+        crate::models::default_bucket_threshold_pct(&canonical_key, default_threshold_pct)
+    });
     let mut rule = BucketNotificationRule {
         bucket_key: upsert.bucket_key,
         label: String::new(),
@@ -2118,5 +2138,50 @@ mod tests {
         assert_eq!(reordered[0].id, claude.id);
         assert_eq!(reordered[1].id, aws2.id);
         assert_eq!(reordered[2].id, aws1.id);
+
+        // AWS `projected` / `forecast` bucket aliases canonicalize to `aws-projected`
+        // and preserve its 100% default threshold when toggled without an explicit percentage.
+        assert_eq!(
+            canonicalize_bucket_key("projected", Some(ProviderKind::Aws)),
+            "aws-projected"
+        );
+        assert_eq!(
+            canonicalize_bucket_key("forecast", Some(ProviderKind::Aws)),
+            "aws-projected"
+        );
+        assert_eq!(
+            canonicalize_bucket_key("Projected month (est.)", Some(ProviderKind::Aws)),
+            "aws-projected"
+        );
+        assert_eq!(
+            canonicalize_bucket_key("month-end forecast", Some(ProviderKind::Aws)),
+            "aws-projected"
+        );
+        let add_rule =
+            parse_bucket_rule_spec("forecast:off", Some(ProviderKind::Aws), 80.0).unwrap();
+        assert_eq!(add_rule.bucket_key, "aws-projected");
+        assert!(!add_rule.enabled);
+        assert!((add_rule.threshold_used_pct - 100.0).abs() < 0.01);
+        let (aws_rule_val, _) = execute(
+            &state,
+            AgentRequest::AccountUpdate(AccountUpdateParams {
+                id: aws2.id.clone(),
+                bucket_rule_upserts: vec![parse_bucket_rule_upsert_spec("forecast:off").unwrap()],
+                ..Default::default()
+            }),
+            "test",
+        )
+        .await
+        .unwrap();
+        let aws_updated: AccountView = serde_json::from_value(aws_rule_val).unwrap();
+        assert_eq!(aws_updated.notifications.bucket_rules.len(), 1);
+        assert_eq!(
+            aws_updated.notifications.bucket_rules[0].bucket_key,
+            "aws-projected"
+        );
+        assert!(!aws_updated.notifications.bucket_rules[0].enabled);
+        assert!(
+            (aws_updated.notifications.bucket_rules[0].threshold_used_pct - 100.0).abs() < 0.01
+        );
     }
 }

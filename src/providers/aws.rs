@@ -5,14 +5,15 @@ use aws_config::{BehaviorVersion, meta::region::RegionProviderChain};
 use aws_sdk_costexplorer::{
     Client as CostExplorerClient,
     operation::get_cost_and_usage::GetCostAndUsageOutput,
+    operation::get_cost_forecast::GetCostForecastOutput,
     types::{
         CostCategoryValues, DateInterval, Dimension, DimensionValues, Expression, Granularity,
-        GroupDefinition, GroupDefinitionType, MetricValue, TagValues,
+        GroupDefinition, GroupDefinitionType, Metric, MetricValue, TagValues,
     },
 };
 use aws_sdk_sts::Client as StsClient;
 use aws_types::region::Region;
-use chrono::{Datelike, NaiveDate, Utc};
+use chrono::{DateTime, Datelike, NaiveDate, TimeZone, Utc};
 
 use crate::models::{
     AccountConfig, AwsCategoryConfig, AwsCostFilter, AwsGroupBy, AwsGroupByKind, ProviderKind,
@@ -39,6 +40,26 @@ struct CostGroup {
     keys: Vec<String>,
     amount: f64,
     unit: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct AwsForecast {
+    projected_total: f64,
+    unit: String,
+    from_aws_api: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+struct ForecastResolution {
+    forecast: Option<AwsForecast>,
+    billable_requests: usize,
+    fallback_note: Option<&'static str>,
+}
+
+enum ForecastQueryOutcome {
+    Ok(f64, String),
+    Capped,
+    ApiUnavailable,
 }
 
 #[derive(Debug)]
@@ -74,15 +95,24 @@ impl AwsFetchError {
 }
 
 /// Estimate the minimum number of billable Cost Explorer requests (`$0.01` each)
-/// a single fetch of `account` will issue (1 for the account-wide SERVICE query
-/// plus 1 per enabled non-SERVICE category).
+/// a single fetch of `account` will issue:
+/// - 1 for the account-wide SERVICE query (`GetCostAndUsage`)
+/// - +1 for AWS month-end forecast (`GetCostForecast`) when a monthly budget is set
+/// - +1 per enabled non-SERVICE category
 pub(crate) fn estimate_requests(account: &AccountConfig) -> u32 {
-    let extra: u32 = enabled_categories(account)
+    estimate_requests_for(&account.aws_categories, account.aws_monthly_budget_usd)
+}
+
+/// Shared Cost Explorer request estimator used by both runtime cap planning and
+/// live UI cost previews (Account editor & Settings).
+pub(crate) fn estimate_requests_for(
+    categories: &[AwsCategoryConfig],
+    monthly_budget_usd: Option<f64>,
+) -> u32 {
+    let extra: u32 = categories
         .iter()
+        .filter(|cat| cat.enabled && cat.id != "all-aws")
         .filter(|cat| {
-            if cat.id == "all-aws" {
-                return false;
-            }
             !matches!(
                 &cat.filter,
                 AwsCostFilter::Dimension { key, values }
@@ -91,7 +121,8 @@ pub(crate) fn estimate_requests(account: &AccountConfig) -> u32 {
             )
         })
         .count() as u32;
-    1 + extra
+    let forecast = u32::from(monthly_budget_usd.is_some_and(|b| b.is_finite() && b > 0.0));
+    1 + forecast + extra
 }
 
 /// Discover AWS profile names from `~/.aws/config` and `~/.aws/credentials`
@@ -143,7 +174,11 @@ where
         .await
         .map_err(AwsFetchError::before_cost_explorer)?;
     let client = CostExplorerClient::new(&shared_config);
-    let period = current_month_period().map_err(AwsFetchError::before_cost_explorer)?;
+    // Pin a single UTC calendar date for both `GetCostAndUsage` (`[month_start, tomorrow)`)
+    // and `GetCostForecast` (`[tomorrow, next_month_start)`) so a fetch spanning UTC midnight
+    // never skips a day or double-counts across a month boundary.
+    let today = Utc::now().date_naive();
+    let period = current_month_period_for(today).map_err(AwsFetchError::before_cost_explorer)?;
 
     // Group the account-wide request by service. Cost Explorer omits `total`
     // for grouped results, so `parse_cost_page` sums the groups back into the
@@ -202,7 +237,28 @@ where
         }
     }
 
-    let mut snapshot = snapshot_from_costs(account, &identity, overall, &category_results);
+    let forecast_res = if cap_truncated {
+        ForecastResolution::default()
+    } else {
+        resolve_month_forecast(
+            account,
+            &client,
+            &overall,
+            today,
+            &mut requests_made,
+            &mut reserve_page,
+        )
+        .await
+    };
+
+    let mut snapshot = snapshot_from_costs_at(
+        account,
+        &identity,
+        overall,
+        forecast_res,
+        &category_results,
+        today,
+    );
     if cap_truncated {
         snapshot.status = SnapshotStatus::Stale;
         snapshot.message = Some(
@@ -214,6 +270,244 @@ where
         snapshot,
         billable_requests: requests_made,
     })
+}
+
+async fn resolve_month_forecast<F>(
+    account: &AccountConfig,
+    client: &CostExplorerClient,
+    overall: &CostQueryResult,
+    today: NaiveDate,
+    requests_made: &mut u32,
+    reserve_page: &mut F,
+) -> ForecastResolution
+where
+    F: FnMut() -> Result<bool>,
+{
+    let Some(budget) = account.aws_monthly_budget_usd else {
+        return ForecastResolution::default();
+    };
+    if !budget.is_finite() || budget <= 0.0 {
+        return ForecastResolution::default();
+    }
+
+    // Last day of the month: `GetCostAndUsage` already covers [month_start, next_month_start),
+    // so month-end spend equals MTD with zero extra API requests.
+    let Some(period) = remaining_month_forecast_period_for(today).ok().flatten() else {
+        return ForecastResolution {
+            forecast: Some(AwsForecast {
+                projected_total: overall.amount,
+                unit: overall.unit.clone(),
+                from_aws_api: true,
+            }),
+            billable_requests: 0,
+            fallback_note: None,
+        };
+    };
+
+    match query_remaining_month_forecast(client, period, requests_made, reserve_page).await {
+        ForecastQueryOutcome::Ok(remaining_amount, unit) => ForecastResolution {
+            forecast: Some(AwsForecast {
+                projected_total: (overall.amount + remaining_amount).max(overall.amount),
+                unit,
+                from_aws_api: true,
+            }),
+            billable_requests: 1,
+            fallback_note: None,
+        },
+        ForecastQueryOutcome::Capped => ForecastResolution {
+            forecast: local_linear_month_projection(overall.amount, today).map(|est| AwsForecast {
+                projected_total: est,
+                unit: overall.unit.clone(),
+                from_aws_api: false,
+            }),
+            billable_requests: 0,
+            fallback_note: Some("monthly cap skipped AWS forecast — using linear estimate"),
+        },
+        ForecastQueryOutcome::ApiUnavailable => ForecastResolution {
+            // Count the reserved request even when AWS returns an error or empty forecast so
+            // `status_message` always matches `requests_made` and SQLite `aws_api_usage`.
+            forecast: local_linear_month_projection(overall.amount, today).map(|est| AwsForecast {
+                projected_total: est,
+                unit: overall.unit.clone(),
+                from_aws_api: false,
+            }),
+            billable_requests: 1,
+            fallback_note: Some("AWS forecast unavailable — using linear estimate"),
+        },
+    }
+}
+
+async fn query_remaining_month_forecast<F>(
+    client: &CostExplorerClient,
+    period: DateInterval,
+    requests_made: &mut u32,
+    reserve_page: &mut F,
+) -> ForecastQueryOutcome
+where
+    F: FnMut() -> Result<bool>,
+{
+    match reserve_page() {
+        Ok(true) => {}
+        Ok(false) | Err(_) => return ForecastQueryOutcome::Capped,
+    }
+    *requests_made = requests_made.saturating_add(1);
+    let Ok(output) = client
+        .get_cost_forecast()
+        .time_period(period)
+        .metric(Metric::UnblendedCost)
+        .granularity(Granularity::Monthly)
+        .send()
+        .await
+    else {
+        return ForecastQueryOutcome::ApiUnavailable;
+    };
+    match parse_forecast_output(&output) {
+        Some((amount, unit)) => ForecastQueryOutcome::Ok(amount, unit),
+        None => ForecastQueryOutcome::ApiUnavailable,
+    }
+}
+
+fn parse_forecast_output(output: &GetCostForecastOutput) -> Option<(f64, String)> {
+    if let Some(total) = output.total()
+        && let Some(amount_str) = total.amount()
+        && let Ok(amount) = amount_str.parse::<f64>()
+        && amount.is_finite()
+    {
+        let unit = total.unit().unwrap_or(USD).to_string();
+        return Some((amount.max(0.0), unit));
+    }
+
+    let mut sum = 0.0;
+    let mut any = false;
+    for entry in output.forecast_results_by_time() {
+        if let Some(mean) = entry.mean_value()
+            && let Ok(val) = mean.parse::<f64>()
+            && val.is_finite()
+        {
+            sum += val.max(0.0);
+            any = true;
+        }
+    }
+    any.then(|| (sum, USD.to_string()))
+}
+
+fn first_day_of_next_month(today: NaiveDate) -> Option<NaiveDate> {
+    if today.month() == 12 {
+        NaiveDate::from_ymd_opt(today.year() + 1, 1, 1)
+    } else {
+        NaiveDate::from_ymd_opt(today.year(), today.month() + 1, 1)
+    }
+}
+
+fn first_of_next_month_utc(today: NaiveDate) -> Option<DateTime<Utc>> {
+    let next = first_day_of_next_month(today)?;
+    Utc.with_ymd_and_hms(next.year(), next.month(), next.day(), 0, 0, 0)
+        .single()
+}
+
+/// Build the future forecast window `[tomorrow, first_of_next_month)`.
+/// Returns `Ok(None)` on the last day of the month when `GetCostAndUsage`
+/// (`[month_start, tomorrow)`) already covers the full month.
+fn remaining_month_forecast_period_for(today: NaiveDate) -> Result<Option<DateInterval>> {
+    let tomorrow = today
+        .succ_opt()
+        .ok_or_else(|| anyhow!("failed to build forecast start date"))?;
+    let next_month = first_day_of_next_month(today)
+        .ok_or_else(|| anyhow!("failed to build next month start date"))?;
+    if tomorrow >= next_month {
+        return Ok(None);
+    }
+    DateInterval::builder()
+        .start(tomorrow.format("%Y-%m-%d").to_string())
+        .end(next_month.format("%Y-%m-%d").to_string())
+        .build()
+        .map(Some)
+        .context("failed to build AWS Cost Explorer forecast period")
+}
+
+/// Zero-cost linear month-end spend projection used as a fallback when AWS
+/// `GetCostForecast` is unavailable or when patching a cached snapshot in-place
+/// after a budget edit. Requires `today.day() >= 2` to avoid noisy Day-1 spikes.
+pub(crate) fn local_linear_month_projection(mtd: f64, today: NaiveDate) -> Option<f64> {
+    if !mtd.is_finite() || mtd < 0.0 || today.day() < 2 {
+        return None;
+    }
+    let month_start = NaiveDate::from_ymd_opt(today.year(), today.month(), 1)?;
+    let next_month = first_day_of_next_month(today)?;
+    let days_in_month = (next_month - month_start).num_days() as f64;
+    let elapsed_days = f64::from(today.day());
+    if days_in_month <= 0.0 || elapsed_days <= 0.0 {
+        return None;
+    }
+    Some((mtd * (days_in_month / elapsed_days)).max(mtd))
+}
+
+/// Status rule for `aws-projected`: Healthy while projected month-end spend
+/// remains under budget; Warning once projected spend reaches or exceeds budget.
+pub(crate) fn projected_budget_status(projected: f64, limit: Option<f64>) -> SnapshotStatus {
+    match limit {
+        Some(limit) if limit > 0.0 && projected >= limit => SnapshotStatus::Warning,
+        _ => SnapshotStatus::Healthy,
+    }
+}
+
+/// Synthesize a fallback `aws-projected` bucket from an existing MTD spend when
+/// a user adds a monthly budget to a cached AWS snapshot (zero API cost).
+pub(crate) fn synthesize_projected_bucket(
+    mtd_used: f64,
+    unit: &str,
+    budget: Option<f64>,
+    today: NaiveDate,
+) -> Option<UsageBucketSnapshot> {
+    if !mtd_used.is_finite() {
+        return None;
+    }
+    let limit = budget.filter(|b| b.is_finite() && *b > 0.0)?;
+    let projected = if remaining_month_forecast_period_for(today)
+        .ok()
+        .flatten()
+        .is_none()
+    {
+        mtd_used
+    } else {
+        local_linear_month_projection(mtd_used, today)?
+    };
+    Some(projected_cost_bucket(
+        projected,
+        unit,
+        Some(limit),
+        false,
+        first_of_next_month_utc(today),
+    ))
+}
+
+fn projected_cost_bucket(
+    projected: f64,
+    unit: &str,
+    limit: Option<f64>,
+    from_aws_api: bool,
+    reset_at: Option<DateTime<Utc>>,
+) -> UsageBucketSnapshot {
+    let remaining = limit.map(|b| (b - projected).max(0.0));
+    UsageBucketSnapshot {
+        id: "aws-projected".to_string(),
+        label: if from_aws_api {
+            "Projected month".to_string()
+        } else {
+            "Projected month (est.)".to_string()
+        },
+        window: Some(if from_aws_api {
+            "month-end forecast".to_string()
+        } else {
+            "month-end estimate".to_string()
+        }),
+        used: projected,
+        limit,
+        remaining,
+        unit: unit.to_string(),
+        reset_at,
+        status: projected_budget_status(projected, limit),
+    }
 }
 
 /// Reuse the account-wide SERVICE grouping for category filters whose only
@@ -265,23 +559,55 @@ fn derive_service_category(
     })
 }
 
+#[cfg(test)]
 fn snapshot_from_costs(
     account: &AccountConfig,
     identity: &str,
     overall: CostQueryResult,
     category_results: &[(&AwsCategoryConfig, CostQueryResult)],
 ) -> UsageSnapshot {
+    snapshot_from_costs_at(
+        account,
+        identity,
+        overall,
+        ForecastResolution::default(),
+        category_results,
+        Utc::now().date_naive(),
+    )
+}
+
+fn snapshot_from_costs_at(
+    account: &AccountConfig,
+    identity: &str,
+    overall: CostQueryResult,
+    forecast_res: ForecastResolution,
+    category_results: &[(&AwsCategoryConfig, CostQueryResult)],
+    today: NaiveDate,
+) -> UsageSnapshot {
     let mut any_estimated = overall.estimated;
-    let mut total_pages = overall.pages;
+    let mut total_pages = overall.pages + forecast_res.billable_requests;
+    let month_reset_at = first_of_next_month_utc(today);
 
     let mut buckets = Vec::new();
-    buckets.push(cost_bucket(
+    let mut mtd_bucket = cost_bucket(
         "aws-mtd",
         "AWS month-to-date",
         overall.amount,
         overall.unit.as_str(),
         account.aws_monthly_budget_usd,
-    ));
+    );
+    mtd_bucket.reset_at = month_reset_at;
+    buckets.push(mtd_bucket);
+
+    if let Some(forecast) = forecast_res.forecast {
+        buckets.push(projected_cost_bucket(
+            forecast.projected_total,
+            forecast.unit.as_str(),
+            account.aws_monthly_budget_usd,
+            forecast.from_aws_api,
+            month_reset_at,
+        ));
+    }
 
     for (category, result) in category_results {
         any_estimated |= result.estimated;
@@ -303,6 +629,7 @@ fn snapshot_from_costs(
         any_estimated,
         total_pages,
         category_results.len(),
+        forecast_res.fallback_note,
     );
 
     UsageSnapshot {
@@ -410,11 +737,15 @@ where
     Ok(aggregate)
 }
 
+#[cfg(test)]
 fn current_month_period() -> Result<DateInterval> {
-    let now = Utc::now().date_naive();
-    let start = NaiveDate::from_ymd_opt(now.year(), now.month(), 1)
+    current_month_period_for(Utc::now().date_naive())
+}
+
+fn current_month_period_for(today: NaiveDate) -> Result<DateInterval> {
+    let start = NaiveDate::from_ymd_opt(today.year(), today.month(), 1)
         .ok_or_else(|| anyhow!("failed to build current month start date"))?;
-    let end = now
+    let end = today
         .succ_opt()
         .ok_or_else(|| anyhow!("failed to build Cost Explorer end date"))?;
     DateInterval::builder()
@@ -596,6 +927,7 @@ fn status_message(
     estimated: bool,
     pages: usize,
     category_count: usize,
+    forecast_note: Option<&str>,
 ) -> Option<String> {
     let mut parts = vec![format!("AWS account {identity}")];
     if let Some(profile) = account
@@ -607,6 +939,9 @@ fn status_message(
     }
     if estimated {
         parts.push("Cost Explorer marks current data as estimated".to_string());
+    }
+    if let Some(note) = forecast_note {
+        parts.push(note.to_string());
     }
     parts.push(format!(
         "made {pages} billable Cost Explorer request{}",
@@ -622,7 +957,7 @@ fn aws_permission_message(error: impl std::fmt::Display) -> String {
     let message = error.to_string();
     let lower = message.to_ascii_lowercase();
     if lower.contains("accessdenied") || lower.contains("unauthorized") {
-        return "AWS credentials lack required read-only permissions. Grant ce:GetCostAndUsage and sts:GetCallerIdentity for Cost Explorer snapshots.".to_string();
+        return "AWS credentials lack required read-only permissions. Grant ce:GetCostAndUsage and sts:GetCallerIdentity (plus optional ce:GetCostForecast for budgeted month-end forecasts).".to_string();
     }
     if lower.contains("expired") || lower.contains("sso") || lower.contains("credential") {
         return "AWS credentials are unavailable or expired. Run `aws sso login` or verify AWS_PROFILE/shared credentials, then refresh Burnrate.".to_string();
@@ -898,7 +1233,7 @@ mod tests {
         assert_eq!(total.pages, 3);
         assert_eq!(total.groups.len(), 1);
 
-        let message = status_message(&account(), "123456789012 (arn)", true, 3, 1).unwrap();
+        let message = status_message(&account(), "123456789012 (arn)", true, 3, 1, None).unwrap();
         assert!(message.contains("profile work"));
         assert!(message.contains("estimated"));
         assert!(message.contains("made 3 billable Cost Explorer requests"));
@@ -1051,6 +1386,225 @@ mod tests {
         assert!(
             aws_permission_message("Data unavailable for billing")
                 .contains("Cost Explorer data is unavailable")
+        );
+    }
+
+    #[test]
+    fn forecast_period_covers_remaining_month_and_skips_last_day() {
+        let mid = NaiveDate::from_ymd_opt(2026, 4, 13).unwrap();
+        let period = remaining_month_forecast_period_for(mid).unwrap().unwrap();
+        assert_eq!(period.start(), "2026-04-14");
+        assert_eq!(period.end(), "2026-05-01");
+
+        let last_apr = NaiveDate::from_ymd_opt(2026, 4, 30).unwrap();
+        assert!(
+            remaining_month_forecast_period_for(last_apr)
+                .unwrap()
+                .is_none()
+        );
+
+        let dec_mid = NaiveDate::from_ymd_opt(2026, 12, 20).unwrap();
+        let dec_period = remaining_month_forecast_period_for(dec_mid)
+            .unwrap()
+            .unwrap();
+        assert_eq!(dec_period.start(), "2026-12-21");
+        assert_eq!(dec_period.end(), "2027-01-01");
+
+        let dec_last = NaiveDate::from_ymd_opt(2026, 12, 31).unwrap();
+        assert!(
+            remaining_month_forecast_period_for(dec_last)
+                .unwrap()
+                .is_none()
+        );
+
+        let leap_feb = NaiveDate::from_ymd_opt(2028, 2, 28).unwrap();
+        let leap_period = remaining_month_forecast_period_for(leap_feb)
+            .unwrap()
+            .unwrap();
+        assert_eq!(leap_period.start(), "2028-02-29");
+        assert_eq!(leap_period.end(), "2028-03-01");
+    }
+
+    #[test]
+    fn parses_cost_forecast_total_and_mean_value_fallback() {
+        let with_total = GetCostForecastOutput::builder()
+            .total(metric("1925.50"))
+            .build();
+        assert_eq!(
+            parse_forecast_output(&with_total),
+            Some((1925.50, USD.to_string()))
+        );
+
+        let by_time = GetCostForecastOutput::builder()
+            .forecast_results_by_time(
+                aws_sdk_costexplorer::types::ForecastResult::builder()
+                    .mean_value("400.25")
+                    .build(),
+            )
+            .forecast_results_by_time(
+                aws_sdk_costexplorer::types::ForecastResult::builder()
+                    .mean_value("600.75")
+                    .build(),
+            )
+            .build();
+        assert_eq!(
+            parse_forecast_output(&by_time),
+            Some((1001.0, USD.to_string()))
+        );
+
+        let empty = GetCostForecastOutput::builder().build();
+        assert_eq!(parse_forecast_output(&empty), None);
+    }
+
+    #[test]
+    fn linear_projection_skips_day_one_and_scales_mid_month() {
+        let day1 = NaiveDate::from_ymd_opt(2026, 4, 1).unwrap();
+        assert_eq!(local_linear_month_projection(100.0, day1), None);
+
+        let day15 = NaiveDate::from_ymd_opt(2026, 4, 15).unwrap();
+        let proj = local_linear_month_projection(1500.0, day15).unwrap();
+        assert!((proj - 3000.0).abs() < 0.01);
+
+        assert_eq!(local_linear_month_projection(-10.0, day15), None);
+    }
+
+    #[test]
+    fn estimate_requests_adds_forecast_only_when_budget_is_configured() {
+        let mut acc = account();
+        acc.aws_monthly_budget_usd = None;
+        assert_eq!(estimate_requests(&acc), 1);
+
+        acc.aws_monthly_budget_usd = Some(3000.0);
+        assert_eq!(estimate_requests(&acc), 2);
+
+        // Non-SERVICE tag category still adds +1 on top of overall + forecast
+        acc.aws_categories.push(AwsCategoryConfig {
+            id: "team".to_string(),
+            label: "Team".to_string(),
+            enabled: true,
+            filter: AwsCostFilter::Tag {
+                key: "Team".to_string(),
+                values: vec!["AI".to_string()],
+            },
+            group_by: None,
+        });
+        assert_eq!(estimate_requests(&acc), 3);
+    }
+
+    #[test]
+    fn snapshot_includes_projected_bucket_and_escalates_only_at_or_above_budget() {
+        let today = NaiveDate::from_ymd_opt(2026, 4, 13).unwrap();
+        let acc = AccountConfig {
+            aws_monthly_budget_usd: Some(3000.0),
+            ..account()
+        };
+        let overall = CostQueryResult {
+            amount: 1100.0,
+            unit: USD.to_string(),
+            estimated: true,
+            pages: 1,
+            groups: Vec::new(),
+        };
+
+        // Under budget ($2,600 / $3,000) -> Healthy
+        let under = snapshot_from_costs_at(
+            &acc,
+            "123456789012 (arn)",
+            overall.clone(),
+            ForecastResolution {
+                forecast: Some(AwsForecast {
+                    projected_total: 2600.0,
+                    unit: USD.to_string(),
+                    from_aws_api: true,
+                }),
+                billable_requests: 1,
+                fallback_note: None,
+            },
+            &[],
+            today,
+        );
+        assert_eq!(under.status, SnapshotStatus::Healthy);
+        assert_eq!(under.usage_buckets.len(), 2);
+        assert_eq!(under.usage_buckets[0].id, "aws-mtd");
+        assert_eq!(under.usage_buckets[1].id, "aws-projected");
+        assert_eq!(under.usage_buckets[1].label, "Projected month");
+        assert_eq!(under.usage_buckets[1].status, SnapshotStatus::Healthy);
+        assert_eq!(
+            under.usage_buckets[1].reset_at,
+            first_of_next_month_utc(today)
+        );
+        assert!(
+            under
+                .message
+                .as_deref()
+                .unwrap()
+                .contains("made 2 billable Cost Explorer requests")
+        );
+
+        // Over budget ($3,250 / $3,000) with failed AWS forecast -> Warning & still counts 2 requests!
+        let over = snapshot_from_costs_at(
+            &acc,
+            "123456789012 (arn)",
+            overall.clone(),
+            ForecastResolution {
+                forecast: Some(AwsForecast {
+                    projected_total: 3250.0,
+                    unit: USD.to_string(),
+                    from_aws_api: false,
+                }),
+                billable_requests: 1,
+                fallback_note: Some("AWS forecast unavailable — using linear estimate"),
+            },
+            &[],
+            today,
+        );
+        assert_eq!(over.status, SnapshotStatus::Warning);
+        assert_eq!(over.usage_buckets[0].status, SnapshotStatus::Healthy);
+        assert_eq!(over.usage_buckets[1].status, SnapshotStatus::Warning);
+        assert_eq!(over.usage_buckets[1].label, "Projected month (est.)");
+        assert_eq!(over.usage_buckets[1].remaining, Some(0.0));
+        assert!(
+            over.message
+                .as_deref()
+                .unwrap()
+                .contains("made 2 billable Cost Explorer requests")
+        );
+        assert!(
+            over.message
+                .as_deref()
+                .unwrap()
+                .contains("AWS forecast unavailable")
+        );
+
+        // Failed Day-1 forecast (forecast == None) still counts the attempted request.
+        let day1_failed = snapshot_from_costs_at(
+            &acc,
+            "123456789012 (arn)",
+            overall,
+            ForecastResolution {
+                forecast: None,
+                billable_requests: 1,
+                fallback_note: Some("AWS forecast unavailable — using linear estimate"),
+            },
+            &[],
+            NaiveDate::from_ymd_opt(2026, 4, 1).unwrap(),
+        );
+        assert_eq!(day1_failed.usage_buckets.len(), 1);
+        assert!(
+            day1_failed
+                .message
+                .as_deref()
+                .unwrap()
+                .contains("made 2 billable Cost Explorer requests")
+        );
+        assert!(
+            synthesize_projected_bucket(
+                f64::NAN,
+                USD,
+                Some(3000.0),
+                NaiveDate::from_ymd_opt(2026, 4, 30).unwrap()
+            )
+            .is_none()
         );
     }
 }

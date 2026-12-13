@@ -74,7 +74,9 @@ pub(crate) fn format_duration_ms(ms: f64) -> String {
 /// rather than cumulative spend (e.g. Nous subscription credits: `used = 0`,
 /// `remaining = Some(80)`, `limit = Some(100)`).
 pub(crate) fn is_remaining_usd_balance(bucket: &UsageBucketSnapshot) -> bool {
-    bucket.unit.eq_ignore_ascii_case("USD")
+    !bucket.id.eq_ignore_ascii_case("aws-projected")
+        && !bucket.id.eq_ignore_ascii_case("aws-mtd")
+        && bucket.unit.eq_ignore_ascii_case("USD")
         && bucket.used <= 0.0
         && bucket.remaining.is_some()
         && bucket.limit.is_some_and(|l| l > 0.0)
@@ -91,7 +93,10 @@ pub(crate) fn format_bucket_value(bucket: &UsageBucketSnapshot) -> String {
             }
         }
         "USD" => match (bucket.limit, bucket.remaining) {
-            (Some(limit), Some(remaining)) if limit > 0.0 && bucket.used <= 0.0 => {
+            (Some(limit), _) if limit > 0.0 && bucket.id.eq_ignore_ascii_case("aws-projected") => {
+                format!("{} / {} proj", format_usd(bucket.used), format_usd(limit))
+            }
+            (Some(limit), Some(remaining)) if limit > 0.0 && is_remaining_usd_balance(bucket) => {
                 format!("{} / {} left", format_usd(remaining), format_usd(limit))
             }
             (Some(limit), Some(_)) if limit > 0.0 => {
@@ -167,6 +172,8 @@ pub(crate) fn short_bucket_tag(bucket: &UsageBucketSnapshot) -> Option<&'static 
         Some("5h")
     } else if id.contains("weekly") || label.contains("weekly") || id.contains("7d") {
         Some("Wk")
+    } else if id.contains("projected") || label.contains("projected") {
+        Some("Proj")
     } else if id.contains("mtd") || label.contains("month-to-date") {
         Some("MTD")
     } else if id.contains("credit") || label.contains("credit") {
@@ -250,7 +257,11 @@ pub(crate) fn pick_primary_bucket<'a>(
     let candidates: Vec<&'a UsageBucketSnapshot> = buckets
         .iter()
         .copied()
-        .filter(|b| !b.id.eq_ignore_ascii_case("local-projected"))
+        .filter(|b| {
+            !(b.id.eq_ignore_ascii_case("local-projected")
+                || (b.id.eq_ignore_ascii_case("aws-projected")
+                    && b.status == SnapshotStatus::Healthy))
+        })
         .collect();
     let pool = if candidates.is_empty() {
         buckets
@@ -425,7 +436,9 @@ pub(crate) fn format_compact_bucket_value(bucket: &UsageBucketSnapshot) -> Strin
         {
             return format!("{} left", format_usd(rem));
         }
-        if let Some(limit) = bucket.limit {
+        if let Some(limit) = bucket.limit
+            && limit > 0.0
+        {
             return format!("{}/{}", format_usd(bucket.used), format_usd(limit));
         }
         if let Some(rem) = bucket.remaining {
@@ -514,6 +527,45 @@ mod tests {
         assert_eq!(format_bucket_value(&nous), "$80.00 / $100.00 left");
         assert_eq!(format_compact_bucket_value(&nous), "$80.00 left");
         assert!((bucket_bar_fraction(&nous).unwrap() - 0.20).abs() < 0.001);
+
+        let aws_proj = UsageBucketSnapshot {
+            id: "aws-projected".to_string(),
+            label: "Projected month".to_string(),
+            window: Some("month-end forecast".to_string()),
+            used: 3120.0,
+            limit: Some(3000.0),
+            remaining: Some(0.0),
+            unit: "USD".to_string(),
+            reset_at: None,
+            status: SnapshotStatus::Warning,
+        };
+        assert_eq!(format_bucket_value(&aws_proj), "$3,120 / $3,000 proj");
+        assert_eq!(short_bucket_tag(&aws_proj), Some("Proj"));
+
+        // Healthy projected bucket stays secondary to MTD; Warning projected bucket promotes.
+        let aws_mtd = UsageBucketSnapshot {
+            id: "aws-mtd".to_string(),
+            label: "AWS month-to-date".to_string(),
+            window: Some("month-to-date".to_string()),
+            used: 1100.0,
+            limit: Some(3000.0),
+            remaining: Some(1900.0),
+            unit: "USD".to_string(),
+            reset_at: None,
+            status: SnapshotStatus::Healthy,
+        };
+        let mut aws_proj_ok = aws_proj.clone();
+        aws_proj_ok.used = 2600.0;
+        aws_proj_ok.remaining = Some(400.0);
+        aws_proj_ok.status = SnapshotStatus::Healthy;
+        assert_eq!(
+            pick_primary_bucket(&[&aws_mtd, &aws_proj_ok]).unwrap().id,
+            "aws-mtd"
+        );
+        assert_eq!(
+            pick_primary_bucket(&[&aws_mtd, &aws_proj]).unwrap().id,
+            "aws-projected"
+        );
     }
 
     #[test]

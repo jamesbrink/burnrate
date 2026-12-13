@@ -356,29 +356,29 @@ fn manual_pending_snapshot(account: &AccountConfig) -> UsageSnapshot {
     }
 }
 
-/// Re-evaluate bucket & overall statuses against the user's configured
-/// warning/critical thresholds while preserving non-quota states (Error, Stale, ManualPending).
-pub(crate) fn apply_thresholds(
-    mut snapshot: UsageSnapshot,
+/// Re-evaluate per-bucket statuses against the user's configured warning/critical
+/// thresholds. Returns `true` if at least one bounded bucket was recomputed.
+pub(crate) fn apply_bucket_thresholds(
+    buckets: &mut [UsageBucketSnapshot],
     settings: &AppSettings,
-) -> UsageSnapshot {
-    if matches!(
-        snapshot.status,
-        SnapshotStatus::Error
-            | SnapshotStatus::Stale
-            | SnapshotStatus::ManualPending
-            | SnapshotStatus::NotConfigured
-    ) {
-        return snapshot;
-    }
+) -> bool {
     let warn_ratio = (settings.warning_threshold_pct / 100.0).clamp(0.01, 0.99);
     let crit_ratio = (settings.critical_threshold_pct / 100.0).clamp(0.0, warn_ratio);
 
     let mut any_recomputed = false;
-    for bucket in &mut snapshot.usage_buckets {
+    for bucket in buckets {
         // Never escalate Day-1 linear extrapolations (`local-projected`) into Warning/Critical.
         if bucket.id.eq_ignore_ascii_case("local-projected") {
             bucket.status = SnapshotStatus::Healthy;
+            continue;
+        }
+        // AWS month-end forecast stays Healthy while projected under budget and
+        // escalates to Warning once projected spend reaches or exceeds 100% of budget.
+        if bucket.id.eq_ignore_ascii_case("aws-projected") {
+            bucket.status = aws::projected_budget_status(bucket.used, bucket.limit);
+            if bucket.limit.is_some_and(|l| l > 0.0) {
+                any_recomputed = true;
+            }
             continue;
         }
         if let (Some(limit), Some(remaining)) = (bucket.limit, bucket.remaining)
@@ -395,6 +395,26 @@ pub(crate) fn apply_thresholds(
             any_recomputed = true;
         }
     }
+    any_recomputed
+}
+
+/// Re-evaluate bucket & overall statuses against the user's configured
+/// warning/critical thresholds while preserving non-quota states (Error, Stale, ManualPending).
+pub(crate) fn apply_thresholds(
+    mut snapshot: UsageSnapshot,
+    settings: &AppSettings,
+) -> UsageSnapshot {
+    if matches!(
+        snapshot.status,
+        SnapshotStatus::Error
+            | SnapshotStatus::Stale
+            | SnapshotStatus::ManualPending
+            | SnapshotStatus::NotConfigured
+    ) {
+        return snapshot;
+    }
+
+    let any_recomputed = apply_bucket_thresholds(&mut snapshot.usage_buckets, settings);
     if any_recomputed && !snapshot.usage_buckets.is_empty() {
         // Nous Portal intentionally remains Healthy when `subscription-credits` hits $0
         // as long as `total-credits` (which includes purchased top-up credits) is positive.
@@ -574,7 +594,7 @@ fn quota_from_bucket(bucket: &UsageBucketSnapshot) -> QuotaSnapshot {
     }
 }
 
-fn primary_quota(buckets: &[UsageBucketSnapshot]) -> Option<QuotaSnapshot> {
+pub(crate) fn primary_quota(buckets: &[UsageBucketSnapshot]) -> Option<QuotaSnapshot> {
     buckets.first().map(quota_from_bucket)
 }
 
@@ -1276,5 +1296,55 @@ mod tests {
         };
         let updated = apply_thresholds(snap, &settings);
         assert_eq!(updated.status, SnapshotStatus::Healthy);
+    }
+
+    #[test]
+    fn apply_thresholds_escalates_aws_projected_only_at_or_above_budget() {
+        let settings = AppSettings::default(); // warning_threshold_pct = 20% left (80% used)
+        let make_aws_snap = |projected: f64| UsageSnapshot {
+            account_id: "aws-1".to_string(),
+            provider: ProviderKind::Aws,
+            label: "Quantierra AWS".to_string(),
+            status: SnapshotStatus::Healthy,
+            email: None,
+            subscription: None,
+            usage_buckets: vec![
+                UsageBucketSnapshot {
+                    id: "aws-mtd".to_string(),
+                    label: "AWS month-to-date".to_string(),
+                    window: Some("month-to-date".to_string()),
+                    used: 1100.0,
+                    limit: Some(3000.0),
+                    remaining: Some(1900.0),
+                    unit: "USD".to_string(),
+                    reset_at: None,
+                    status: SnapshotStatus::Healthy,
+                },
+                UsageBucketSnapshot {
+                    id: "aws-projected".to_string(),
+                    label: "Projected month".to_string(),
+                    window: Some("month-end forecast".to_string()),
+                    used: projected,
+                    limit: Some(3000.0),
+                    remaining: Some((3000.0 - projected).max(0.0)),
+                    unit: "USD".to_string(),
+                    reset_at: None,
+                    status: SnapshotStatus::Healthy,
+                },
+            ],
+            quota: None,
+            message: None,
+            fetched_at: Utc::now(),
+        };
+
+        // 90% projected ($2,700 / $3,000) stays Healthy despite 80% global warning threshold.
+        let under = apply_thresholds(make_aws_snap(2700.0), &settings);
+        assert_eq!(under.status, SnapshotStatus::Healthy);
+        assert_eq!(under.usage_buckets[1].status, SnapshotStatus::Healthy);
+
+        // 102% projected ($3,060 / $3,000) escalates bucket & snapshot to Warning.
+        let over = apply_thresholds(make_aws_snap(3060.0), &settings);
+        assert_eq!(over.status, SnapshotStatus::Warning);
+        assert_eq!(over.usage_buckets[1].status, SnapshotStatus::Warning);
     }
 }
