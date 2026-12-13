@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.9](https://github.com/jamesbrink/burnrate/compare/v0.2.8...v0.2.9) - 2026-12-13
+
+### Added
+
+- *(aws)* add Cost Explorer month-end forecast and over-budget alerts ([#82](https://github.com/jamesbrink/burnrate/pull/82))
+
 ## [0.2.8](https://github.com/jamesbrink/burnrate/compare/v0.2.7...v0.2.8) - 2026-12-13
 
 ### Fixed
