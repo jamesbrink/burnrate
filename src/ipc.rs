@@ -46,6 +46,16 @@ const MAX_CONCURRENT_IPC_CLIENTS: usize = 16;
 const IPC_CONNECT_TIMEOUT: Duration = Duration::from_millis(200);
 #[cfg(unix)]
 const IPC_IO_TIMEOUT: Duration = Duration::from_secs(45);
+#[cfg(unix)]
+const IPC_UPDATE_TIMEOUT: Duration = Duration::from_secs(360);
+
+#[cfg(unix)]
+fn ipc_read_timeout(request: &AgentRequest) -> Duration {
+    match request {
+        AgentRequest::UpdateInstall(_) => IPC_UPDATE_TIMEOUT,
+        _ => IPC_IO_TIMEOUT,
+    }
+}
 
 #[cfg(unix)]
 #[derive(Debug, Serialize, Deserialize)]
@@ -254,16 +264,22 @@ async fn handle_connection(
         return Ok(());
     }
 
+    #[cfg(feature = "updater")]
+    let mut pending_relaunch = None;
     let reply = match serde_json::from_str::<AgentRequest>(line.trim()) {
-        Ok(request) => match agent_api::execute(&state, request, "live-gui").await {
-            Ok((value, maybe_dashboard)) => {
-                if let Some(dashboard) = maybe_dashboard {
+        Ok(request) => match agent_api::execute_with_effects(&state, request, "live-gui").await {
+            Ok(outcome) => {
+                if let Some(dashboard) = outcome.sync_dashboard {
                     let _ = event_tx.send(BackendEvent::ExternalStateSync(dashboard));
                     wake_ui();
                 }
+                #[cfg(feature = "updater")]
+                {
+                    pending_relaunch = outcome.relaunch;
+                }
                 IpcReply {
                     ok: true,
-                    result: Some(value),
+                    result: Some(outcome.value),
                     error: None,
                 }
             }
@@ -286,6 +302,14 @@ async fn handle_connection(
         .await
         .context("timed out writing IPC response")??;
     writer.flush().await?;
+
+    // Trigger GUI relaunch only AFTER flushing the JSON reply so the CLI client
+    // always receives its response cleanly before the old GUI process exits.
+    #[cfg(feature = "updater")]
+    if let Some(prepared) = pending_relaunch {
+        let _ = event_tx.send(BackendEvent::UpdateReadyToReload(prepared));
+        wake_ui();
+    }
     Ok(())
 }
 
@@ -312,8 +336,12 @@ pub(crate) async fn dispatch_request(request: AgentRequest) -> Result<Value> {
     }
 
     let state = AppState::open_direct()?;
-    let (value, _) = agent_api::execute(&state, request, "direct").await?;
-    Ok(value)
+    let outcome = agent_api::execute_with_effects(&state, request, "direct").await?;
+    #[cfg(feature = "updater")]
+    if let Some(prepared) = outcome.relaunch {
+        crate::updater::spawn_relauncher(&prepared, false)?;
+    }
+    Ok(outcome.value)
 }
 
 #[cfg(unix)]
@@ -363,7 +391,7 @@ pub(crate) async fn try_call_ipc_at(
 
     let mut line = String::new();
     let mut buf_reader = BufReader::new(reader.take(MAX_IPC_REPLY_BYTES));
-    tokio::time::timeout(IPC_IO_TIMEOUT, buf_reader.read_line(&mut line))
+    tokio::time::timeout(ipc_read_timeout(request), buf_reader.read_line(&mut line))
         .await
         .map_err(|_| IpcCallError::PostConnect(anyhow!("IPC response timed out")))?
         .map_err(|err| IpcCallError::PostConnect(anyhow!("IPC read failed: {err}")))?;

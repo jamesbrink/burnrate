@@ -15,6 +15,7 @@ use crate::{
         AccountUpdateParams, AccountsReorderParams, AgentRequest, AlertsParams, AlertsResponse,
         AwsBudgetResponse, AwsProfilesResponse, DetectResponse, RefreshParams, RefreshResponse,
         RemoveResponse, SettingsPatch, StatusParams, StatusResponse, TestNotificationResponse,
+        UpdateCheckParams, UpdateCheckResponse, UpdateInstallParams, UpdateInstallResponse,
         parse_aws_service_category_spec, parse_bucket_rule_spec, parse_bucket_rule_upsert_spec,
         parse_copilot_plan, parse_duration_secs, parse_provider_kind, parse_refresh_policy,
     },
@@ -46,7 +47,7 @@ pub(crate) fn maybe_run(args: &[String]) -> Option<i32> {
         "debug" => Some(debug::run(&args[2..])),
         "mcp" => Some(mcp::run_stdio(&args[2..])),
         "status" | "alerts" | "refresh" | "accounts" | "insights" | "aws-budget"
-        | "aws-profiles" | "settings" | "skill" | "cli-link" => {
+        | "aws-profiles" | "settings" | "update" | "skill" | "cli-link" => {
             let expanded = expand_long_equals(&args[2..]);
             Some(run_subcommand(first, &expanded))
         }
@@ -301,6 +302,7 @@ fn run_async_command(cmd: &str, args: &[String]) -> Result<()> {
             Ok(())
         }
         "settings" => run_settings_command(&runtime, args),
+        "update" => run_update_command(&runtime, args),
         other => bail!("unknown command `{other}`"),
     }
 }
@@ -916,6 +918,101 @@ fn run_settings_command(runtime: &tokio::runtime::Runtime, args: &[String]) -> R
     }
 }
 
+fn run_update_command(runtime: &tokio::runtime::Runtime, args: &[String]) -> Result<()> {
+    let sub = args.first().map(String::as_str).unwrap_or("check");
+    let rest = if args.is_empty() { &[] } else { &args[1..] };
+    if wants_help(rest) {
+        print_subcommand_help("update");
+        return Ok(());
+    }
+
+    match sub {
+        "check" | "status" => {
+            let mut json_out = false;
+            let mut channel = None;
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--json" => json_out = true,
+                    "--channel" => {
+                        let raw = next_arg(rest, &mut i, "--channel")?;
+                        channel = Some(parse_update_channel(raw)?);
+                    }
+                    other => bail!("unknown flag `{other}` for `burnrate update {sub}`"),
+                }
+                i += 1;
+            }
+            let val = runtime.block_on(ipc::dispatch_request(AgentRequest::UpdateCheck(
+                UpdateCheckParams { channel },
+            )))?;
+            if json_out {
+                print_json(&val);
+            } else {
+                let resp: UpdateCheckResponse = serde_json::from_value(val)?;
+                println!(
+                    "Burnrate v{} (channel: {}, via {})",
+                    resp.current_version,
+                    resp.channel.label(),
+                    resp.source
+                );
+                if let Some(target) = &resp.install_target {
+                    println!("Install target: {target}");
+                } else if let Some(reason) = &resp.unsupported_reason {
+                    println!("Self-update:    unavailable ({reason})");
+                }
+                if let Some(info) = &resp.update {
+                    println!("Update ready:   {} ({})", info.version, info.release_id);
+                    if resp.can_self_update {
+                        println!("Run `burnrate update install` to download, verify, and apply.");
+                    } else {
+                        println!("Release page:   {}", info.release_url);
+                    }
+                } else {
+                    println!("Status:         up to date");
+                }
+            }
+            Ok(())
+        }
+        "install" | "apply" => {
+            let mut json_out = false;
+            let mut channel = None;
+            let mut relaunch = true;
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--json" => json_out = true,
+                    "--no-relaunch" => relaunch = false,
+                    "--channel" => {
+                        let raw = next_arg(rest, &mut i, "--channel")?;
+                        channel = Some(parse_update_channel(raw)?);
+                    }
+                    other => bail!("unknown flag `{other}` for `burnrate update install`"),
+                }
+                i += 1;
+            }
+            let val = runtime.block_on(ipc::dispatch_request(AgentRequest::UpdateInstall(
+                UpdateInstallParams { channel, relaunch },
+            )))?;
+            if json_out {
+                print_json(&val);
+            } else {
+                let resp: UpdateInstallResponse = serde_json::from_value(val)?;
+                println!("{} (via {})", resp.message, resp.source);
+            }
+            Ok(())
+        }
+        other => bail!("unknown `update` subcommand `{other}`; expected check, status, or install"),
+    }
+}
+
+fn parse_update_channel(raw: &str) -> Result<UpdateChannel> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "stable" => Ok(UpdateChannel::Stable),
+        "nightly" => Ok(UpdateChannel::Nightly),
+        _ => bail!("invalid --channel `{raw}` (use stable or nightly)"),
+    }
+}
+
 fn run_skill_command(args: &[String]) -> Result<()> {
     let sub = args.first().map(String::as_str).unwrap_or("status");
     let rest = if args.is_empty() { &[] } else { &args[1..] };
@@ -1436,6 +1533,7 @@ fn print_root_help() {
         "  aws-profiles  List locally configured AWS CLI profiles (~/.aws/config & credentials)"
     );
     println!("  settings      Inspect or update Burnrate settings (get, set)");
+    println!("  update        Check for or install signed Burnrate updates (check, install)");
     println!(
         "  skill         Install, update, inspect, or remove the Burnrate Agent Skill (SKILL.md)"
     );
@@ -1529,6 +1627,11 @@ fn print_subcommand_help(cmd: &str) {
             println!(
                 "      [--update-channel stable|nightly] [--auto-check-updates on|off] [--auto-install-updates on|off] [--json]"
             );
+        }
+        "update" => {
+            println!("usage: burnrate update <check|status|install> [options]");
+            println!("  check [--channel stable|nightly] [--json]");
+            println!("  install [--channel stable|nightly] [--no-relaunch] [--json]");
         }
         "skill" => {
             println!("usage: burnrate skill <status|install|uninstall|print> [options]");
