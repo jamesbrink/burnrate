@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.10](https://github.com/jamesbrink/burnrate/compare/v0.2.9...v0.2.10) - 2026-12-14
+
+### Fixed
+
+- *(aws)* disable SDK retries on Cost Explorer client to enforce 1:1 request cap ([#84](https://github.com/jamesbrink/burnrate/pull/84))
+
 ## [0.2.9](https://github.com/jamesbrink/burnrate/compare/v0.2.8...v0.2.9) - 2026-12-13
 
 ### Added
