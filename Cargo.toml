@@ -1,6 +1,6 @@
 [package]
 name = "burnrate"
-version = "0.2.9"
+version = "0.2.10"
 edition = "2024"
 # Inherited from scriber / eframe; cargo turns this into a clear error on older toolchains.
 rust-version = "1.95"
