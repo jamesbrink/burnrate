@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 
 use anyhow::{Context, Result, anyhow};
-use aws_config::{BehaviorVersion, meta::region::RegionProviderChain};
+use aws_config::{BehaviorVersion, meta::region::RegionProviderChain, retry::RetryConfig};
 use aws_sdk_costexplorer::{
     Client as CostExplorerClient,
     operation::get_cost_and_usage::GetCostAndUsageOutput,
@@ -173,7 +173,7 @@ where
     let identity = caller_identity(&shared_config)
         .await
         .map_err(AwsFetchError::before_cost_explorer)?;
-    let client = CostExplorerClient::new(&shared_config);
+    let client = cost_explorer_client(&shared_config);
     // Pin a single UTC calendar date for both `GetCostAndUsage` (`[month_start, tomorrow)`)
     // and `GetCostForecast` (`[tomorrow, next_month_start)`) so a fetch spanning UTC midnight
     // never skips a day or double-counts across a month boundary.
@@ -664,6 +664,17 @@ async fn sdk_config(account: &AccountConfig) -> aws_types::SdkConfig {
         loader = loader.profile_name(profile);
     }
     loader.load().await
+}
+
+/// Builds a Cost Explorer client with automatic SDK retries disabled (`max_attempts = 1`)
+/// so every atomic `reserve_page()` slot maps 1-to-1 to at most one outbound HTTP attempt
+/// (even when `SdkConfig` defaults to 3 attempts or `AWS_MAX_ATTEMPTS` is set higher).
+/// Free STS / credential-provider calls on `shared_config` keep normal SDK retries.
+fn cost_explorer_client(shared_config: &aws_types::SdkConfig) -> CostExplorerClient {
+    let conf = aws_sdk_costexplorer::config::Builder::from(shared_config)
+        .retry_config(RetryConfig::disabled())
+        .build();
+    CostExplorerClient::from_conf(conf)
 }
 
 async fn caller_identity(config: &aws_types::SdkConfig) -> Result<String> {
@@ -1605,6 +1616,83 @@ mod tests {
                 NaiveDate::from_ymd_opt(2026, 4, 30).unwrap()
             )
             .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn cost_explorer_disables_automatic_retries_on_503_for_actuals_and_forecasts() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+
+        use aws_sdk_costexplorer::config::{Credentials, SharedCredentialsProvider};
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(503).set_body_string("Service Unavailable"))
+            .mount(&server)
+            .await;
+
+        // Shared config explicitly carries the SDK default 3-attempt retry policy (which STS
+        // and credential providers keep); `cost_explorer_client` must override it to 1 attempt.
+        let shared_config = aws_types::SdkConfig::builder()
+            .behavior_version(BehaviorVersion::latest())
+            .region(Region::new(DEFAULT_REGION))
+            .credentials_provider(SharedCredentialsProvider::new(Credentials::for_tests()))
+            .endpoint_url(server.uri())
+            .retry_config(RetryConfig::standard().with_max_attempts(3))
+            .build();
+        assert_eq!(shared_config.retry_config().unwrap().max_attempts(), 3);
+
+        let client = cost_explorer_client(&shared_config);
+        assert_eq!(client.config().retry_config().unwrap().max_attempts(), 1);
+
+        let reservations = AtomicU32::new(0);
+        let mut reserve_page = || -> Result<bool> {
+            reservations.fetch_add(1, Ordering::Relaxed);
+            Ok(true)
+        };
+        let mut requests_made = 0u32;
+        let mut cap_truncated = false;
+        let today = NaiveDate::from_ymd_opt(2026, 4, 15).unwrap();
+
+        // 1. `GetCostAndUsage` (actuals): 1 reservation -> strictly 1 HTTP attempt on 503.
+        let actual_period = current_month_period_for(today).unwrap();
+        let actual_err = query_cost(
+            &client,
+            actual_period,
+            None,
+            None,
+            &mut requests_made,
+            &mut reserve_page,
+            &mut cap_truncated,
+        )
+        .await;
+        assert!(actual_err.is_err());
+        assert!(!cap_truncated);
+        assert_eq!(reservations.load(Ordering::Relaxed), 1);
+        assert_eq!(requests_made, 1);
+        assert_eq!(
+            server.received_requests().await.unwrap().len(),
+            1,
+            "GetCostAndUsage must not retry on 503 beyond its single reserved slot"
+        );
+
+        // 2. `GetCostForecast` (forecasts): 1 reservation -> strictly 1 HTTP attempt on 503.
+        let forecast_period = remaining_month_forecast_period_for(today).unwrap().unwrap();
+        let outcome = query_remaining_month_forecast(
+            &client,
+            forecast_period,
+            &mut requests_made,
+            &mut reserve_page,
+        )
+        .await;
+        assert!(matches!(outcome, ForecastQueryOutcome::ApiUnavailable));
+        assert_eq!(reservations.load(Ordering::Relaxed), 2);
+        assert_eq!(requests_made, 2);
+        assert_eq!(
+            server.received_requests().await.unwrap().len(),
+            2,
+            "GetCostForecast must not retry on 503 beyond its single reserved slot"
         );
     }
 }
