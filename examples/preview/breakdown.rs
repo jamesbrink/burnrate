@@ -109,7 +109,13 @@ fn query(f: &ResolvedFilter, tab: usize) -> anyhow::Result<Content> {
                 ("Input tokens", tokens(t.input_tokens)),
                 ("Output tokens", tokens(t.output_tokens)),
                 ("Cache reads", tokens(t.cache_read_tokens)),
-                ("Cache writes", tokens(t.cache_creation_tokens)),
+                (
+                    "Cache writes",
+                    writes(
+                        t.cache_creation_tokens,
+                        f.providers.iter().map(String::as_str),
+                    ),
+                ),
                 (
                     "Cache hit rate",
                     hit.map_or_else(|| "—".into(), |v| format!("{v:.1}%")),
@@ -300,6 +306,22 @@ impl Details {
     }
 }
 
+pub(super) const WRITE_NOTE: &str = "Only recorded cache writes are counted. Some logs omit this counter. Uncached input does not tell us how many tokens were written.";
+
+// Scriber 0.18 does not retain field presence. Keep positive counters from
+// any source and avoid claiming that a zero rules out server-side caching.
+pub(super) fn writes<'a>(n: i64, sources: impl IntoIterator<Item = &'a str>) -> String {
+    if n > 0 {
+        return tokens(n);
+    }
+    let mut sources = sources.into_iter();
+    if sources.next() == Some("antigravity") && sources.all(|v| v == "antigravity") {
+        "Not reported".into()
+    } else {
+        "0 recorded".into()
+    }
+}
+
 pub(super) fn tokens(n: i64) -> String {
     for (scale, unit) in [(1_000_000_000, "B"), (1_000_000, "M"), (1_000, "K")] {
         if n >= scale {
@@ -321,6 +343,13 @@ fn activity(p: &Painter, r: Rect, values: &[(&str, String); 8]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn zero_cache_writes_do_not_imply_missing_reads() {
+        assert_eq!(writes(0, ["codex"]), "0 recorded");
+        assert_eq!(writes(0, ["antigravity"]), "Not reported");
+        assert_eq!(writes(18, ["antigravity"]), "18");
+        assert_eq!(writes(2500, ["codex", "claude"]), "2.50K");
+    }
     #[test]
     fn stale_results_are_discarded_before_the_next_request() {
         let (tx, rx) = std::sync::mpsc::channel();
@@ -390,7 +419,7 @@ fn ranked(db: &IndexStore, filter: &ResolvedFilter) -> anyhow::Result<Vec<Sessio
         .into_iter()
         .map(|s| Session {
             project: project_name(&s.project).to_string(),
-            provider: s.provider,
+            provider: s.provider.clone(),
             started: s
                 .first_timestamp_ms
                 .and_then(DateTime::from_timestamp_millis)
@@ -410,7 +439,7 @@ fn ranked(db: &IndexStore, filter: &ResolvedFilter) -> anyhow::Result<Vec<Sessio
                 tokens(s.input_tokens),
                 tokens(s.output_tokens),
                 tokens(s.cache_read_tokens),
-                tokens(s.cache_creation_tokens),
+                writes(s.cache_creation_tokens, [s.provider.as_str()]),
             ],
             cost: s.cost_usd,
         })

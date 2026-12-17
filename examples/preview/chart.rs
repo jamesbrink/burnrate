@@ -601,10 +601,28 @@ impl Preview {
                 label(p, cell.left() + 20., y, name, 13., palette().soft);
                 let text = if t.tokens == [0; 4] {
                     "—".into()
+                } else if i == 3 {
+                    breakdown::writes(
+                        n,
+                        history
+                            .providers
+                            .iter()
+                            .enumerate()
+                            .filter(|(idx, provider)| {
+                                self.source.is_none_or(|v| v == *idx)
+                                    && history.total(period, &provider.series).sessions > 0
+                            })
+                            .flat_map(|(_, provider)| provider.ids.iter().map(String::as_str)),
+                    )
                 } else {
                     breakdown::tokens(n)
                 };
-                let galley = p.layout_no_wrap(text, strong(18.), palette().text);
+                let size = if text.len() > 9 && cell.width() < 255. {
+                    14.
+                } else {
+                    18.
+                };
+                let galley = p.layout_no_wrap(text, strong(size), palette().text);
                 p.galley(
                     pos2(
                         cell.right() - 20. - galley.size().x,
@@ -615,7 +633,11 @@ impl Preview {
                 );
                 if t.tokens != [0; 4] {
                     ui.interact(cell, ui.make_persistent_id(("token", i)), Sense::hover())
-                        .on_hover_text(format!("{name} · {n}"));
+                        .on_hover_text(if i == 3 {
+                            format!("{} · {n} recorded\n{}", name, breakdown::WRITE_NOTE)
+                        } else {
+                            format!("{name} · {n}")
+                        });
                 }
             }
             let bottom = Rect::from_min_max(pos2(r.left(), strip.bottom() + 12.), r.max);

@@ -551,14 +551,26 @@ impl Browser {
                 );
             }
             label(p, x + 20., strip.top() + 19., name, 12., palette().soft);
-            bold(
-                p,
-                x + 20.,
-                strip.top() + 44.,
-                tokens(item.total.tokens[j]),
-                19.,
-                palette().text,
-            );
+            let n = item.total.tokens[j];
+            let value = if item.total.tokens == [0; 4] {
+                "—".into()
+            } else if j == 3 {
+                breakdown::writes(n, item.providers.iter().map(|(name, _)| name.as_str()))
+            } else {
+                tokens(n)
+            };
+            let cell = area(x, strip.top(), strip.width() / 4., strip.height());
+            ui.interact(
+                cell,
+                ui.make_persistent_id(("detail-token", j)),
+                Sense::hover(),
+            )
+            .on_hover_text(if j == 3 {
+                format!("{value}\n{}", breakdown::WRITE_NOTE)
+            } else {
+                format!("{name} · {n}")
+            });
+            bold(p, x + 20., strip.top() + 44., value, 19., palette().text);
         }
         let body = Rect::from_min_max(pos2(r.left(), strip.bottom() + 14.), r.max);
         box_fill(p, body, 15, palette().panel);
