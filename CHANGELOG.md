@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.11](https://github.com/jamesbrink/burnrate/compare/v0.2.10...v0.2.11) - 2026-12-17
+
+### Added
+
+- *(ui)* ship the redesigned dashboard, tray and unified settings ([#88](https://github.com/jamesbrink/burnrate/pull/88))
+- add native Burnrate design preview, Scriber cache coverage and redesigned website ([#86](https://github.com/jamesbrink/burnrate/pull/86))
+
 ## [0.2.10](https://github.com/jamesbrink/burnrate/compare/v0.2.9...v0.2.10) - 2026-12-14
 
 ### Fixed
