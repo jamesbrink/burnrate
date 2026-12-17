@@ -411,7 +411,12 @@ impl Preview {
                     self.dropdown.focused = true;
                 }
                 if focus == Some(false) && self.dropdown.focused {
-                    close = true;
+                    let on_icon = self
+                        .dropdown
+                        .handle
+                        .as_ref()
+                        .is_some_and(TrayHandle::pointer_over_icon);
+                    close |= !on_icon;
                 }
                 action = self.dropdown.contents(
                     ui,
@@ -431,5 +436,19 @@ impl Preview {
             self.handle_action(ctx, action);
         }
         ctx.request_repaint_after(Duration::from_secs(20));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn repeated_icon_clicks_alternate_between_open_and_closed() {
+        let ctx = Context::default();
+        let mut preview = Preview::default();
+        for expected in [true, false, true, false] {
+            preview.handle_action(&ctx, TrayAction::ToggleHud { anchor: None });
+            assert_eq!(preview.dropdown.open, expected);
+        }
     }
 }
