@@ -472,6 +472,7 @@ fn sessions(ui: &mut Ui, list: Rect, rows: &[Session], expanded: &mut Option<usi
             for (i, s) in rows.iter().enumerate() {
                 let (r, resp) =
                     ui.allocate_exact_size(vec2(ui.available_width(), 44.), Sense::click());
+                focus_row(ui, &resp);
                 let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
                 if resp.clicked() {
                     *expanded = (*expanded != Some(i)).then_some(i);

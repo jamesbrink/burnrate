@@ -538,6 +538,9 @@ impl Manage {
         if ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::F)) {
             input.request_focus();
         }
+        if !self.editing() && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+            self.search.clear();
+        }
         let card = Rect::from_min_max(pos2(r.left(), y + 32.), r.max);
         box_fill(&p, card, 14, c.panel);
         let x = |f: f32| card.left() + card.width() * f;
@@ -577,6 +580,7 @@ impl Manage {
                     count += 1;
                     let (r, resp) =
                         ui.allocate_exact_size(vec2(ui.available_width(), 62.), Sense::click());
+                    focus_row(ui, &resp);
                     if !ui.is_rect_visible(r) {
                         continue;
                     }

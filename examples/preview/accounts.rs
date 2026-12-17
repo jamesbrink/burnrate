@@ -211,6 +211,7 @@ pub(super) fn reason(e: &Entry) -> String {
 }
 fn row(ui: &mut Ui, e: &Entry, h: f32) -> (Rect, bool) {
     let (r, response) = ui.allocate_exact_size(vec2(ui.available_width(), h), Sense::click());
+    focus_row(ui, &response);
     response.widget_info(|| WidgetInfo::labeled(Role::Button, true, e.accessible_name()));
     let response = response.on_hover_cursor(CursorIcon::PointingHand);
     if response.hovered() || response.has_focus() {

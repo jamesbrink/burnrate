@@ -47,6 +47,7 @@ pub struct Brush {
     pub period: Period,
     drag: Option<Drag>,
     previous: Period,
+    cursor: Option<usize>,
 }
 impl Brush {
     pub fn cancel(&mut self) {
@@ -104,6 +105,73 @@ impl Brush {
             ui.make_persistent_id("rail"),
             Sense::click_and_drag(),
         );
+        plot.widget_info(|| {
+            WidgetInfo::labeled(
+                Role::Slider,
+                true,
+                "Inspect daily usage with left and right arrows",
+            )
+        });
+        rail.widget_info(|| {
+            WidgetInfo::labeled(
+                Role::Slider,
+                true,
+                format!("Date range, {}", h.caption(self.period)),
+            )
+        });
+        if !plot.has_focus() {
+            self.cursor = None;
+        }
+        for response in [&plot, &rail] {
+            if !response.has_focus() || self.drag.is_some() {
+                continue;
+            }
+            ui.memory_mut(|m| {
+                m.set_focus_lock_filter(
+                    response.id,
+                    EventFilter {
+                        horizontal_arrows: true,
+                        ..Default::default()
+                    },
+                )
+            });
+            ui.painter().rect_stroke(
+                response.rect,
+                5,
+                Stroke::new(1.5, palette().peach),
+                StrokeKind::Outside,
+            );
+            if let Some((delta, resize)) = ui.input_mut(|i| {
+                for (key, d) in [(Key::ArrowLeft, -1isize), (Key::ArrowRight, 1)] {
+                    if i.consume_key(Modifiers::SHIFT, key) {
+                        return Some((d, true));
+                    }
+                    if i.consume_key(Modifiers::NONE, key) {
+                        return Some((d, false));
+                    }
+                }
+                None
+            }) {
+                if response.id == plot.id {
+                    self.cursor = Some(
+                        self.cursor
+                            .unwrap_or(visible.end)
+                            .saturating_add_signed(delta)
+                            .clamp(visible.start, visible.end),
+                    );
+                } else {
+                    let selection = step_range(visible, full.end, delta, resize);
+                    if selection != visible {
+                        if !matches!(self.period, Period::Custom(..)) {
+                            self.previous = self.period;
+                        }
+                        self.period =
+                            Period::Custom(h.date(selection.start), h.date(selection.end));
+                    }
+                }
+                ui.ctx().request_repaint();
+            }
+        }
         let (left, right) = handles(nav, full, visible);
         let mode = |x: f32| {
             if x >= left && x <= right && visible != full {
@@ -166,7 +234,17 @@ impl Brush {
             }
             return None;
         }
-        plot.hover_pos()
+        if ui.input(|i| i.pointer.is_moving()) {
+            self.cursor = None;
+        }
+        self.cursor
+            .map(|day| {
+                pos2(
+                    x_at(graph, visible, day.clamp(visible.start, visible.end)),
+                    graph.center().y,
+                )
+            })
+            .or_else(|| plot.hover_pos())
     }
     pub fn shade(&self, p: &Painter, graph: Rect, visible: Span, color: Color32) {
         let Some(Drag {
@@ -245,6 +323,27 @@ impl Brush {
     }
 }
 
+fn step_range(span: Span, last: usize, delta: isize, resize: bool) -> Span {
+    if resize {
+        Span {
+            end: span
+                .end
+                .saturating_add_signed(delta)
+                .clamp(span.start, last),
+            ..span
+        }
+    } else {
+        let start = span
+            .start
+            .saturating_add_signed(delta)
+            .min(last + 1 - span.len());
+        Span {
+            start,
+            end: start + span.len() - 1,
+        }
+    }
+}
+
 pub fn day_at(r: Rect, span: Span, x: f32) -> usize {
     span.start
         + (((x - r.left()) / r.width()).clamp(0., 1.) * (span.len() - 1) as f32).round() as usize
@@ -311,6 +410,14 @@ mod tests {
         assert_eq!(brush.period, Period::Custom(h.date(8), h.date(12)));
         brush.restore();
         assert_eq!(brush.period, Period::Week);
+    }
+    #[test]
+    fn keyboard_pan_and_resize_stay_inside_history() {
+        let week = Span { start: 7, end: 13 };
+        assert_eq!(step_range(week, 13, 1, false), week);
+        assert_eq!(step_range(week, 13, -1, false), Span { start: 6, end: 12 });
+        assert_eq!(step_range(week, 13, -1, true), Span { start: 7, end: 12 });
+        assert_eq!(step_range(week, 13, -10, true), Span { start: 7, end: 7 });
     }
     #[test]
     fn pan_clamps_and_single_days_remain_grabbable() {

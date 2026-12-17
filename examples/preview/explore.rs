@@ -133,6 +133,7 @@ impl Line<'_> {
                 Sense::hover()
             },
         );
+        focus_row(ui, &resp);
         if !ui.is_rect_visible(r) {
             return false;
         }

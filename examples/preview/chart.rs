@@ -506,6 +506,7 @@ impl Preview {
                         vec2(ui.available_width(), (list.height() / 5.).clamp(43., 58.)),
                         Sense::click(),
                     );
+                    focus_row(ui, &resp);
                     let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
                     if resp.clicked() {
                         self.source = index;

@@ -6,6 +6,7 @@ mod chart;
 mod explore;
 mod explore_data;
 mod history;
+mod keyboard;
 mod manage;
 use history::{History, Period, Span};
 mod dropdown;
@@ -120,6 +121,7 @@ struct Preview {
     manage: manage::Manage,
     sort: Option<(usize, bool)>,
     page: usize,
+    help: bool,
     breakdown_tab: usize,
     details: breakdown::Details,
     filter: usize,
@@ -267,12 +269,29 @@ impl Preview {
         } else {
             "No snapshot".into()
         };
-        if r.width() >= 1010. {
-            right(p, r.right() - 76., y, stamp, 13., palette().soft);
+        if r.width() >= 1060. {
+            right(p, r.right() - 118., y, stamp, 13., palette().soft);
+        }
+        let help = click(
+            ui,
+            area(r.right() - 104., y - 17., 34., 34.),
+            "shortcut-guide",
+        );
+        help.widget_info(|| WidgetInfo::labeled(Role::Button, true, "Keyboard shortcuts"));
+        if help.hovered() {
+            p.rect_filled(help.rect, 9, palette().hover);
+        }
+        p.circle_stroke(help.rect.center(), 9., Stroke::new(1.4, palette().soft));
+        centered(p, help.rect.center(), "?", 14., palette().soft);
+        if help.on_hover_text("Keyboard shortcuts  ·  ⌘/").clicked() {
+            self.help = true;
         }
         let refresh = area(r.right() - 62., y - 17., 34., 34.);
         let resp = click(ui, refresh, "reload")
             .on_hover_text("Reload cached accounts and update local history with Scriber.");
+        resp.widget_info(|| {
+            WidgetInfo::labeled(Role::Button, true, "Reload cached accounts and history")
+        });
         box_fill(
             p,
             refresh,
@@ -297,7 +316,7 @@ impl eframe::App for Preview {
     fn logic(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
         self.tray_events(ctx);
         self.poll_changes(ctx);
-        if self.detail.is_none() && !self.manage.editing() {
+        if !self.help && self.detail.is_none() && !self.manage.editing() {
             let shortcut = ctx.input_mut(|i| {
                 if i.consume_key(Modifiers::COMMAND, Key::Comma) {
                     Some(4)
@@ -386,6 +405,7 @@ impl eframe::App for Preview {
             return;
         }
         ui.painter().rect_filled(r, 0, palette().bg);
+        self.shortcuts(ui);
         self.header(ui, area(0., 0., r.width(), 70.));
         let Some(data) = self.data.take() else {
             centered(
@@ -401,16 +421,6 @@ impl eframe::App for Preview {
             );
             return;
         };
-        if self.detail.is_none() && !self.manage.editing() {
-            for (i, key) in [Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5]
-                .iter()
-                .enumerate()
-            {
-                if ui.input_mut(|input| input.consume_key(Modifiers::COMMAND, *key)) {
-                    self.page = i;
-                }
-            }
-        }
         let w = r.width() - 56.;
         let top = 94.;
         match self.page {
@@ -457,6 +467,9 @@ impl eframe::App for Preview {
             self.details(ui, &data.status.accounts[i]);
         }
         self.manage.editor(ui, &data.status.accounts);
+        if self.help {
+            self.shortcut_guide(ui);
+        }
         self.data = Some(data);
         ctx.request_repaint_after(Duration::from_secs(30));
     }

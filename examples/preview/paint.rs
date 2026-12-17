@@ -121,13 +121,30 @@ pub fn right(p: &Painter, x: f32, y: f32, t: impl ToString, s: f32, c: Color32) 
 pub fn centered(p: &Painter, at: Pos2, t: impl ToString, s: f32, c: Color32) {
     p.text(at, Align2::CENTER_CENTER, t, FontId::proportional(s), c);
 }
+pub fn focus_row(ui: &Ui, resp: &Response) {
+    if resp.gained_focus() {
+        resp.scroll_to_me(None);
+    }
+    if resp.has_focus() {
+        ui.painter().rect_stroke(
+            resp.rect,
+            8,
+            Stroke::new(2., palette().peach),
+            StrokeKind::Outside,
+        );
+    }
+}
 pub fn click(ui: &Ui, r: Rect, id: impl std::hash::Hash + std::fmt::Debug) -> Response {
     let resp = ui
         .interact(r, ui.make_persistent_id(id), Sense::click())
         .on_hover_cursor(CursorIcon::PointingHand);
     if resp.has_focus() {
-        ui.painter()
-            .rect_stroke(r, 7, Stroke::new(1., palette().peach), StrokeKind::Inside);
+        ui.painter().rect_stroke(
+            r.expand(1.),
+            8,
+            Stroke::new(2., palette().peach),
+            StrokeKind::Outside,
+        );
     }
     resp
 }

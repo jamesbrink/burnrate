@@ -376,6 +376,7 @@ impl Dropdown {
                     ),
                     Sense::click(),
                 );
+                focus_row(ui, &resp);
                 let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
                 if resp.clicked() {
                     self.expanded = (self.expanded != Some(i)).then_some(i);
