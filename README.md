@@ -13,14 +13,44 @@
 </p>
 
 <p align="center">
-  Native <strong>pure-Rust egui</strong> desktop and system-tray usage monitor for 18 modern AI coding harnesses, direct APIs, and cloud billing — zero WebView, zero Node.js runtime — paired with local usage insights across macOS and Linux.
+  Track AI quotas, reset times, API credits and cloud spend from the menu bar on macOS or the system tray on Linux.
 </p>
 
 <p align="center">
-  <a href="https://jamesbrink.online/burnrate/">
-    <img src="website/public/og-card.png" alt="Burnrate menu-bar Quick HUD and multi-provider overview" width="760" />
-  </a>
+  <a href="https://github.com/jamesbrink/burnrate/releases/latest">Download Burnrate</a> ·
+  <a href="https://jamesbrink.online/burnrate/guide/installation">Installation</a> ·
+  <a href="https://jamesbrink.online/burnrate/">Documentation</a>
 </p>
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: light)" srcset="website/public/screens/overview-light.webp" />
+    <img src="website/public/screens/overview-dark.webp" alt="Burnrate overview with provider trends, quota warnings and account reset countdowns" width="1050" />
+  </picture>
+</p>
+
+**Design preview** · These screenshots show the new interface with sample data. The current release looks different. With an existing Burnrate configuration, run `./scripts/preview --show` from this branch to try it. Settings and account changes are shared with your installation.
+
+| Upcoming resets | Local insights |
+| --- | --- |
+| ![Upcoming quota resets by account and time](website/public/screens/resets-dark.webp) | ![Provider trends, project usage and token counts](website/public/screens/insights-light.webp) |
+
+<details>
+<summary>Explore the menu bar, account management and project details</summary>
+
+<p align="center">
+  <img src="website/public/screens/tray-dark.webp" width="340" alt="Burnrate menu bar dropdown with quota meters and credits" />
+</p>
+
+| Project breakdown | Model usage across projects |
+| --- | --- |
+| ![A project and its models](website/public/screens/project-light.webp) | ![A model and the projects using it](website/public/screens/model-dark.webp) |
+| **Accounts** | **Add account** |
+| ![Connection, refresh and account status](website/public/screens/accounts-dark.webp) | ![Provider picker grouped by account type](website/public/screens/picker-light.webp) |
+| **Account limits** | **Settings** |
+| ![Codex quota windows and banked resets](website/public/screens/quota-light.webp) | ![Appearance, startup and notifications](website/public/screens/settings-dark.webp) |
+
+</details>
 
 ## Supported Harnesses & Providers
 
