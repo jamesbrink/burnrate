@@ -1,11 +1,11 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed, ref, watch } from 'vue'
 import AppScreen from './AppScreen.vue'
 
 const screens = [
   ['overview', 'Overview', 'Compare your remaining quota with your recent usage. Warnings point to the accounts that need attention.'],
   ['resets', 'Resets', 'Plan around the next reset for each account. Codex also shows banked resets when the provider reports them.'],
-  ['insights', 'Insights', 'Drag across the chart to narrow the dates. Compare sessions, token counts and estimated API equivalents by provider.'],
+  ['insights', 'Insights', 'In Burnrate, drag across the chart to narrow the dates. Compare sessions, token counts and estimated API equivalents by provider.'],
   ['project', 'Projects', 'See which models and worktrees account for a project’s usage, including input, output and cached tokens.'],
   ['model', 'Models', 'Open a model to see where you used it. Keep the current project selected or compare across all projects.'],
   ['accounts', 'Accounts', 'Review connections, refresh schedules and warning details for personal and work accounts.'],
@@ -18,6 +18,20 @@ const index = ref(0)
 const current = computed(() => screens[index.value])
 const tabs = ref<HTMLButtonElement[]>([])
 const viewer = ref<HTMLDialogElement>()
+const imagePane = ref<HTMLElement>()
+function positionSlide() {
+  const pane = imagePane.value
+  if (!pane || !viewer.value?.open) return
+  const modal = current.value[0] === 'picker' || current.value[0] === 'quota'
+  pane.scrollLeft = modal ? (pane.scrollWidth - pane.clientWidth) / 2 : 0
+  pane.scrollTop = modal ? (pane.scrollHeight - pane.clientHeight) / 2 : 0
+}
+function enlarge() {
+  viewer.value?.showModal()
+  positionSlide()
+}
+watch(index, positionSlide, { flush: 'post' })
+
 function move(event: KeyboardEvent, focusTab = false) {
   if (event.altKey || event.metaKey || event.ctrlKey) return
   const last = screens.length - 1
@@ -45,7 +59,7 @@ function move(event: KeyboardEvent, focusTab = false) {
               :tabindex="i === index ? 0 : -1" aria-controls="tour-panel" :aria-selected="i === index" @click="index = i">{{ title }}</button>
     </div>
     <div id="tour-panel" role="tabpanel" :aria-labelledby="'tab-' + current[0]">
-      <button class="open-screen" :data-screen="current[0]" type="button" :aria-label="'Enlarge ' + current[1] + ' screenshot'" @click="viewer?.showModal()">
+      <button class="open-screen" :data-screen="current[0]" type="button" :aria-label="'Enlarge ' + current[1] + ' screenshot'" @click="enlarge">
         <AppScreen :name="current[0]" :alt="current[2]" />
         <svg class="enlarge" width="34" height="34" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">
           <path d="M4 10V4h6m4 0h6v6m0 4v6h-6m-4 0H4v-6" />
@@ -61,7 +75,7 @@ function move(event: KeyboardEvent, focusTab = false) {
         <button type="button" autofocus aria-label="Close screenshot" @click="viewer?.close()">×</button>
       </div>
       <p class="pan-hint">Swipe sideways to see the full dashboard</p>
-      <div class="full-image" :key="current[0]" tabindex="0" role="region" aria-label="Scroll screenshot" @keydown.stop><AppScreen :name="current[0]" :alt="current[2]" /></div>
+      <div ref="imagePane" :data-screen="current[0]" class="full-image" :key="current[0]" tabindex="0" role="region" aria-label="Scroll screenshot" @keydown.stop><AppScreen :name="current[0]" :alt="current[2]" /></div>
     </dialog>
   </section>
 </template>

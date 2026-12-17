@@ -141,6 +141,8 @@ body:has(.landing dialog[open]) { overflow: hidden; }
 @media (max-width: 1024px) {
   .pan-hint { display: block; padding: 0 10px 8px; color: var(--vp-c-text-2); font-size: 13px; text-align: center; }
   .full-image { max-height: calc(94dvh - 90px); }
+  .full-image[data-screen="quota"] img { min-width: min(206%, 960px); }
+  .full-image[data-screen="picker"] img { min-width: min(164%, 960px); }
 }
 
 /* Provider directory */
@@ -235,7 +237,7 @@ body:has(.landing dialog[open]) { overflow: hidden; }
   .open-screen[data-screen="insights"] img { width: 161%; top: -12%; }
   .open-screen:is([data-screen="picker"],[data-screen="quota"]) img { width: 188%; top: -26%; left: -44%; }
   .open-screen:is([data-screen="project"],[data-screen="model"]) img { top: -16%; }
-  .open-screen[data-screen="resets"] img { width: 180%; }
+  .open-screen[data-screen="resets"] img { width: 162%; top: -12%; }
   .vp-doc div[class*="language-"] { border-radius: 0; }
 }
 @media (max-width: 375px) {
