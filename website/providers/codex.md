@@ -1,8 +1,10 @@
 # Codex
 
-Burnrate reads Codex **Pro/Max plan** info and **rate-limit buckets**
-(5-hour and weekly windows, including Spark buckets where present) directly
-from the Codex app server over stdio — the same data the Codex UI shows.
+Burnrate reads your plan and available quota windows from the Codex app server. Each window has its own limit and reset time. Some accounts also report separate limits for Spark.
+
+In the **design preview**, open a Codex account to see any banked resets the provider reports. A missing count means Burnrate has no confirmed balance.
+
+<AppScreen name="quota" alt="Preview with sample Codex plan, quota windows and banked resets." />
 
 ## Requirements
 

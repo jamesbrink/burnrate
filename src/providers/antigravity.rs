@@ -94,13 +94,121 @@ pub(crate) fn detect() -> Option<AccountConfig> {
     ))
 }
 
-pub(crate) async fn fetch(account: &AccountConfig) -> Result<UsageSnapshot> {
+pub(crate) async fn fetch(account: &AccountConfig, manual: bool) -> Result<UsageSnapshot> {
     let binary = super::resolve_cli(&agy_binary_name());
     let (usage_out, status_email) = tokio::join!(run_agy_usage(&binary), read_agy_email(&binary),);
 
     let raw_json = usage_out?;
-    let email = status_email.or_else(|| account.email.clone());
-    parse_agy_usage_json(account, &raw_json, email)
+    let mut snapshot = parse_agy_usage_json(account, &raw_json, status_email.clone())?;
+    if manual && let Some(email) = status_email {
+        snapshot.subscription = status_plan(&binary, &email).await;
+    }
+    // Only a verified CLI identity can carry a cached subscription forward.
+    Ok(snapshot)
+}
+
+#[derive(Deserialize)]
+struct StatusLine {
+    plan_tier: String,
+    email: String,
+}
+fn parse_plan(bytes: &[u8], email: &str) -> Option<crate::models::SubscriptionSnapshot> {
+    use crate::models::{SubscriptionPlan, SubscriptionSnapshot};
+    let row: StatusLine = serde_json::from_slice(bytes).ok()?;
+    if email.is_empty() || !row.email.eq_ignore_ascii_case(email) {
+        return None;
+    }
+    let tier = row.plan_tier.trim();
+    let plan = match tier.to_ascii_lowercase().as_str() {
+        "free" | "google ai free" => SubscriptionPlan::Free,
+        "pro" | "google ai pro" => SubscriptionPlan::Pro,
+        "google ai ultra" | "ultra" | "google ai plus" | "plus" => SubscriptionPlan::Unknown,
+        "enterprise" | "google ai enterprise" => SubscriptionPlan::Enterprise,
+        _ => return None,
+    };
+    Some(SubscriptionSnapshot {
+        plan,
+        plan_label: tier.into(),
+        rate_limit_tier: None,
+        extra_usage_enabled: None,
+        banked_resets: None,
+        source: "agy-status-line".into(),
+    })
+}
+
+// agy usage omits the plan. On an explicit account refresh only, ask the
+// documented status-line hook for it. Settings live only for this invocation.
+// No prompt is sent. A private FIFO keeps the status payload off disk.
+#[cfg(unix)]
+async fn status_plan(binary: &PathBuf, email: &str) -> Option<crate::models::SubscriptionSnapshot> {
+    use std::{fs::File, os::fd::FromRawFd, ptr};
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+    let dir = tempfile::Builder::new()
+        .prefix("burnrate-tier-")
+        .tempdir()
+        .ok()?;
+    let fifo = dir.path().join("status");
+    let path = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).ok()?;
+    // SAFETY: path is NUL-terminated, inside a unique private directory.
+    if unsafe { libc::mkfifo(path.as_ptr(), 0o600) } != 0 {
+        return None;
+    }
+    let stream = tokio::net::unix::pipe::OpenOptions::new()
+        .open_receiver(&fifo)
+        .ok()?;
+    let _keep_open = tokio::net::unix::pipe::OpenOptions::new()
+        .open_sender(&fifo)
+        .ok()?;
+    // Agy only updates its status line on terminal input. Keep a private idle
+    // terminal open until it has resolved the login, without touching the user's.
+    let (mut master, mut slave) = (-1, -1);
+    // SAFETY: openpty initializes both descriptors on success. The optional
+    // name, terminal attributes, and window size parameters may all be null.
+    let (_master, slave) = unsafe {
+        if libc::openpty(
+            &mut master,
+            &mut slave,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            ptr::null_mut(),
+        ) != 0
+        {
+            return None;
+        }
+        libc::fcntl(master, libc::F_SETFD, libc::FD_CLOEXEC);
+        libc::fcntl(slave, libc::F_SETFD, libc::FD_CLOEXEC);
+        (File::from_raw_fd(master), File::from_raw_fd(slave))
+    };
+    let config = serde_json::json!({"statusLine":{"type":"command","command":r#"{ /bin/cat; printf '\n'; } > "$BURNRATE_AGY_STATUS""#}});
+    let mut cmd = Command::new(binary);
+    cmd.args(["--no-server", "--settings", &config.to_string()])
+        .current_dir(dir.path())
+        .env("PATH", super::augmented_path())
+        .env("BURNRATE_AGY_STATUS", &fifo)
+        .stdin(slave)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    super::strip_credential_env(&mut cmd);
+    let mut child = cmd.spawn().ok()?;
+    let mut lines = BufReader::new(stream.take(256 * 1024)).lines();
+    let plan = timeout(Duration::from_secs(6), async {
+        while let Some(line) = lines.next_line().await.ok()? {
+            if let Some(s) = parse_plan(line.as_bytes(), email) {
+                return Some(s);
+            }
+        }
+        None
+    })
+    .await
+    .ok()
+    .flatten();
+    let _ = child.kill().await;
+    plan
+}
+#[cfg(not(unix))]
+async fn status_plan(_: &PathBuf, _: &str) -> Option<crate::models::SubscriptionSnapshot> {
+    None
 }
 
 async fn run_agy_usage(binary: &PathBuf) -> Result<String> {
@@ -310,6 +418,23 @@ mod tests {
         assert_eq!(snap.usage_buckets[2].label, "Claude / GPT · Weekly");
     }
 
+    #[test]
+    fn status_line_requires_an_explicit_tier_and_same_login() {
+        let row = br#"{"plan_tier":"Google AI Ultra","email":"dev@example.com"}"#;
+        assert_eq!(
+            parse_plan(row, "DEV@example.com").unwrap().plan_label,
+            "Google AI Ultra"
+        );
+        assert!(parse_plan(row, "other@example.com").is_none());
+        assert!(parse_plan(br#"{"email":"dev@example.com"}"#, "dev@example.com").is_none());
+        assert!(
+            parse_plan(
+                br#"{"email":"dev@example.com","plan_tier":"unrecognized"}"#,
+                "dev@example.com"
+            )
+            .is_none()
+        );
+    }
     #[test]
     fn extracts_email_from_agy_login_status() {
         assert_eq!(

@@ -298,6 +298,7 @@ fn sample_accounts_and_snapshots() -> (Vec<AccountView>, Vec<UsageSnapshot>) {
             status: SnapshotStatus::Healthy,
             email: Some("brink.james@gmail.com".to_string()),
             subscription: Some(SubscriptionSnapshot {
+                banked_resets: None,
                 plan: SubscriptionPlan::Pro,
                 plan_label: "Pro".to_string(),
                 rate_limit_tier: None,
@@ -372,6 +373,7 @@ fn sample_accounts_and_snapshots() -> (Vec<AccountView>, Vec<UsageSnapshot>) {
             status: SnapshotStatus::Healthy,
             email: Some("dev.urandom.io@gmail.com".to_string()),
             subscription: Some(SubscriptionSnapshot {
+                banked_resets: None,
                 plan: SubscriptionPlan::Max,
                 plan_label: "Ultra".to_string(),
                 rate_limit_tier: None,
@@ -1519,6 +1521,7 @@ fn long_account_labels_and_emails_never_overlap_or_overflow() {
         status: SnapshotStatus::Error,
         email: Some(long_email.to_string()),
         subscription: Some(SubscriptionSnapshot {
+            banked_resets: None,
             plan: SubscriptionPlan::Enterprise,
             plan_label: "Enterprise Max 20x".to_string(),
             rate_limit_tier: None,

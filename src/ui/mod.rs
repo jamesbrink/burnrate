@@ -1540,7 +1540,13 @@ impl BurnrateApp {
 
         if hud_focused == Some(true) {
             self.hud_had_focus = true;
-        } else if self.hud_had_focus && hud_focused == Some(false) {
+        } else if self.hud_had_focus
+            && hud_focused == Some(false)
+            && !self
+                .tray_handle
+                .as_ref()
+                .is_some_and(TrayHandle::pointer_over_icon)
+        {
             dismissed_via_esc = true;
         }
 

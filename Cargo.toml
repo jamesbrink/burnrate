@@ -48,7 +48,7 @@ base64 = "0.22"
 chrono = { version = "0.4", features = ["serde"] }
 # scriber pins rusqlite 0.39 internally; the rusqlite pin below must move in
 # lockstep with scriber's, or cargo fails on the libsqlite3-sys links conflict.
-scriber = "0.18.1"
+scriber = "0.18.2"
 dirs = "6"
 eframe = { version = "0.38", default-features = false, features = [
   "accesskit",
@@ -67,6 +67,8 @@ keyring = { version = "3", features = [
   "windows-native",
   "sync-secret-service",
 ] }
+libc = "0.2"
+tempfile = "3"
 muda = { version = "0.22", default-features = false }
 open = "5"
 reqwest = { version = "0.12", default-features = false, features = [
@@ -123,5 +125,4 @@ objc2-foundation = { version = "0.3", features = [
 ] }
 
 [dev-dependencies]
-tempfile = "3"
 wiremock = "0.6"

@@ -13,68 +13,95 @@
 </p>
 
 <p align="center">
-  Native <strong>pure-Rust egui</strong> desktop and system-tray usage monitor for 18 modern AI coding harnesses, direct APIs, and cloud billing — zero WebView, zero Node.js runtime — paired with local usage insights across macOS and Linux.
+  Track AI quotas, reset times, API credits and cloud spend from the menu bar on macOS or the system tray on Linux.
 </p>
 
 <p align="center">
-  <a href="https://jamesbrink.online/burnrate/">
-    <img src="website/public/og-card.png" alt="Burnrate menu-bar Quick HUD and multi-provider overview" width="760" />
-  </a>
+  <a href="https://github.com/jamesbrink/burnrate/releases/latest">Download Burnrate</a> ·
+  <a href="https://jamesbrink.online/burnrate/guide/installation">Installation</a> ·
+  <a href="https://jamesbrink.online/burnrate/">Documentation</a>
 </p>
 
-## Supported Harnesses & Providers
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: light)" srcset="website/public/screens/release-light.webp" />
+    <img src="website/public/screens/release-dark.webp" alt="Released Burnrate dashboard with sample quota cards, credit balances and reset countdowns" width="1050" />
+  </picture>
+</p>
 
-### Coding Harnesses (Auto-Discovered on macOS & Linux)
-- **Claude Code** — OAuth subscription quotas (5-hour, weekly, model-specific), multi-account isolated CLI sign-in, managed-account OAuth token rotation, **long-lived `claude setup-token` (`sk-ant-oat01-...`)**, and `CLAUDE_CODE_OAUTH_TOKEN`.
-- **OpenAI Codex** — app-server JSON rate limits, JWT email extraction, multi-account browser sign-in, **device token auth (`codex login --device-auth`)**, and manual access tokens.
-- **Google Antigravity (`agy`)** — auto-discovered from `agy` CLI & `~/.gemini/antigravity*`; live Gemini & 3P (Claude/GPT) weekly and 5-hour quota buckets via `agy usage --json` + `agy login --status`.
-- **GitHub Copilot** — monthly premium requests against plan allowances via GitHub enhanced-billing PAT or local Copilot CLI session estimate.
-- **Nous Portal (Hermes)** — read-only total, subscription, and purchased credit balances from Hermes shared/profile credentials.
+**Design preview** · The [current release](https://github.com/jamesbrink/burnrate/releases/latest) is shown above. Explore the new interface below. All screenshots use sample data. [Try the preview from source](#development).
 
-### Cloud & Direct API Providers
-- **AWS Cost Explorer** — SDK credential chain / named profiles discovered locally from `~/.aws/config` & `~/.aws/credentials`, month-to-date USD spend, zero-extra-request `SERVICE`-derived categories, optional monthly budget, **Daily (24h) default** (or Manual-only / custom schedule), **persistent SQLite snapshot cache across restarts**, and a **hard monthly Cost Explorer API request cap** (default 60 req/mo = `$0.60` max).
-- **OpenRouter** — prepaid credit balance (`OPENROUTER_API_KEY` auto-discovery or OS keyring).
-- **Runpod** — GraphQL balance, hourly burn runway, active pods/endpoints, and 24h billing breakdown (`RUNPOD_API_KEY` or OS keyring).
-- **DeepSeek** — prepaid granted + topped-up balance via `/user/balance` (`DEEPSEEK_API_KEY` or OS keyring).
-- **Anthropic API** — organization MTD USD cost via Admin API `/v1/organizations/cost_report` + optional monthly budget (`ANTHROPIC_ADMIN_KEY` or OS keyring).
-- **OpenAI API** — organization MTD USD cost via Admin API `/v1/organization/costs` + optional monthly budget (`OPENAI_ADMIN_KEY` or OS keyring).
+| Upcoming resets | Local insights |
+| --- | --- |
+| ![Upcoming quota resets by account and time](website/public/screens/resets-dark.webp) | ![Provider trends, project usage and token counts](website/public/screens/insights-light.webp) |
 
-### Local Agent Harnesses (Powered by `scriber 0.18`)
-- Auto-discovered from standard macOS & Linux paths and tracked in both **Dashboard** (with optional monthly USD budgets) and **Local Insights**:
-  - **Gemini CLI**, **Pi**, **OMP (Oh My Pi)**, **OpenCode**, **Cline**, **Roo Code**, and **OpenClaw** — plus local session insights for **Claude Code**, **Codex**, **Antigravity**, **Copilot (CLI & VS Code)**, and **9 additional Tier-A harnesses** (**Cursor**, **Goose**, **Zed**, **Kilo Code**, **Factory Droid**, **Kiro**, **Mistral Vibe**, **Crush**, and **OpenHands**) via `~/.scriber/index.db` (21 local harnesses total, with canonical git worktree rollups, prompt-cache hit rates, median `p50` turn duration, and cross-harness tool capabilities).
+<details>
+<summary>Explore the overview, menu bar, account management and project details</summary>
 
-## Features
+![Preview overview with provider trends and quota warnings](website/public/screens/overview-dark.webp)
 
-- **Pure Rust + egui (`eframe` + `wgpu`)**: fast startup, native OS typography (SF Pro on macOS), WCAG-verified Obsidian Ember Dark & Clean Slate Light themes, real brand icons for all 18 providers, unified usage-consumed quota meters, and interactive 14-day bar charts.
-- **Menu Bar Live Readout + Transparent Quick HUD + Full Dashboard**: configurable menu-bar indicator (`Icon Only`, `Status Badge`, or `Worst Quota %`); left-click toggles a crisp non-activating HUD popover; clicking any account opens its dedicated **Account Detail & Insights** page; drag-and-drop reordering in both Dashboard and Accounts; optional **Hide Dock icon** (menu-bar only) and **Open at Login**.
-- **Desktop Threshold & Error Notifications**: global master switch plus per-account, per-quota sliders (`5-hour`, `Weekly`, `Credits`, `Monthly Budget`, etc.) and session-expired alerts with reset-window deduplication. Uses native macOS `UNUserNotificationCenter` (Burnrate app icon + click-to-open exact account) and Linux `notify-send --icon`.
-- **Cost-Safe AWS Controls**: Manual-only default, custom per-account schedule picker (`30m`..`7d`) with **live monthly API cost estimator**, persistent SQLite snapshot cache across restarts, and a **hard per-page monthly Cost Explorer request cap** (default 60 req/mo = `$0.60` max).
-- **Zero-Config Auto-Discovery**: automatically discovers installed harnesses and environment API keys across macOS and Linux (`~/.claude`, `~/.codex`, `~/.gemini`, `~/.copilot`, `~/.hermes`, `~/.pi`, `~/.omp`, `~/.local/share/opencode`, `$XDG_CONFIG_HOME`, etc.), with first-run Dashboard launch.
-- **OS Keyring Secret Storage**: stores API keys and manual tokens in the OS keyring by default, with an explicit plaintext fallback.
-- **Keyboard Shortcuts**: `⌘/Ctrl+1–4` switch views, `⌘/Ctrl+N` Add Account, `⌘/Ctrl+F` search Dashboard, `⌘/Ctrl+R` refresh, `⌘/Ctrl+,` Settings, `⌘/Ctrl+W`/`Q` hide to menu bar.
-- **Optional GitHub Releases Update Checker**: checks Stable or Nightly releases with inline changelog preview; disable background checks via **Settings → Automatically check for updates on launch** or `BURNRATE_NO_UPDATE_CHECK=1`, or compile out the updater completely with `cargo install burnrate --no-default-features`.
-- **Optional Agent Integration, JSON CLI & MCP**: 1-click `agentskills.io` `SKILL.md` installer in **Settings → Agent Integration** (or `burnrate skill install`) for Claude Code, Codex, Gemini CLI, Antigravity, Cursor, OpenCode, Pi, OMP, and Copilot; full JSON-first CLI (`burnrate status|alerts|refresh|accounts|insights|aws-budget|settings`) with live Unix-socket IPC sync to the running desktop app; `~/.local/bin/burnrate` CLI symlink helper; and an optional `burnrate mcp` stdio server for Claude Desktop or sandboxed agents.
-- **Headless Diagnostics CLI**: `burnrate debug <env|detect|load|snapshot|insights|aws-budget|update-status>`.
+<p align="center">
+  <img src="website/public/screens/tray-dark.webp" width="340" alt="Burnrate menu bar dropdown with quota meters and credits" />
+</p>
 
-## Install & Run
+| Project breakdown | Model usage across projects |
+| --- | --- |
+| ![A project and its models](website/public/screens/project-light.webp) | ![A model and the projects using it](website/public/screens/model-dark.webp) |
+| **Accounts** | **Add account** |
+| ![Connection, refresh and account status](website/public/screens/accounts-dark.webp) | ![Provider picker grouped by account type](website/public/screens/picker-light.webp) |
+| **Account limits** | **Settings** |
+| ![Codex quota windows and banked resets](website/public/screens/quota-light.webp) | ![Appearance, startup and notifications](website/public/screens/settings-dark.webp) |
+
+</details>
+
+## Get started
+
+[Download a native build](https://github.com/jamesbrink/burnrate/releases/latest) or run `cargo install burnrate`. For Nix and platform details, see [Installation](https://jamesbrink.online/burnrate/guide/installation).
+
+1. Launch Burnrate. It looks for supported tools and accounts on your machine.
+2. Click the flame to check quotas, reset times and balances. Click again to close the menu.
+3. Open **Accounts** to add a login or API key. Use **Settings** to choose a theme, change refresh schedules and set alerts.
+
+Use `⌘N` to add an account and `⌘,` for Settings. Use Ctrl on Linux. In the preview, press **F1** for all shortcuts.
+
+## What Burnrate tracks
+
+| Source | Providers |
+| --- | --- |
+| Quotas and plan credits | Claude Code, Codex, Antigravity, GitHub Copilot, Nous Portal |
+| Cloud and APIs | AWS Cost Explorer, OpenRouter, Runpod, DeepSeek, Anthropic API, OpenAI API |
+| Local tools | Gemini CLI, Pi, OMP, OpenCode, Cline, Roo Code, OpenClaw |
+
+[Local insights](https://jamesbrink.online/burnrate/guide/local-insights) use [Scriber](https://github.com/utensils/scriber) to group sessions from 21 sources by provider, project and model. Token costs are **estimated API equivalents**. Check the provider for actual subscription charges. Accounts with the same provider share one local history.
+
+**AWS Cost Explorer** refreshes daily by default. Global refresh skips billable requests. Burnrate caches results across restarts and counts each page toward a [monthly request cap](https://jamesbrink.online/burnrate/providers/aws) of 60 by default.
+
+**Credentials** go into the OS keyring by default. Plaintext storage requires an explicit choice. See [Configuration](https://jamesbrink.online/burnrate/guide/configuration).
+
+## CLI and agents
+
+Read cached usage without polling providers, check alerts or list accounts.
 
 ```sh
-cargo install burnrate
+burnrate status --cached --json
+burnrate alerts --cached --json
+burnrate accounts list --json
 ```
 
-Or run from source:
+The [agent integration guide](https://jamesbrink.online/burnrate/guide/agent-integration) covers CLI setup, `burnrate skill install` and the optional `burnrate mcp` server.
+
+## Development
+
+The desktop app uses Rust 1.95+ and egui. Use `nix develop` for the optional development shell.
 
 ```sh
-./scripts/dev          # build & launch debug dev app + system tray
-./scripts/run-release  # build signed Burnrate.app (macOS) / release binary & launch
-./scripts/check        # cargo fmt --check + clippy -D warnings
-./scripts/test         # cargo test (153 unit + WCAG contrast + headless egui layout tests)
-./scripts/build-app    # cargo build --release (+ signed Burnrate.app on macOS)
-./scripts/package-dmg  # macOS .app + .dmg bundle
+./scripts/dev                         # Build and launch the desktop app
+./scripts/check                       # Check formatting and run Clippy
+cargo test --locked --all-targets     # Include the design preview
 ```
 
-A Nix devshell is also provided (`nix develop` or `nix build .#burnrate`).
+**Try the preview** with `./scripts/preview --show` after running the desktop app once. The preview opens separately and reads cached usage. Edits to accounts and settings affect your installation.
 
-## License
+**Run the website** with `cd website && npm ci && npm run dev`. The [repository guide](AGENTS.md) covers the source layout, tests and packaging.
 
-[MIT](LICENSE)
+[MIT License](LICENSE)

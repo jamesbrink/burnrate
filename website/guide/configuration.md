@@ -1,5 +1,9 @@
 # Configuration
 
+Open **Settings** with `⌘,` on macOS or `Ctrl+,` on Linux. Choose your theme, startup behavior and notification preferences.
+
+<AppScreen name="settings" alt="Design preview with sample data showing theme, startup and notification controls." />
+
 ## Where settings live
 
 By default, only non-secret account configuration is stored on disk, in a SQLite

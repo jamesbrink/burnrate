@@ -1,14 +1,16 @@
-# Getting Started
+# Getting started
 
 ## First launch
 
-On your very first launch, Burnrate opens the **Dashboard** automatically and auto-discovers installed harnesses and credentials across macOS and Linux (`~/.claude`, `~/.codex`, `~/.gemini`, `~/.copilot`, `~/.hermes`, `~/.pi`, `~/.omp`, `~/.local/share/opencode`, and API key environment variables). On subsequent launches it starts silently in the menu bar / system tray (configurable in **Settings**).
+Burnrate opens the dashboard and looks for supported tools and credentials on your machine. On later launches, look for the flame in your menu bar or system tray. Click it to check your limits, then click it again to dismiss the menu. You can change startup behavior in **Settings**.
 
-Left-click the tray icon for the compact **Quick HUD** popover; click any account card (or **Details** in the HUD) to open its full **Account Detail & Insights** page.
+<AppScreen name="tray" alt="Design preview of the menu with sample accounts, alerts and reset times." />
 
 ## Adding accounts
 
-Open **Accounts** (`⌘3` / `Ctrl+3`) and click **+ Add Account** (`⌘N` / `Ctrl+N`), or run **Detect Local**:
+Open **Accounts** and choose **Add account** or **Detect local**. Press `⌘N` on macOS or `Ctrl+N` on Linux to add an account directly.
+
+<AppScreen name="picker" alt="Design preview of the provider picker with sample accounts." />
 
 - **Sign in with browser** (Claude Code, Codex) — launches the official CLI in an isolated per-account config directory and reads back your email and live quota windows.
 - **Antigravity (`agy login`)** — monitors your active `agy` CLI login directly (no separate isolated directory) and refreshes via `agy login` when needed.
@@ -27,15 +29,17 @@ Extra Claude Code and Codex accounts are isolated in their own CLI config dirs u
 - **Re-auth** (on errored cards, Account Detail, HUD drawers, or Accounts rows) refreshes that account's sign-in in place.
 - **Edit** opens a native dialog window where you can configure refresh schedule, monthly budget, per-quota notification sliders, or **Remove Account** / **Sign Out & Remove**.
 
-## Reordering & keyboard shortcuts
+## Keyboard shortcuts
 
-Drag account cards by their grip handle in **Dashboard** or **Accounts** to reorder them — the order persists across Dashboard, Accounts, and the Quick HUD.
+Use Command on macOS and Ctrl on Linux. In the release, drag the grip on a dashboard card or account row to change the order across views.
 
-| Shortcut | Action |
-| --- | --- |
-| `⌘/Ctrl+1` – `4` | Switch between Dashboard, Local Insights, Accounts, Settings |
-| `⌘/Ctrl+N` | Open Add Account dialog |
-| `⌘/Ctrl+F` | Focus Dashboard search |
-| `⌘/Ctrl+R` | Refresh free providers (or Local Insights when on Insights tab) |
-| `⌘/Ctrl+,` | Open Settings |
-| `⌘/Ctrl+W` / `Q` | Hide Dashboard to menu bar / system tray |
+| Keys on macOS | Release | Design preview |
+| --- | --- | --- |
+| `⌘1` – `⌘4` | Dashboard, Insights, Accounts, Settings | Overview, Resets, Insights, Accounts |
+| `⌘,` | Settings | Settings (also `⌘5`) |
+| `⌘N` | Add account | Add account |
+| `⌘F` | Search the dashboard | Find accounts |
+| `⌘R` | Refresh providers or local insights | Reload the snapshot and local history |
+| `⌘W` or `⌘Q` | Hide the dashboard | Hide the dashboard |
+
+In the preview, press **F1** for the full shortcut list. Use **Tab** to move between controls, the arrow keys to navigate lists and **Esc** to step back in Insights.

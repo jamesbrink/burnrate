@@ -13,12 +13,12 @@ use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, 
 
 use crate::models::{MenuBarDisplay, SnapshotStatus, TraySummary, UsageSnapshot};
 
-const MENU_TOGGLE_HUD: &str = "toggle-hud";
-const MENU_OPEN_DASHBOARD: &str = "open-dashboard";
-const MENU_REFRESH: &str = "refresh";
+pub(crate) const MENU_TOGGLE_HUD: &str = "toggle-hud";
+pub(crate) const MENU_OPEN_DASHBOARD: &str = "open-dashboard";
+pub(crate) const MENU_REFRESH: &str = "refresh";
 #[cfg(feature = "updater")]
 const MENU_CHECK_UPDATES: &str = "check-updates";
-const MENU_QUIT: &str = "quit";
+pub(crate) const MENU_QUIT: &str = "quit";
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct TrayClickAnchor {
@@ -80,6 +80,14 @@ impl TrayHandle {
         menu.append(&separator)?;
         menu.append(&quit)?;
 
+        Self::install_with_menu(action_tx, wake_ui, menu)
+    }
+
+    pub(crate) fn install_with_menu(
+        action_tx: Sender<TrayAction>,
+        wake_ui: impl Fn() + Send + Sync + 'static,
+        menu: Menu,
+    ) -> Result<Self> {
         let icon = load_tray_icon()?;
         let builder = TrayIconBuilder::new()
             .with_tooltip("Burnrate")
@@ -157,7 +165,8 @@ impl TrayHandle {
             .ok();
 
         #[cfg(target_os = "macos")]
-        let outside_click_monitor = install_macos_outside_click_monitor(action_tx, wake);
+        let outside_click_monitor =
+            install_macos_outside_click_monitor(action_tx, wake, tray.ns_status_item());
 
         Ok(Self {
             tray,
@@ -169,6 +178,17 @@ impl TrayHandle {
     pub(crate) fn update_summary(&self, summary: &TraySummary) {
         let _ = self.tray.set_tooltip(Some(summary.label.as_str()));
         self.tray.set_title(summary.menubar_title.as_deref());
+    }
+
+    pub(crate) fn pointer_over_icon(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        {
+            pointer_over_status_item(self.tray.ns_status_item().as_deref())
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            false
+        }
     }
 
     pub(crate) fn anchor(&self) -> Option<TrayClickAnchor> {
@@ -479,6 +499,11 @@ pub(crate) fn configure_macos_cmd_q_hides_to_tray() -> bool {
 /// main window, macOS renders its titlebar completely transparent.
 #[cfg(target_os = "macos")]
 pub(crate) fn configure_macos_main_window_opaque() -> bool {
+    configure_macos_window_opaque("Burnrate")
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn configure_macos_window_opaque(title: &str) -> bool {
     use objc2::MainThreadMarker;
     use objc2_app_kit::{NSApplication, NSColor, NSWindowTitleVisibility};
     use objc2_foundation::NSString;
@@ -487,7 +512,7 @@ pub(crate) fn configure_macos_main_window_opaque() -> bool {
         return false;
     };
     let app = NSApplication::sharedApplication(mtm);
-    let target_title = NSString::from_str("Burnrate");
+    let target_title = NSString::from_str(title);
     for window in app.windows().iter() {
         if window.title().isEqualToString(&target_title) {
             window.setOpaque(true);
@@ -507,6 +532,24 @@ pub(crate) fn configure_macos_main_window_opaque() -> bool {
     true
 }
 
+// AppKit may report a menu-bar press as an outside click before tray-icon
+// delivers the release. Let the release perform the one and only toggle.
+#[cfg(target_os = "macos")]
+fn pointer_over_status_item(item: Option<&objc2_app_kit::NSStatusItem>) -> bool {
+    let Some(mtm) = objc2::MainThreadMarker::new() else {
+        return false;
+    };
+    let Some(window) = item.and_then(|i| i.button(mtm)).and_then(|b| b.window()) else {
+        return false;
+    };
+    let frame = window.frame();
+    let point = objc2_app_kit::NSEvent::mouseLocation();
+    point.x >= frame.origin.x
+        && point.x < frame.origin.x + frame.size.width
+        && point.y >= frame.origin.y
+        && point.y < frame.origin.y + frame.size.height
+}
+
 /// Installs a permission-free AppKit global mouse-down monitor that fires ONLY
 /// for clicks in OTHER apps, dismissing the non-activating Burnrate HUD without
 /// ever stealing focus from the user's active window.
@@ -514,6 +557,7 @@ pub(crate) fn configure_macos_main_window_opaque() -> bool {
 fn install_macos_outside_click_monitor(
     action_tx: Sender<TrayAction>,
     wake: std::sync::Arc<dyn Fn() + Send + Sync>,
+    item: Option<objc2::rc::Retained<objc2_app_kit::NSStatusItem>>,
 ) -> Option<objc2::rc::Retained<objc2::runtime::AnyObject>> {
     use std::ptr::NonNull;
 
@@ -523,7 +567,7 @@ fn install_macos_outside_click_monitor(
     let mask =
         NSEventMask::LeftMouseDown | NSEventMask::RightMouseDown | NSEventMask::OtherMouseDown;
     let block = RcBlock::new(move |_event: NonNull<NSEvent>| {
-        if HUD_IS_OPEN.load(Ordering::Relaxed) {
+        if HUD_IS_OPEN.load(Ordering::Relaxed) && !pointer_over_status_item(item.as_deref()) {
             let _ = action_tx.send(TrayAction::DismissHud);
             wake();
         }

@@ -349,6 +349,7 @@ fn parse_account_snapshot(account: &AccountConfig, value: &Value) -> UsageSnapsh
         subscription: text(value, &["/subscription/plan"])
             .filter(|plan| !plan.trim().is_empty())
             .map(|plan_label| SubscriptionSnapshot {
+                banked_resets: None,
                 plan: SubscriptionPlan::Unknown,
                 plan_label,
                 rate_limit_tier: None,

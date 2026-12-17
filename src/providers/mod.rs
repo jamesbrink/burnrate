@@ -179,7 +179,20 @@ impl ProviderClient {
                 claude::fetch_with_force(&self.http, account, mode != FetchMode::Scheduled).await
             }
             ProviderKind::Codex => codex::fetch(&self.http, account).await,
-            ProviderKind::Antigravity => antigravity::fetch(account).await,
+            ProviderKind::Antigravity => {
+                let mut snapshot =
+                    antigravity::fetch(account, mode == FetchMode::ForceAccount).await;
+                if mode != FetchMode::ForceAccount
+                    && let Ok(s) = snapshot.as_mut()
+                    && s.email.is_some()
+                    && let Ok(Some(cache)) = store.load_cached_snapshot(&account.id)
+                    && cache.snapshot.email == s.email
+                    && cache.snapshot.provider == account.provider
+                {
+                    s.subscription = cache.snapshot.subscription;
+                }
+                snapshot
+            }
             ProviderKind::Copilot => copilot::fetch(&self.http, account).await,
             ProviderKind::Nous => nous::fetch(&self.http, account).await,
             ProviderKind::OpenRouter => openrouter::fetch(&self.http, account).await,
@@ -919,6 +932,7 @@ fn subscription_from_json(
     );
 
     Some(SubscriptionSnapshot {
+        banked_resets: None,
         plan,
         plan_label: plan_label(plan, rate_limit_tier.as_deref().or(raw_plan.as_deref())),
         rate_limit_tier,
