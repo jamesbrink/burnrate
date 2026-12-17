@@ -682,45 +682,80 @@ impl Preview {
                 } else if let Some(note) = e.notice() {
                     ui.colored_label(GOLD, note);
                 }
-                ScrollArea::vertical().max_height(395.).show(ui, |ui| {
-                    for b in e.buckets() {
-                        let (r, _) =
-                            ui.allocate_exact_size(vec2(ui.available_width(), 82.), Sense::hover());
-                        let y = r.top() + 25.;
-                        let p = ui.painter();
-                        line(p, r.left_top(), r.right_top(), RULE);
-                        bold(p, x, y, &b.label, 15., TEXT);
-                        let value = if let Some(l) = b.limit.filter(|v| *v > 0.)
-                            && b.unit == "USD"
-                            && b.id != "credits"
-                        {
-                            format!("{} / {}", reading(b), money(l))
-                        } else if b.unit == "%" {
-                            format!("{} used", reading(b))
-                        } else {
-                            reading(b)
-                        };
-                        right(p, r.right() - 8., y, value, 15., tint(Some(b.status)));
-                        if b.limit.is_some_and(|l| l > 0.) {
-                            meter(p, x, y + 29., 211., b);
-                        }
-                        if let Some(t) = b.reset_at {
-                            right(
-                                p,
-                                r.right() - 8.,
-                                y + 29.,
-                                t.with_timezone(&Local).format("Reset  %b %-d, %-I:%M %p"),
-                                13.,
-                                SOFT,
-                            );
-                        }
-                    }
-                });
+                detail_rows(ui, &e.account.id, head.top(), e.buckets());
                 resp.clicked()
             });
         if result.inner || result.should_close() {
             self.detail = None;
         }
+    }
+}
+
+// Use the viewport, not the previous frame's floating area height. The
+// latter can be the height of a different account or the initial sizing pass.
+fn detail_rows(ui: &mut Ui, id: &str, top: f32, buckets: &[Bucket]) -> bool {
+    const ROW: f32 = 76.;
+    const INSET: f32 = 24.;
+    const FRAME: f32 = 25.;
+    let start = ui.cursor().top();
+    let room = (ui.ctx().content_rect().height() - 2. * (INSET + FRAME) - (start - top)).max(ROW);
+    let height = buckets.len() as f32 * ROW;
+    let render = |ui: &mut Ui| {
+        ui.spacing_mut().item_spacing.y = 0.;
+        for b in buckets {
+            let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), ROW), Sense::hover());
+            let x = r.left();
+            let y = r.top() + 23.;
+            let p = ui.painter();
+            line(p, r.left_top(), r.right_top(), RULE);
+            let value = if let Some(l) = b.limit.filter(|v| *v > 0.)
+                && b.unit == "USD"
+                && b.id != "credits"
+            {
+                format!("{} / {}", reading(b), money(l))
+            } else if b.unit == "%" {
+                format!("{} used", reading(b))
+            } else {
+                reading(b)
+            };
+            let number = p.layout_no_wrap(value, FontId::proportional(15.), tint(Some(b.status)));
+            let left = r.right() - 10. - number.size().x;
+            bold(
+                &p.with_clip_rect(area(x, r.top(), (left - x - 8.).max(1.), 44.)),
+                x,
+                y,
+                &b.label,
+                15.,
+                TEXT,
+            );
+            p.galley(pos2(left, y - number.size().y / 2.), number, TEXT);
+            if b.limit.is_some_and(|l| l > 0.) {
+                meter(p, x, y + 28., 211., b);
+            }
+            if let Some(t) = b.reset_at {
+                right(
+                    p,
+                    r.right() - 10.,
+                    y + 28.,
+                    t.with_timezone(&Local).format("Reset  %b %-d, %-I:%M %p"),
+                    13.,
+                    SOFT,
+                );
+            }
+        }
+    };
+    if height <= room {
+        ui.scope(render);
+        false
+    } else {
+        let rect = area(ui.cursor().left(), start, ui.available_width(), room);
+        ui.scope_builder(UiBuilder::new().max_rect(rect), |ui| {
+            ScrollArea::vertical()
+                .id_salt(("quota-windows", id))
+                .auto_shrink([false, false])
+                .show(ui, render);
+        });
+        true
     }
 }
 
@@ -738,6 +773,50 @@ mod tests {
             unit: unit.into(),
             reset_at: None,
             status: Healthy,
+        }
+    }
+    #[test]
+    fn account_dialog_grows_to_fit_and_scrolls_only_for_overflow() {
+        let ctx = Context::default();
+        fonts(&ctx);
+        for (screen, n, overflow) in [
+            (650., 1, false),
+            (650., 4, false),
+            (650., 9, true),
+            (1010., 9, false),
+            (650., 4, false),
+        ] {
+            let items = vec![balance("window", "%", Some(12.)); n];
+            let mut rect = Rect::NOTHING;
+            for _ in 0..4 {
+                let mut out = ctx.run_ui(
+                    RawInput {
+                        screen_rect: Some(area(0., 0., 960., screen)),
+                        ..Default::default()
+                    },
+                    |ui| {
+                        let result = Modal::new(Id::unique("dialog"))
+                            .frame(Frame::NONE.inner_margin(24))
+                            .show(ui.ctx(), |ui| {
+                                ui.set_width(520.);
+                                let top = ui.cursor().top();
+                                ui.add_space(113.);
+                                assert_eq!(detail_rows(ui, "test", top, &items), overflow);
+                            });
+                        rect = result.response.rect;
+                    },
+                );
+                out.textures_delta.clear();
+            }
+            assert!(
+                rect.top() >= 20. && rect.bottom() <= screen - 20.,
+                "{rect:?}"
+            );
+            if !overflow {
+                assert!(rect.height() >= n as f32 * 76. + 160., "{rect:?}");
+            } else {
+                assert!(rect.height() >= screen - 55., "{rect:?}");
+            }
         }
     }
     #[test]
