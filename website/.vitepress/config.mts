@@ -12,12 +12,12 @@ export default defineConfig({
   lang: "en-US",
   cleanUrls: true,
   lastUpdated: true,
-  appearance: "force-dark",
+  appearance: { initialValue: "dark" },
   sitemap: { hostname: SITE_URL },
 
   head: [
     ["link", { rel: "icon", type: "image/png", href: "/burnrate/favicon.png" }],
-    ["meta", { name: "theme-color", content: "#f36c3d" }],
+    ["meta", { name: "theme-color", content: "#101216" }],
     ["meta", { property: "og:type", content: "website" }],
     ["meta", { property: "og:image", content: `${SITE_URL}og-card.png` }],
     ["meta", { property: "og:image:width", content: "1200" }],
@@ -26,7 +26,7 @@ export default defineConfig({
       "meta",
       {
         property: "og:image:alt",
-        content: "Burnrate — pure-Rust egui menu-bar usage monitor for AI coding harnesses, direct APIs, and AWS Cost Explorer",
+        content: "Burnrate menu showing AI quotas, reset times, API credits and cloud spend",
       },
     ],
     ["meta", { name: "twitter:card", content: "summary_large_image" }],
@@ -36,7 +36,7 @@ export default defineConfig({
   transformHead({ pageData }) {
     const pageTitle =
       pageData.relativePath === "index.md"
-        ? "Burnrate — Know your burn before it knows you."
+        ? "Burnrate — AI usage at a glance"
         : `${pageData.title} | Burnrate`;
     const pageDesc = pageData.description || SITE_DESC;
     const relUrl = pageData.relativePath
@@ -54,11 +54,12 @@ export default defineConfig({
   },
 
   themeConfig: {
-    logo: "/logo.svg",
+    logo: "/favicon.png",
 
     nav: [
+      { text: "Tour", link: "/#product-tour" },
       { text: "Guide", link: "/guide/what-is-burnrate", activeMatch: "/guide/" },
-      { text: "Providers", link: "/providers/claude-code", activeMatch: "/providers/" },
+      { text: "Providers", link: "/#providers", activeMatch: "/providers/" },
       {
         text: "Download",
         link: "https://github.com/jamesbrink/burnrate/releases/latest",

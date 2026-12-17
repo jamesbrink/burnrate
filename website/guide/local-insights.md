@@ -1,39 +1,27 @@
 # Local insights
 
-Quota buckets tell you what a vendor says **remains**; local insights show
-what your local coding agents actually **consumed**. Burnrate embeds
-[scriber 0.18](https://utensils.io/scriber/) to index all **21 local session sources** —
-Claude Code, Codex, Antigravity, GitHub Copilot (CLI & VS Code), Gemini CLI,
-Pi, OMP, OpenCode, Cline, Roo Code, OpenClaw, Cursor, Goose, Zed, Kilo Code,
-Factory Droid, Kiro, Mistral Vibe, Crush, and OpenHands — and surfaces
-API-equivalent spend and efficiency metrics across the app:
+Use **Insights** to see which projects and models account for your usage. Burnrate reads 21 local session sources through [Scriber](https://utensils.io/scriber/). The dollar amounts estimate what the tokens would cost at API rates. Your subscription bill can be different.
 
-- **Quick HUD** — a compact 3-column Local Burn strip (`Today`, `This Month`, `Projected / mo`) plus per-provider summaries in expanded account drawers.
-- **Local Insights tab (`⌘2`)** — aggregate KPIs, an interactive 14-day daily burn bar chart with Y-axis scale and hover tooltips, prompt-cache hit rate, outlier-resistant median turn duration (`p50`), modified files & linked PR counts, cross-harness canonical tool capabilities (`shell`, `read`, `edit`, `search`, `mcp`), canonical git-first project & worktree rollups across harnesses, and per-provider cards showing Top Models and Top Projects.
-- **Account Detail page** — per-provider local burn, 14-day chart, efficiency highlights, top models, and canonical worktree-rolled-up top projects right alongside live quota meters (including Antigravity).
+Local history is grouped by provider. If you use two accounts with the same provider, they share one history.
+
+## Explore the design preview
+
+1. Choose **7 days**, **14 days** or **All time**. Drag across the chart to zoom in on a date range.
+2. Select a provider to narrow the results. Open a **project** to see its models and worktrees, or a **model** to find the projects that used it.
+3. Follow the path at the top to go back. When you open a model within a project, choose **All projects** to broaden the comparison.
+
+<AppScreen name="insights" alt="Preview showing sample provider trends, a range selector and project rankings." />
+
+<AppScreen name="project" alt="Preview showing sample daily project usage and the share attributed to each model." />
+
+**Input**, **output**, **cache reads** and **cache writes** come from local session records. Some tools omit cache writes or record zero. A zero alone cannot tell you whether the provider created a cache entry.
 
 ## How it works
 
-scriber maintains a zstd-compressed Schema v10 SQLite index at `~/.scriber/index.db`
-(`SCRIBER_DIR` overrides it; legacy `~/.claudex` directories migrate automatically
-with a symlink bridge), shared safely with the
-[scriber CLI](https://github.com/utensils/scriber) if you use it. Custom model
-pricing overrides and project rules in `~/.scriber/config.json` apply
-automatically. Collection always runs off the dashboard path: quota cards render
-immediately and insights hydrate when ready. The **first** collection on a
-machine with a large session history builds the entire index and can take a few
-minutes; after that it's incremental and fast.
+The release shows a 14-day chart, top projects and models, cache hit rate and median turn duration. Scriber maintains a local SQLite index at `~/.scriber/index.db`. Set `SCRIBER_DIR` to use a different directory. The [Scriber CLI](https://github.com/utensils/scriber) shares the index, pricing overrides and project rules.
 
-Costs are **API-equivalent estimates** computed from token counts — useful for
-trends and proportions, not your invoice (subscription plans don't bill
-per token). Local history can't be split between multiple accounts of the
-same provider, so insights are per **provider**, and the UI labels them as
-shared when several accounts exist.
+Indexing runs in the background. The first scan can take several minutes for a large history. Later scans pick up changes.
 
 ## Turning it off
 
-Disable **Settings → Enable Local Insights** (or toggle it directly on the **Local Insights** tab) and Burnrate immediately hides the HUD local burn strip, clears cached local analytics, and stops background cross-harness insight scans (any explicitly enabled Local Harness or local-fallback Copilot account cards still read their own local logs until disabled in **Accounts**). Headless inspection is available via:
-
-```sh
-burnrate debug insights
-```
+Disable **Enable Local Insights** in Settings to stop background scans and hide local analytics. Local accounts and Copilot accounts using the local fallback still read their own logs. Disable those separately in **Accounts** if needed.

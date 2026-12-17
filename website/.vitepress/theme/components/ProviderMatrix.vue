@@ -19,21 +19,21 @@ const activeCat = ref<Category>("all");
 const showAllMobile = ref(false);
 
 const providers: ProviderItem[] = [
-  { name: "Claude Code", slug: "claude-code", accent: "#d97757", fullColor: true, cat: "sub", detail: "5h & weekly OAuth, setup-token, multi-account", docPath: "/providers/claude-code" },
-  { name: "OpenAI Codex", slug: "codex", accent: "#10b981", cat: "sub", detail: "App-server quotas, --device-auth, JWT email", docPath: "/providers/codex" },
-  { name: "Antigravity", slug: "antigravity", accent: "#76b9ff", fullColor: true, cat: "sub", detail: "Gemini & 3P buckets + local session analytics" },
+  { name: "Claude Code", slug: "claude-code", accent: "#d97757", fullColor: true, cat: "sub", detail: "Five-hour and weekly limits across accounts", docPath: "/providers/claude-code" },
+  { name: "OpenAI Codex", slug: "codex", accent: "#10b981", cat: "sub", detail: "Plan limits, reset times and multiple accounts", docPath: "/providers/codex" },
+  { name: "Antigravity", slug: "antigravity", accent: "#76b9ff", fullColor: true, cat: "sub", detail: "Gemini and third-party model quotas" },
   { name: "GitHub Copilot", slug: "copilot", accent: "#818cf8", cat: "sub", detail: "Billing API or local CLI session estimate", docPath: "/providers/github-copilot" },
   { name: "Nous Portal", slug: "nous", accent: "#e879f9", cat: "sub", detail: "Read-only Hermes subscription & top-up credits", docPath: "/providers/nous-portal" },
   { name: "AWS Cost Explorer", slug: "aws", accent: "#ffb84d", cat: "cloud", detail: "Month-to-date spend, service buckets & budgets", docPath: "/providers/aws" },
   { name: "OpenRouter", slug: "openrouter", accent: "#a78bfa", cat: "cloud", detail: "Prepaid credit balance & threshold alerts", docPath: "/providers/openrouter" },
-  { name: "Runpod", slug: "runpod", accent: "#c084fc", cat: "cloud", detail: "Balance, hourly burn runway & active GPUs", docPath: "/providers/runpod" },
-  { name: "DeepSeek", slug: "deepseek", accent: "#60a5fa", fullColor: true, cat: "cloud", detail: "Granted + topped-up API balances" },
-  { name: "Anthropic API", slug: "anthropic-api", accent: "#f09472", cat: "cloud", detail: "Org MTD cost report & budget alerts" },
-  { name: "OpenAI API", slug: "openai-api", accent: "#34d399", cat: "cloud", detail: "Org MTD cost report & budget alerts" },
+  { name: "Runpod", slug: "runpod", accent: "#c084fc", cat: "cloud", detail: "Credit balance, hourly spend and active GPUs", docPath: "/providers/runpod" },
+  { name: "DeepSeek", slug: "deepseek", accent: "#60a5fa", fullColor: true, cat: "cloud", detail: "Promotional and purchased credits" },
+  { name: "Anthropic API", slug: "anthropic-api", accent: "#f09472", cat: "cloud", detail: "Monthly organization costs and budgets" },
+  { name: "OpenAI API", slug: "openai-api", accent: "#34d399", cat: "cloud", detail: "Monthly organization costs and budgets" },
   { name: "Gemini CLI", slug: "gemini-cli", accent: "#60a5fa", fullColor: true, cat: "local", detail: "Auto-discovered local spend & monthly budget" },
   { name: "Pi", slug: "pi", accent: "#fb923c", cat: "local", detail: "Local sessions & API-equivalent pace" },
   { name: "OMP", slug: "omp", accent: "#f472b6", cat: "local", detail: "Oh My Pi session metering & models" },
-  { name: "OpenCode", slug: "opencode", accent: "#4ade80", cat: "local", detail: "SQLite / storage transcript insights" },
+  { name: "OpenCode", slug: "opencode", accent: "#4ade80", cat: "local", detail: "Local session history and token counts" },
   { name: "Cline", slug: "cline", accent: "#38bdf8", cat: "local", detail: "Local session logs & token breakdown" },
   { name: "Roo Code", slug: "roo-code", accent: "#fb7185", cat: "local", detail: "VS Code globalStorage session metering" },
   { name: "OpenClaw", slug: "openclaw", accent: "#f97316", fullColor: true, cat: "local", detail: "Agent transcript indexing & budgets" },
@@ -80,7 +80,7 @@ function setCat(cat: Category) {
         :class="['br-filter-btn sub', { active: activeCat === 'sub' }]"
         @click="setCat('sub')"
       >
-        <span class="dot" aria-hidden="true"></span>Quota Harnesses <span class="count">5</span>
+        <span class="dot" aria-hidden="true"></span>Quotas <span class="count">5</span>
       </button>
       <button
         type="button"
@@ -96,7 +96,7 @@ function setCat(cat: Category) {
         :class="['br-filter-btn local', { active: activeCat === 'local' }]"
         @click="setCat('local')"
       >
-        <span class="dot" aria-hidden="true"></span>Local Harnesses <span class="count">7</span>
+        <span class="dot" aria-hidden="true"></span>Local <span class="count">7</span>
       </button>
     </div>
 
@@ -133,7 +133,7 @@ function setCat(cat: Category) {
     </div>
 
     <div class="br-extra-bar">
-      <span class="br-extra-label">+9 more local session sources in Local Insights via scriber 0.18:</span>
+      <span class="br-extra-label">Scriber also reads local history from</span>
       <div class="br-extra-list">
         <span v-for="name in extraScriber" :key="name" class="br-extra-chip">{{ name }}</span>
       </div>

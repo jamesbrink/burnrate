@@ -5,15 +5,15 @@ import "@fontsource-variable/instrument-sans";
 import "@fontsource/ibm-plex-mono/400.css";
 import "@fontsource/ibm-plex-mono/500.css";
 import Layout from "./Layout.vue";
-import ProductShowcase from "./components/ProductShowcase.vue";
-import ProviderMatrix from "./components/ProviderMatrix.vue";
+import Landing from "./components/Landing.vue";
+import AppScreen from "./components/AppScreen.vue";
 import "./custom.css";
 
 export default {
   extends: DefaultTheme,
   Layout,
   enhanceApp({ app }) {
-    app.component("ProductShowcase", ProductShowcase);
-    app.component("ProviderMatrix", ProviderMatrix);
+    app.component("Landing", Landing);
+    app.component("AppScreen", AppScreen);
   },
 } satisfies Theme;
