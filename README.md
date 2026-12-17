@@ -24,19 +24,21 @@
 
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: light)" srcset="website/public/screens/overview-light.webp" />
-    <img src="website/public/screens/overview-dark.webp" alt="Burnrate overview with provider trends, quota warnings and account reset countdowns" width="1050" />
+    <source media="(prefers-color-scheme: light)" srcset="website/public/screens/release-light.webp" />
+    <img src="website/public/screens/release-dark.webp" alt="Released Burnrate dashboard with sample quota cards, credit balances and reset countdowns" width="1050" />
   </picture>
 </p>
 
-**Design preview** · Screenshots use sample data. The [current release](https://github.com/jamesbrink/burnrate/releases/latest) looks different. [Try the preview from source](#development).
+**Design preview** · The [current release](https://github.com/jamesbrink/burnrate/releases/latest) is shown above. Explore the new interface below. All screenshots use sample data. [Try the preview from source](#development).
 
 | Upcoming resets | Local insights |
 | --- | --- |
 | ![Upcoming quota resets by account and time](website/public/screens/resets-dark.webp) | ![Provider trends, project usage and token counts](website/public/screens/insights-light.webp) |
 
 <details>
-<summary>Explore the menu bar, account management and project details</summary>
+<summary>Explore the overview, menu bar, account management and project details</summary>
+
+![Preview overview with provider trends and quota warnings](website/public/screens/overview-dark.webp)
 
 <p align="center">
   <img src="website/public/screens/tray-dark.webp" width="340" alt="Burnrate menu bar dropdown with quota meters and credits" />

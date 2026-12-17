@@ -84,6 +84,9 @@ export default defineConfig({
         items: [
           { text: "Claude Code", link: "/providers/claude-code" },
           { text: "Codex", link: "/providers/codex" },
+          { text: "Antigravity", link: "/providers/antigravity" },
+          { text: "API accounts", link: "/providers/api-accounts" },
+          { text: "Local tools", link: "/providers/local-tools" },
           { text: "GitHub Copilot", link: "/providers/github-copilot" },
           { text: "Nous Portal", link: "/providers/nous-portal" },
           { text: "OpenRouter", link: "/providers/openrouter" },
