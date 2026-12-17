@@ -334,6 +334,8 @@ impl eframe::App for Preview {
 fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: ViewportBuilder::default()
+            // eframe sets the Dock image at runtime, overriding the bundle icon.
+            .with_icon(tray::load_window_icon().unwrap_or_default())
             .with_title(TITLE)
             .with_transparent(true)
             .with_inner_size([1260., 830.])
