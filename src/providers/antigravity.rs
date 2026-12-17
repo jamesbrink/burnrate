@@ -103,7 +103,7 @@ pub(crate) async fn fetch(account: &AccountConfig, manual: bool) -> Result<Usage
     if manual && let Some(email) = status_email {
         snapshot.subscription = status_plan(&binary, &email).await;
     }
-    snapshot.email = snapshot.email.or_else(|| account.email.clone());
+    // Only a verified CLI identity can carry a cached subscription forward.
     Ok(snapshot)
 }
 

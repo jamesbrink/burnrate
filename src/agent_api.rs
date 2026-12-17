@@ -186,6 +186,47 @@ pub(crate) struct BucketRuleUpsert {
     pub threshold_used_pct: Option<f64>,
 }
 
+// Legacy clients serialize untouched fields as null, so null must stay a no-op.
+// Give an explicit clear its own wire value rather than conflating it with null.
+mod clearable {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    #[derive(Serialize, Deserialize)]
+    enum Action {
+        Clear,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Patch<T> {
+        Action { action: Action },
+        Value(T),
+    }
+
+    pub fn serialize<T: Serialize, S: Serializer>(
+        value: &Option<Option<T>>,
+        s: S,
+    ) -> Result<S::Ok, S::Error> {
+        match value {
+            Some(None) => serde_json::json!({"action": Action::Clear}).serialize(s),
+            _ => value.serialize(s),
+        }
+    }
+
+    pub fn deserialize<'de, T: Deserialize<'de>, D: Deserializer<'de>>(
+        d: D,
+    ) -> Result<Option<Option<T>>, D::Error> {
+        Ok(
+            Option::<Patch<T>>::deserialize(d)?.map(|patch| match patch {
+                Patch::Action {
+                    action: Action::Clear,
+                } => None,
+                Patch::Value(v) => Some(v),
+            }),
+        )
+    }
+}
+
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct AccountUpdateParams {
@@ -196,7 +237,7 @@ pub(crate) struct AccountUpdateParams {
     pub enabled: Option<bool>,
     #[serde(default)]
     pub endpoint_override: Option<Option<String>>,
-    #[serde(default)]
+    #[serde(default, with = "clearable")]
     pub aws_profile: Option<Option<String>>,
     #[serde(default)]
     pub aws_region: Option<Option<String>>,
@@ -206,7 +247,7 @@ pub(crate) struct AccountUpdateParams {
     pub aws_category_upserts: Vec<AwsCategoryConfig>,
     #[serde(default)]
     pub copy_aws_categories_from: Option<String>,
-    #[serde(default)]
+    #[serde(default, with = "clearable")]
     pub monthly_budget_usd: Option<Option<f64>>,
     #[serde(default)]
     pub copilot_plan: Option<Option<CopilotPlan>>,
@@ -1761,6 +1802,29 @@ mod tests {
 
     use super::*;
     use crate::storage::ConfigStore;
+
+    #[test]
+    fn account_patch_round_trips_clear_set_and_unchanged() {
+        for (profile, budget) in [
+            (None, None),
+            (Some(None), Some(None)),
+            (Some(Some("dev".to_string())), Some(Some(10.0))),
+        ] {
+            let update = AccountUpdateParams {
+                id: "test".into(),
+                aws_profile: profile.clone(),
+                monthly_budget_usd: budget,
+                ..Default::default()
+            };
+            let encoded = serde_json::to_vec(&AgentRequest::AccountUpdate(update)).unwrap();
+            let AgentRequest::AccountUpdate(decoded) = serde_json::from_slice(&encoded).unwrap()
+            else {
+                unreachable!()
+            };
+            assert_eq!(decoded.aws_profile, profile);
+            assert_eq!(decoded.monthly_budget_usd, budget);
+        }
+    }
 
     fn make_state() -> (tempfile::TempDir, Arc<AppState>) {
         let dir = tempdir().unwrap();

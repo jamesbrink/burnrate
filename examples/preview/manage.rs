@@ -11,10 +11,11 @@ pub struct Manage {
     filter: usize,
     search: String,
     request_history: bool,
+    pub stale_accounts: bool,
 }
 enum Change {
     Settings(Box<AppSettings>),
-    Accounts(Snapshot),
+    Accounts(Option<Snapshot>),
 }
 #[derive(Default)]
 enum Editor {
@@ -85,8 +86,12 @@ impl Form {
             "--notify".into(),
             self.notify.to_string(),
         ]);
-        if self.kind == Kind::Aws && !self.profile.trim().is_empty() {
-            args.extend(["--aws-profile".into(), self.profile.trim().into()]);
+        if self.kind == Kind::Aws && (self.id.is_some() || !self.profile.trim().is_empty()) {
+            let profile = self.profile.trim();
+            args.extend([
+                "--aws-profile".into(),
+                if profile.is_empty() { "none" } else { profile }.into(),
+            ]);
         }
         if self.kind.supports_monthly_budget() && (!self.budget.is_empty() || self.id.is_some()) {
             args.extend([
@@ -174,8 +179,11 @@ impl Preview {
                 Ok(Ok(Change::Accounts(status))) => {
                     self.dropdown.expanded = None;
                     self.detail = None;
-                    if let Some(d) = &mut self.data {
+                    m.stale_accounts = status.is_none();
+                    if let (Some(d), Some(status)) = (&mut self.data, status) {
                         d.status = status;
+                    } else {
+                        m.request_history = true;
                     }
                     m.editing = None;
                     m.filter = 0;
@@ -224,14 +232,19 @@ impl Manage {
                 read(&args).map(Change::Settings)
             } else {
                 invoke::<serde_json::Value>(&args, (!secret.is_empty()).then_some(secret.as_str()))
-                    .and_then(|_| read(&["status", "--cached"]))
-                    .map(Change::Accounts)
+                    .map(|_| Change::Accounts(read(&["status", "--cached"]).ok()))
             };
             _ = tx.send(result);
             ctx.request_repaint();
         });
     }
+    pub fn insights_enabled(&self) -> bool {
+        self.prefs.as_ref().is_some_and(|s| s.local_insights)
+    }
     pub fn settings(&mut self, ui: &mut Ui, r: Rect) {
+        if self.pending.is_some() {
+            ui.disable();
+        }
         let c = palette();
         let p = ui.painter();
         let x = r.left();
@@ -499,7 +512,16 @@ impl Manage {
             &["All", "Quotas", "Cloud & APIs", "Local", "Disabled"],
             self.filter,
         );
-        if self.pending.is_some() {
+        if self.stale_accounts {
+            label(
+                &p,
+                r.left() + 466.,
+                y,
+                "Saved · Reload pending",
+                13.,
+                c.gold,
+            );
+        } else if self.pending.is_some() {
             label(&p, r.left() + 466., y, "Saving…", 13., c.soft);
         } else if self.error {
             label(&p, r.left() + 466., y, "Couldn’t save", 13., c.red);
@@ -634,113 +656,334 @@ impl Manage {
             centered(&p, list.center(), "No matching accounts", 15., c.soft);
         }
     }
-    pub fn editor(&mut self, ui: &Ui) {
+    pub fn editor(&mut self, ui: &Ui, entries: &[Entry]) {
         let Some(mut edit) = self.editing.take() else {
             return;
         };
-        let mut next = None;
-        let mut close = false;
         let busy = self.pending.is_some();
         let c = palette();
-        let modal=Modal::new(Id::unique("manage-dialog")).frame(Frame::NONE.fill(c.panel).stroke(Stroke::new(1.,c.rule)).corner_radius(16).inner_margin(24))
-            .backdrop_color(Color32::from_black_alpha(145)).show(ui.ctx(),|ui|{
-            let w=if matches!(edit,Editor::Picker){674.}else{500.};
-            ui.set_width(w);
-            if busy {ui.disable();}
-            let (head,_)=ui.allocate_exact_size(vec2(w,42.),Sense::hover());
-            let name=match &edit{Editor::Picker=>"Choose a provider",Editor::Remove(_)=>"Remove account?",Editor::Edit(f) if f.id.is_some()=>"Edit account",_=>"Add account"};
-            bold(ui.painter(),head.left(),head.center().y,name,21.,c.text);
-            let exit=area(head.right()-32.,head.top()+4.,32.,32.);
-            let resp=click(ui,exit,"dismiss-editor");
-            resp.widget_info(||WidgetInfo::labeled(Role::Button,true,"Close"));
-            if resp.hovered(){ui.painter().rect_filled(exit,8,c.hover);}
-            glyph(ui.painter(),exit.center(),6,c.soft);close=resp.clicked();
-            if self.error{ui.colored_label(c.red,"Couldn’t save. Check the account details and try again.");}
-            match &mut edit{
-                Editor::Picker=>{
-                    for (category,name) in [(models::ProviderCategory::QuotaHarness,"Quotas"),(models::ProviderCategory::CloudAndApi,"Cloud & APIs"),(models::ProviderCategory::LocalHarness,"Local history")] {
-                        ui.add_space(9.);
-                        ui.colored_label(c.soft,name);
-                        let choices:Vec<_>=Kind::ALL.iter().copied().filter(|v|v.category()==category).collect();
-                        for row in choices.chunks(3){
-                            let (line,_)=ui.allocate_exact_size(vec2(w,43.),Sense::hover());
-                            for (j,&kind) in row.iter().enumerate(){
-                                let r=area(line.left()+j as f32*227.,line.top(),220.,41.);
-                                let resp=click(ui,r,kind.as_str());
-                                resp.widget_info(||WidgetInfo::labeled(Role::Button,true,kind.display_name()));
-                                box_fill(ui.painter(),r,9,if resp.hovered(){c.hover}else{c.bar});
-                                provider_icons::paint_provider_badge(ui,kind,area(r.left()+8.,r.top()+7.,27.,27.),6.into());
-                                bold(ui.painter(),r.left()+45.,r.center().y,kind.display_name(),14.,c.text);
-                                if resp.clicked(){next=Some(Editor::Edit(Box::new(Form::new(kind,None))));}
+        let modal = Modal::new(Id::unique("manage-dialog"))
+            .frame(
+                Frame::NONE
+                    .fill(c.panel)
+                    .stroke(Stroke::new(1., c.rule))
+                    .corner_radius(16)
+                    .inner_margin(24),
+            )
+            .backdrop_color(Color32::from_black_alpha(145));
+        let modal = modal.show(ui.ctx(), |ui| self.render_editor(ui, &mut edit, entries));
+        let dismiss = modal.should_close();
+        let (close, next, toggle_removal) = modal.inner;
+        if toggle_removal {
+            edit = match edit {
+                Editor::Edit(f) => Editor::Remove(f),
+                Editor::Remove(f) => Editor::Edit(f),
+                other => other,
+            };
+        }
+        if busy || self.pending.is_some() || (!close && !dismiss) {
+            self.editing = Some(next.unwrap_or(edit));
+        }
+    }
+    fn render_editor(
+        &mut self,
+        ui: &mut Ui,
+        edit: &mut Editor,
+        entries: &[Entry],
+    ) -> (bool, Option<Editor>, bool) {
+        let mut next = None;
+        let mut toggle_removal = false;
+        let busy = self.pending.is_some();
+        let c = palette();
+        let w = if matches!(edit, Editor::Picker) {
+            674.
+        } else {
+            500.
+        };
+        ui.set_width(w);
+        if busy {
+            ui.disable();
+        }
+        let (head, _) = ui.allocate_exact_size(vec2(w, 42.), Sense::hover());
+        let name = match &*edit {
+            Editor::Picker => "Choose a provider",
+            Editor::Remove(_) => "Remove account?",
+            Editor::Edit(f) if f.id.is_some() => "Edit account",
+            _ => "Add account",
+        };
+        bold(
+            ui.painter(),
+            head.left(),
+            head.center().y,
+            name,
+            21.,
+            c.text,
+        );
+        let exit = area(head.right() - 32., head.top() + 4., 32., 32.);
+        let resp = click(ui, exit, "dismiss-editor");
+        resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, "Close"));
+        if resp.hovered() {
+            ui.painter().rect_filled(exit, 8, c.hover);
+        }
+        glyph(ui.painter(), exit.center(), 6, c.soft);
+        let close = resp.clicked();
+        if self.error {
+            ui.colored_label(
+                c.red,
+                "Couldn’t save. Check the account details and try again.",
+            );
+        }
+        match edit {
+            Editor::Picker => {
+                for (category, name) in [
+                    (models::ProviderCategory::QuotaHarness, "Quotas"),
+                    (models::ProviderCategory::CloudAndApi, "Cloud & APIs"),
+                    (models::ProviderCategory::LocalHarness, "Local history"),
+                ] {
+                    ui.add_space(9.);
+                    ui.colored_label(c.soft, name);
+                    let choices: Vec<_> = Kind::ALL
+                        .iter()
+                        .copied()
+                        .filter(|v| v.category() == category)
+                        .collect();
+                    for row in choices.chunks(3) {
+                        let (line, _) = ui.allocate_exact_size(vec2(w, 43.), Sense::hover());
+                        for (j, &kind) in row.iter().enumerate() {
+                            let r = area(line.left() + j as f32 * 227., line.top(), 220., 41.);
+                            let resp = click(ui, r, kind.as_str());
+                            resp.widget_info(|| {
+                                WidgetInfo::labeled(Role::Button, true, kind.display_name())
+                            });
+                            box_fill(
+                                ui.painter(),
+                                r,
+                                9,
+                                if resp.hovered() { c.hover } else { c.bar },
+                            );
+                            provider_icons::paint_provider_badge(
+                                ui,
+                                kind,
+                                area(r.left() + 8., r.top() + 7., 27., 27.),
+                                6.into(),
+                            );
+                            bold(
+                                ui.painter(),
+                                r.left() + 45.,
+                                r.center().y,
+                                kind.display_name(),
+                                14.,
+                                c.text,
+                            );
+                            if resp.clicked() {
+                                let existing = entries
+                                    .iter()
+                                    .find(|e| kind == Kind::Nous && e.account.provider == kind)
+                                    .map(|e| &e.account);
+                                next = Some(Editor::Edit(Box::new(Form::new(kind, existing))));
                             }
                         }
                     }
                 }
-                Editor::Edit(f)=>{
-                    let (head,_)=ui.allocate_exact_size(vec2(w,50.),Sense::hover());
-                    provider_icons::paint_provider_badge(ui,f.kind,area(head.left(),head.top()+7.,36.,36.),9.into());
-                    bold(ui.painter(),head.left()+48.,head.center().y,f.kind.display_name(),16.,c.text);
-                    if switch(ui, head.right_center()-vec2(22.,0.),"Enabled",f.enabled){f.enabled= !f.enabled;}
-                    right(ui.painter(),head.right()-54.,head.center().y,if f.enabled{"Enabled"}else{"Disabled"},13.,c.soft);
-                    let field=|ui:&mut Ui,name:&str,value:&mut String,hint:&str,secret:bool|{
-                        ui.add_space(7.);
-                        ui.colored_label(c.soft,name);
-                        ui.add_sized([w,31.],TextEdit::singleline(value).hint_text(hint).password(secret).margin(vec2(9.,7.)).font(FontId::proportional(14.)));
-                    };
-                    field(ui,"Account name",&mut f.label,"Display name",false);
-                    if f.kind.supports_manual_secret(){
-                        field(ui,"Credential  ·  Stored in Keychain",&mut f.secret,if f.id.is_some(){"Leave blank to keep existing credentials"}else if f.kind.supports_browser_login(){"Optional token or existing CLI sign-in"}else{"API key or access token"},true);
-                    }else if f.kind==Kind::Aws{
-                        field(ui,"AWS profile",&mut f.profile,"default",false);
-                        ui.colored_label(c.gold,"Cost Explorer requests are billable. The monthly cap applies.");
-                    }else if f.kind.is_local_harness(){
-                        ui.colored_label(c.soft,"Uses local Scriber history shared by this provider.");
-                    }else{
-                        ui.colored_label(c.soft,"Uses the account currently signed in through the provider CLI.");
-                    }
-                    if f.kind.supports_monthly_budget(){
-                        field(ui,"Monthly budget (USD)",&mut f.budget,"Optional",false);
-                    }
-                    ui.add_space(10.);
-                    let (r,_)=ui.allocate_exact_size(vec2(w,40.),Sense::hover());
-                    label(ui.painter(),r.left(),r.center().y,"Refresh",14.,c.text);
-                    let values=[RefreshPolicy::Inherit,RefreshPolicy::ManualOnly,RefreshPolicy::Interval{seconds:86400}];
-                    let active=values.iter().position(|v|v==&f.policy).unwrap_or(3);
-                    let custom=f.policy.label();
-                    let choices=["Default","Manual","Daily",&custom];
-                    let pick=segment(ui,area(r.right()-376.,r.top()+3.,376.,34.),"policy",&choices[..if active==3{4}else{3}],active);
-                    if pick!=active {f.policy=values[pick];}
-                    let (r,_)=ui.allocate_exact_size(vec2(w,39.),Sense::hover());
-                    label(ui.painter(),r.left(),r.center().y,"Usage notifications",14.,c.text);
-                    if switch(ui,r.right_center()-vec2(22.,0.),"Usage notifications",f.notify){f.notify= !f.notify;}
-                    ui.add_space(10.);
-                    let (r,_)=ui.allocate_exact_size(vec2(w,36.),Sense::hover());
-                    if f.id.is_some(){
-                        let resp=click(ui,area(r.left(),r.top(),121.,36.),"remove");
-                        label(ui.painter(),r.left(),r.center().y,"Remove account",14.,c.red);
-                        if resp.clicked(){next=Some(Editor::Remove(std::mem::replace(f,Box::new(Form::new(Kind::Codex,None)))));}
-                    }else if button(ui,area(r.left(),r.top(),112.,36.),"‹  Providers",false){next=Some(Editor::Picker);}
-                    let valid= !f.label.trim().is_empty() && (f.budget.is_empty()||f.budget.parse::<f64>().is_ok_and(|v|v.is_finite()&&v>0.));
-                    if !valid{right(ui.painter(),r.right()-4.,r.center().y,"Enter a name and a valid budget",13.,c.red);}
-                    else if button(ui,area(r.right()-143.,r.top(),143.,36.),if busy{"Saving…"}else if f.id.is_some(){"Save changes"}else{"Add account"},true){
-                        self.save(ui.ctx(),f.args(),std::mem::take(&mut f.secret));
-                    }
+            }
+            Editor::Edit(f) => {
+                let (head, _) = ui.allocate_exact_size(vec2(w, 50.), Sense::hover());
+                provider_icons::paint_provider_badge(
+                    ui,
+                    f.kind,
+                    area(head.left(), head.top() + 7., 36., 36.),
+                    9.into(),
+                );
+                bold(
+                    ui.painter(),
+                    head.left() + 48.,
+                    head.center().y,
+                    f.kind.display_name(),
+                    16.,
+                    c.text,
+                );
+                if switch(
+                    ui,
+                    head.right_center() - vec2(22., 0.),
+                    "Enabled",
+                    f.enabled,
+                ) {
+                    f.enabled = !f.enabled;
                 }
-                Editor::Remove(f)=>{
-                    ui.add_space(8.);
-                    ui.label(format!("Remove “{}” from Burnrate? This also removes its stored credentials. Your provider subscription stays active.",f.label));
-                    ui.add_space(18.);
-                    let (r,_)=ui.allocate_exact_size(vec2(w,36.),Sense::hover());
-                    if button(ui,area(r.right()-257.,r.top(),94.,36.),"Cancel",false){
-                        next=Some(Editor::Edit(std::mem::replace(f,Box::new(Form::new(Kind::Codex,None)))));
-                    }else if button(ui,area(r.right()-152.,r.top(),152.,36.),"Remove account",true)&&let Some(id)=&f.id{
-                        self.save(ui.ctx(),vec!["accounts".into(),"remove".into(),id.clone()],String::new());
+                right(
+                    ui.painter(),
+                    head.right() - 54.,
+                    head.center().y,
+                    if f.enabled { "Enabled" } else { "Disabled" },
+                    13.,
+                    c.soft,
+                );
+                let field =
+                    |ui: &mut Ui, name: &str, value: &mut String, hint: &str, secret: bool| {
+                        ui.add_space(7.);
+                        ui.colored_label(c.soft, name);
+                        ui.add_sized(
+                            [w, 31.],
+                            TextEdit::singleline(value)
+                                .hint_text(hint)
+                                .password(secret)
+                                .margin(vec2(9., 7.))
+                                .font(FontId::proportional(14.)),
+                        );
+                    };
+                field(ui, "Account name", &mut f.label, "Display name", false);
+                if f.kind.supports_manual_secret() {
+                    field(
+                        ui,
+                        "Credential  ·  New secrets save to Keychain",
+                        &mut f.secret,
+                        if f.id.is_some() {
+                            "Leave blank to keep existing credentials"
+                        } else if f.kind.supports_browser_login() {
+                            "Optional token or existing CLI sign-in"
+                        } else {
+                            "API key or access token"
+                        },
+                        true,
+                    );
+                } else if f.kind == Kind::Aws {
+                    field(ui, "AWS profile", &mut f.profile, "default", false);
+                    ui.colored_label(
+                        c.gold,
+                        "Cost Explorer requests are billable. The monthly cap applies.",
+                    );
+                } else if f.kind.is_local_harness() {
+                    ui.colored_label(
+                        c.soft,
+                        "Uses local Scriber history shared by this provider.",
+                    );
+                } else {
+                    ui.colored_label(
+                        c.soft,
+                        "Uses the account currently signed in through the provider CLI.",
+                    );
+                }
+                if f.kind.supports_monthly_budget() {
+                    field(ui, "Monthly budget (USD)", &mut f.budget, "Optional", false);
+                }
+                ui.add_space(10.);
+                let (r, _) = ui.allocate_exact_size(vec2(w, 40.), Sense::hover());
+                label(ui.painter(), r.left(), r.center().y, "Refresh", 14., c.text);
+                let values = [
+                    RefreshPolicy::Inherit,
+                    RefreshPolicy::ManualOnly,
+                    RefreshPolicy::Interval { seconds: 86400 },
+                ];
+                let active = values.iter().position(|v| v == &f.policy).unwrap_or(3);
+                let custom = f.policy.label();
+                let choices = ["Default", "Manual", "Daily", &custom];
+                let pick = segment(
+                    ui,
+                    area(r.right() - 376., r.top() + 3., 376., 34.),
+                    "policy",
+                    &choices[..if active == 3 { 4 } else { 3 }],
+                    active,
+                );
+                if pick != active {
+                    f.policy = values[pick];
+                }
+                let (r, _) = ui.allocate_exact_size(vec2(w, 39.), Sense::hover());
+                label(
+                    ui.painter(),
+                    r.left(),
+                    r.center().y,
+                    "Usage notifications",
+                    14.,
+                    c.text,
+                );
+                if switch(
+                    ui,
+                    r.right_center() - vec2(22., 0.),
+                    "Usage notifications",
+                    f.notify,
+                ) {
+                    f.notify = !f.notify;
+                }
+                ui.add_space(10.);
+                let (r, _) = ui.allocate_exact_size(vec2(w, 36.), Sense::hover());
+                if f.id.is_some() {
+                    let resp = click(ui, area(r.left(), r.top(), 121., 36.), "remove");
+                    label(
+                        ui.painter(),
+                        r.left(),
+                        r.center().y,
+                        "Remove account",
+                        14.,
+                        c.red,
+                    );
+                    if resp.clicked() {
+                        toggle_removal = true;
                     }
+                } else if button(
+                    ui,
+                    area(r.left(), r.top(), 112., 36.),
+                    "‹  Providers",
+                    false,
+                ) {
+                    next = Some(Editor::Picker);
+                }
+                let valid = !f.label.trim().is_empty()
+                    && (f.budget.is_empty()
+                        || f.budget
+                            .parse::<f64>()
+                            .is_ok_and(|v| v.is_finite() && v > 0.));
+                if !valid {
+                    right(
+                        ui.painter(),
+                        r.right() - 4.,
+                        r.center().y,
+                        "Enter a name and a valid budget",
+                        13.,
+                        c.red,
+                    );
+                } else if button(
+                    ui,
+                    area(r.right() - 143., r.top(), 143., 36.),
+                    if busy {
+                        "Saving…"
+                    } else if f.id.is_some() {
+                        "Save changes"
+                    } else {
+                        "Add account"
+                    },
+                    true,
+                ) {
+                    self.save(ui.ctx(), f.args(), std::mem::take(&mut f.secret));
                 }
             }
-        });
-        if busy || (!close && !modal.should_close()) {
-            self.editing = Some(next.unwrap_or(edit));
+            Editor::Remove(f) => {
+                ui.add_space(8.);
+                ui.label(format!("Remove “{}” from Burnrate? This also removes its stored credentials. Your provider subscription stays active.",f.label));
+                ui.add_space(18.);
+                let (r, _) = ui.allocate_exact_size(vec2(w, 36.), Sense::hover());
+                if button(
+                    ui,
+                    area(r.right() - 257., r.top(), 94., 36.),
+                    "Cancel",
+                    false,
+                ) {
+                    toggle_removal = true;
+                } else if button(
+                    ui,
+                    area(r.right() - 152., r.top(), 152., 36.),
+                    "Remove account",
+                    true,
+                ) && let Some(id) = &f.id
+                {
+                    self.save(
+                        ui.ctx(),
+                        vec!["accounts".into(), "remove".into(), id.clone()],
+                        String::new(),
+                    );
+                }
+            }
         }
+
+        (close, next, toggle_removal)
     }
 }

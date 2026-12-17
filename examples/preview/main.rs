@@ -332,6 +332,7 @@ impl eframe::App for Preview {
                     self.pending = None;
                 }
                 Ok(Update::Accounts(status, settings)) => {
+                    self.manage.stale_accounts = false;
                     if let Some(s) = settings {
                         self.manage.apply(ctx, *s);
                     }
@@ -345,7 +346,9 @@ impl eframe::App for Preview {
                 }
                 Ok(Update::History(history)) => {
                     if let Some(data) = self.data.as_mut() {
-                        data.history = history.map(|h| *h);
+                        data.history = history
+                            .filter(|_| self.manage.insights_enabled())
+                            .map(|h| *h);
                     }
                     self.details.invalidate();
                     self.brush.cancel();
@@ -453,7 +456,7 @@ impl eframe::App for Preview {
         if let Some(i) = self.detail {
             self.details(ui, &data.status.accounts[i]);
         }
-        self.manage.editor(ui);
+        self.manage.editor(ui, &data.status.accounts);
         self.data = Some(data);
         ctx.request_repaint_after(Duration::from_secs(30));
     }
