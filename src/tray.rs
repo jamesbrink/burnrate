@@ -13,12 +13,12 @@ use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, 
 
 use crate::models::{MenuBarDisplay, SnapshotStatus, TraySummary, UsageSnapshot};
 
-const MENU_TOGGLE_HUD: &str = "toggle-hud";
-const MENU_OPEN_DASHBOARD: &str = "open-dashboard";
-const MENU_REFRESH: &str = "refresh";
+pub(crate) const MENU_TOGGLE_HUD: &str = "toggle-hud";
+pub(crate) const MENU_OPEN_DASHBOARD: &str = "open-dashboard";
+pub(crate) const MENU_REFRESH: &str = "refresh";
 #[cfg(feature = "updater")]
 const MENU_CHECK_UPDATES: &str = "check-updates";
-const MENU_QUIT: &str = "quit";
+pub(crate) const MENU_QUIT: &str = "quit";
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct TrayClickAnchor {
@@ -80,6 +80,14 @@ impl TrayHandle {
         menu.append(&separator)?;
         menu.append(&quit)?;
 
+        Self::install_with_menu(action_tx, wake_ui, menu)
+    }
+
+    pub(crate) fn install_with_menu(
+        action_tx: Sender<TrayAction>,
+        wake_ui: impl Fn() + Send + Sync + 'static,
+        menu: Menu,
+    ) -> Result<Self> {
         let icon = load_tray_icon()?;
         let builder = TrayIconBuilder::new()
             .with_tooltip("Burnrate")
