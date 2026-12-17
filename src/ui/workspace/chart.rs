@@ -27,33 +27,65 @@ impl Provider {
 }
 
 impl Workspace {
+    fn history_placeholder(&mut self, ui: &Ui, r: Rect) {
+        let c = r.center();
+        let p = ui.painter();
+        let (title, hint, button) = match self.history_state {
+            HistoryState::Paused => (
+                "Local insights are off",
+                "Turn on Sync local history in General to see usage.",
+                Some(("Open Settings", Action::HistorySettings)),
+            ),
+            HistoryState::Reading if !self.syncing => (
+                "Reading local history…",
+                "Loading sessions from the local index.",
+                None,
+            ),
+            _ if self.syncing => (
+                "Syncing local history…",
+                "Your usage will appear here automatically.",
+                None,
+            ),
+            HistoryState::Failed => (
+                "Couldn’t read local history",
+                "Check that the Scriber index is accessible, then try again.",
+                Some(("Try again", Action::RetryHistory)),
+            ),
+            _ => (
+                "No sessions yet",
+                "Usage will appear here after your first local session.",
+                Some(("Sync now", Action::RetryHistory)),
+            ),
+        };
+        let y = c.y - if button.is_some() { 38. } else { 12. };
+        if button.is_none() {
+            egui::Spinner::new().color(palette().peach).paint_at(
+                ui,
+                Rect::from_center_size(pos2(c.x, y - 35.), Vec2::splat(22.)),
+            );
+        }
+        p.text(
+            pos2(c.x, y),
+            Align2::CENTER_CENTER,
+            title,
+            strong(18.),
+            palette().text,
+        );
+        centered(p, pos2(c.x, y + 28.), hint, 14., palette().soft);
+        if let Some((label, action)) = button
+            && manage::button(ui, area(c.x - 72., y + 55., 144., 34.), label, true)
+        {
+            self.action = Some(action);
+        }
+    }
+
     pub(super) fn chart(&mut self, ui: &Ui, r: Rect, h: Option<&History>, source: Option<usize>) {
         let p = ui.painter();
         box_fill(p, r, 16, palette().panel);
-        let Some(history) = h else {
-            centered(
-                p,
-                r.center(),
-                if self.pending.is_some() {
-                    "Reading local history…"
-                } else {
-                    "Local history unavailable"
-                },
-                16.,
-                palette().soft,
-            );
+        let Some(history) = h.filter(|h| !h.providers.is_empty()) else {
+            self.history_placeholder(ui, r);
             return;
         };
-        if history.providers.is_empty() {
-            centered(
-                p,
-                r.center(),
-                "No sessions in the local index",
-                15.,
-                palette().soft,
-            );
-            return;
-        }
         let series = history.series(source);
         let x = r.left() + 22.;
         let y = r.top() + 30.;
@@ -126,7 +158,34 @@ impl Workspace {
         ui.interact(head, ui.make_persistent_id("basis"), Sense::hover())
             .on_hover_text(hint);
         let edge = r.right() - 22.;
-        if matches!(period, Period::Custom(..)) {
+        let updating = self.syncing || self.pending.is_some();
+        let custom = matches!(period, Period::Custom(..));
+        if updating {
+            let x = if custom { edge - 244. } else { edge - 8. };
+            egui::Spinner::new().color(palette().peach).paint_at(
+                ui,
+                Rect::from_center_size(pos2(x, y + 45.), Vec2::splat(15.)),
+            );
+        }
+        if !custom && updating {
+            right(
+                p,
+                edge - 24.,
+                y + 45.,
+                "Syncing local history…",
+                13.,
+                palette().soft,
+            );
+        } else if !custom && self.history_state == HistoryState::Failed {
+            right(
+                p,
+                edge,
+                y + 45.,
+                "Showing saved history · Refresh to retry",
+                13.,
+                palette().gold,
+            );
+        } else if custom {
             let reset = area(edge - 226., y + 29., 226., 30.);
             let resp = click(ui, reset, "clear-range");
             resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, "Reset date range"));
@@ -464,6 +523,10 @@ impl Workspace {
             return;
         }
         let height = (r.height() * 0.48).clamp(270., 380.);
+        if h.is_none_or(|h| h.providers.is_empty()) {
+            self.chart(ui, area(r.left(), r.top(), r.width(), height), h, None);
+            return;
+        }
         let side = (r.width() * 0.35).clamp(335., 476.);
         let x = r.right() - side;
         let panel = area(x, r.top(), side, height);

@@ -195,7 +195,7 @@ pub(super) fn read_coverage(
 }
 
 pub fn load() -> anyhow::Result<History> {
-    // The live insights collector already synchronized Scriber before this read.
+    // Read the last committed snapshot, even while Scriber is updating it.
     let db = Connection::open_with_flags(
         scriber::scriber_dir()?.join("index.db"),
         OpenFlags::SQLITE_OPEN_READ_ONLY,

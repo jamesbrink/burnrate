@@ -1728,6 +1728,7 @@ impl eframe::App for BurnrateApp {
         }
 
         self.workspace.set_theme(palette.is_dark);
+        self.workspace.syncing = self.busy_insights;
         self.workspace.busy = self.busy_dashboard || !self.fetching_accounts.is_empty();
         self.workspace.update_available = self.update_state.available.is_some();
         // Always render child viewports (HUD popover + native Account/Login dialogs).
@@ -2231,6 +2232,17 @@ impl eframe::App for BurnrateApp {
             use workspace::Action;
             match action {
                 Action::Refresh => self.refresh_workspace(),
+                Action::RetryHistory => {
+                    if self.settings.local_insights {
+                        self.workspace.request_history(&ctx);
+                        self.trigger_insights_refresh();
+                    }
+                }
+                Action::HistorySettings => {
+                    self.workspace.reset_navigation();
+                    self.active_tab = NavTab::Settings;
+                    self.settings_section = settings_view::Section::General;
+                }
                 Action::Fetch(id) => {
                     if self
                         .accounts

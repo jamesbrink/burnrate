@@ -37,6 +37,8 @@ fn entries(accounts: &[AccountView], snapshots: &[UsageSnapshot]) -> Vec<Entry> 
 }
 pub(super) enum Action {
     Refresh,
+    RetryHistory,
+    HistorySettings,
     Fetch(String),
     Full(String),
     Edit(String),
@@ -45,6 +47,15 @@ pub(super) enum Action {
 
     Updates,
 }
+#[derive(Default, Debug, PartialEq, Eq)]
+enum HistoryState {
+    #[default]
+    Paused,
+    Reading,
+    Ready,
+    Failed,
+}
+
 #[derive(Default)]
 pub(super) struct Workspace {
     dropdown: dropdown::Dropdown,
@@ -62,6 +73,8 @@ pub(super) struct Workspace {
     source: Option<usize>,
 
     history: Option<History>,
+    history_state: HistoryState,
+    pub(super) syncing: bool,
     pending: Option<mpsc::Receiver<Option<History>>>,
     read_again: bool,
     pub(super) secondary: bool,
@@ -117,10 +130,14 @@ impl Workspace {
             return;
         }
         let (tx, rx) = mpsc::channel();
+        self.history_state = HistoryState::Reading;
         self.pending = Some(rx);
         let ctx = ctx.clone();
         std::thread::spawn(move || {
-            let _ = tx.send(history::load().ok());
+            let result = history::load().map_err(|err| {
+                eprintln!("Burnrate: local history read failed: {err:#}");
+            });
+            let _ = tx.send(result.ok());
             ctx.request_repaint();
         });
     }
@@ -130,27 +147,39 @@ impl Workspace {
     // Runs in App::logic even when the only visible UI is the menu bar icon.
     pub(super) fn poll_history(&mut self, ctx: &Context, enabled: bool) {
         if !enabled {
+            self.history_state = HistoryState::Paused;
             self.pending = None;
             self.read_again = false;
             self.history = None;
             self.source = None;
             self.details.invalidate();
             self.brush = Default::default();
-        } else if let Some(rx) = &self.pending {
+            return;
+        }
+        // Use the existing index immediately, including on re-enable. A second
+        // read follows LocalUsageUpdated once the slower source sync finishes.
+        if self.history_state == HistoryState::Paused && self.pending.is_none() {
+            self.request_history(ctx);
+        }
+        if let Some(rx) = &self.pending {
             match rx.try_recv() {
-                Ok(h) => {
+                Ok(Some(h)) => {
+                    self.history_state = HistoryState::Ready;
                     self.pending = None;
                     let source = self
                         .source
                         .and_then(|i| self.history.as_ref()?.providers.get(i));
-                    self.source = source.and_then(|old| {
-                        h.as_ref()?.providers.iter().position(|p| p.ids == old.ids)
-                    });
+                    self.source =
+                        source.and_then(|old| h.providers.iter().position(|p| p.ids == old.ids));
                     self.details.history_changed(self.history.take());
                     self.brush.cancel();
-                    self.history = h;
+                    self.history = Some(h);
                 }
-                Err(mpsc::TryRecvError::Disconnected) => self.pending = None,
+                Ok(None) | Err(mpsc::TryRecvError::Disconnected) => {
+                    // A transient read failure must not erase a usable chart.
+                    self.pending = None;
+                    self.history_state = HistoryState::Failed;
+                }
                 _ => {}
             }
             if self.pending.is_none() && std::mem::take(&mut self.read_again) {
@@ -360,5 +389,61 @@ impl Workspace {
         if resp.clicked() && !self.busy {
             self.action = Some(Action::Refresh);
         }
+    }
+}
+
+#[cfg(test)]
+mod history_tests {
+    use super::*;
+
+    #[test]
+    fn cached_history_can_arrive_before_sync_and_survives_read_failure() {
+        let ctx = Context::default();
+        let (tx, rx) = mpsc::channel();
+        let mut workspace = Workspace {
+            syncing: true,
+            history_state: HistoryState::Reading,
+            pending: Some(rx),
+            ..Default::default()
+        };
+        workspace.poll_history(&ctx, true);
+        assert_eq!(workspace.history_state, HistoryState::Reading);
+        tx.send(Some(History {
+            providers: vec![],
+            first: Local::now().date_naive(),
+            combined: Default::default(),
+        }))
+        .unwrap();
+        workspace.poll_history(&ctx, true);
+        assert_eq!(workspace.history_state, HistoryState::Ready);
+        assert!(workspace.history.is_some() && workspace.syncing);
+
+        workspace.syncing = false;
+        let (tx, rx) = mpsc::channel();
+        workspace.pending = Some(rx);
+        tx.send(None).unwrap();
+        workspace.poll_history(&ctx, true);
+        assert_eq!(workspace.history_state, HistoryState::Failed);
+        assert!(workspace.history.is_some());
+        workspace.poll_history(&ctx, false);
+        assert_eq!(workspace.history_state, HistoryState::Paused);
+        assert!(workspace.history.is_none());
+    }
+
+    #[test]
+    fn disabling_history_detaches_pending_reader_and_cancels_follow_up() {
+        let (tx, rx) = mpsc::channel();
+        let mut workspace = Workspace {
+            pending: Some(rx),
+            history_state: HistoryState::Reading,
+            ..Default::default()
+        };
+        let ctx = Context::default();
+        workspace.request_history(&ctx);
+        assert!(workspace.read_again);
+        workspace.poll_history(&ctx, false);
+        assert!(!workspace.read_again);
+        assert!(tx.send(None).is_err());
+        assert_eq!(workspace.history_state, HistoryState::Paused);
     }
 }

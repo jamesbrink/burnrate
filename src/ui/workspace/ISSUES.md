@@ -12,3 +12,4 @@
 | Preferences | An in-flight history load could restore insights after disabling them. | Fixed. |
 | Subscription | An unverified login could inherit a cached Antigravity tier. | Fixed. Require the current CLI identity. |
 | Insights | Crossing between projects and models changed the scope without showing the path. | Keep the selected project or model by default. Use the scope switch to see all, and clickable ancestors to return. |
+| Insights startup | The chart said history was unavailable until the first sync finished. | Fixed. Read saved history immediately, indicate sync, and preserve the last chart on a failed read. |
