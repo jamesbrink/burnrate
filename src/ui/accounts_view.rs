@@ -2086,7 +2086,11 @@ pub(crate) fn aws_refresh_policy_editor(
                         .clamp_existing_to_range(true),
                 );
                 ComboBox::from_id_salt((id_salt, "unit"))
-                    .selected_text(unit.label())
+                    .selected_text(if amount == 1 {
+                        unit.label().trim_end_matches('s')
+                    } else {
+                        unit.label()
+                    })
                     .width(96.0)
                     .show_ui(ui, |ui| {
                         for &u in &[

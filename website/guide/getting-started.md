@@ -49,4 +49,4 @@ Use Command on macOS and Ctrl on Linux. Press **F1** to see all shortcuts.
 - Choose **Overview → Cards** or **Accounts → Organize** to drag accounts into a new order.
 - Open an account and choose **Full details** to inspect its connection or fetch AWS usage.
 - Choose **Compact** in the menu bar for quick access to account actions.
-- Open **Settings → All settings** for login, notifications, AWS limits and agent integrations. **Updates & version** takes you straight to the updater in supported builds.
+- Use **Settings → General** to change startup preferences, **Alerts** for notifications, **Refresh & AWS** for request limits and **Agents** for integrations. Choose **Updates** to manage automatic updates in supported builds.

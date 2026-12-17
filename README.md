@@ -48,7 +48,7 @@
 | **Accounts** | **Add account** |
 | ![Connection, refresh and account status](website/public/screens/dashboard/accounts-dark.webp) | ![Provider picker grouped by account type](website/public/screens/dashboard/picker-light.webp) |
 | **Account limits** | **Settings** |
-| ![Codex quota windows and banked resets](website/public/screens/dashboard/quota-light.webp) | ![Appearance, startup and notifications](website/public/screens/dashboard/settings-dark.webp) |
+| ![Codex quota windows and banked resets](website/public/screens/dashboard/quota-light.webp) | ![Appearance, startup and local history](website/public/screens/dashboard/settings-dark.webp) |
 
 </details>
 
@@ -58,7 +58,7 @@
 
 1. Launch Burnrate. It looks for supported tools and accounts on your machine.
 2. Click the flame to check quotas, reset times and balances. Click again to close the menu.
-3. Open **Accounts** to add a login or API key. Use **Settings** to choose a theme, change refresh schedules and set alerts. **Updates & version** opens the release channel and automatic update controls on supported builds.
+3. Open **Accounts** to add a login or API key. Use **Settings** to choose a theme, change refresh schedules and set alerts. **Settings → Updates** opens the release channel and automatic update controls on supported builds.
 
 Use `⌘N` to add an account and `⌘,` for Settings. Use Ctrl on Linux. Press **F1** for all shortcuts.
 

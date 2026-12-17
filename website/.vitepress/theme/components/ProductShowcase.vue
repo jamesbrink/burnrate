@@ -11,7 +11,7 @@ const screens = [
   ['accounts', 'Accounts', 'Review connections, refresh schedules and warning details for personal and work accounts.'],
   ['picker', 'Add account', 'Choose a quota provider, cloud account or local coding tool. Use Detect local to find existing connections.'],
   ['quota', 'Quotas', 'Compare short and weekly limits for one account, including its plan and the time left until each reset.'],
-  ['settings', 'Settings', 'Choose light or dark mode, change startup behavior and decide when Burnrate should notify you.'],
+  ['settings', 'Settings', 'Choose a theme, open Burnrate at login and set how often local usage syncs.'],
 ] as const
 
 const index = ref(0)

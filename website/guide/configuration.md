@@ -1,8 +1,8 @@
 # Configuration
 
-Open **Settings** with `⌘,` on macOS or `Ctrl+,` on Linux. Choose your theme, startup behavior and notification preferences. Open **All settings** for advanced controls. Choose **Updates & version** to manage automatic checks, installation and your release channel in builds with the updater.
+Open **Settings** with `⌘,` on macOS or `Ctrl+,` on Linux. Choose **General** for your theme, login, menu bar and local history. **Refresh & AWS** controls polling and spending limits. **Updates** lets you choose a release channel and manage automatic checks and installation on supported builds.
 
-<AppScreen name="settings" alt="Settings showing theme, startup and notification controls." />
+<AppScreen name="settings" alt="Settings showing theme, startup and local history controls." />
 
 ## Where settings live
 
@@ -32,12 +32,12 @@ every launch. See
 
 ## Refresh cadence & AWS cost safety
 
-- **Free providers** refresh on your global interval (configurable in **Settings**, default 5 minutes) and can also be overridden per account (`Manual Only` or custom interval).
+- **Free providers** refresh on your global interval (configurable in **Settings → Refresh & AWS**, default 5 minutes) and can also be overridden per account (`Manual Only` or custom interval).
 - **AWS Cost Explorer** defaults to **Daily (24h)** with a persistent SQLite snapshot cache across restarts, or can be switched to **Manual Only** or a custom schedule (`30m`..`7d`) with a live monthly cost preview. Global **Refresh** never polls billable AWS accounts, and a hard monthly Cost Explorer API request cap (default `60 req/mo` = `$0.60`) is enforced before every paginated request.
 
 ## Alerts & desktop notifications
 
-Under **Settings → Alerts & Desktop Notifications**, configure:
+Use **Settings → Alerts** to control notifications and status colors.
 
 - **Warning / Critical status colors** (in `% used`, default 80% / 95% used).
 - **Global desktop notifications toggle**, default alert threshold (`80% used`), **Send Test** with live OS delivery feedback, and error/session-expired alerts.
@@ -53,7 +53,7 @@ Under **Settings → Alerts & Desktop Notifications**, configure:
 
 ## Agent integration & local IPC
 
-Under **Settings → Agent Integration**, you can optionally symlink `~/.local/bin/burnrate`, install the standard `SKILL.md` into `~/.agents/skills/burnrate/` and your detected coding agents, or copy a `burnrate mcp` config snippet. When the GUI app is running, it hosts a `0600` peer-UID-verified Unix socket at `<config_dir>/burnrate.sock` so CLI and MCP commands stay live-synced with the open app. See [Agent Integration & CLI](/guide/agent-integration).
+Under **Settings → Agents**, you can optionally symlink `~/.local/bin/burnrate`, install the standard `SKILL.md` into `~/.agents/skills/burnrate/` and your detected coding agents, or copy a `burnrate mcp` config snippet. When the GUI app is running, it hosts a `0600` peer-UID-verified Unix socket at `<config_dir>/burnrate.sock` so CLI and MCP commands stay live-synced with the open app. See [Agent Integration & CLI](/guide/agent-integration).
 
 ## Environment variables
 

@@ -10,7 +10,7 @@ mod keyboard;
 mod manage;
 use history::{History, Period, Span};
 mod dropdown;
-mod paint;
+pub(super) mod paint;
 use super::{hud::HudAction, provider_icons, theme};
 use crate::{models, notifications};
 use chrono::{DateTime, Local, Utc};
@@ -42,7 +42,7 @@ pub(super) enum Action {
     Edit(String),
     Detect,
     Add(models::ProviderKind),
-    Settings(Box<models::AppSettings>),
+
     Updates,
 }
 #[derive(Default)]
@@ -70,7 +70,7 @@ pub(super) struct Workspace {
     action: Option<Action>,
     navigate: bool,
 }
-fn logo(ui: &Ui, center: Pos2, size: f32) {
+pub(super) fn logo(ui: &Ui, center: Pos2, size: f32) {
     let id = Id::unique("workspace-icon");
     let icon = ui
         .ctx()
@@ -192,7 +192,6 @@ impl Workspace {
         ui: &mut Ui,
         accounts: &[AccountView],
         snapshots: &[UsageSnapshot],
-        settings: &models::AppSettings,
     ) {
         let entries = entries(accounts, snapshots);
         let history = self.history.take();
@@ -223,9 +222,6 @@ impl Workspace {
             3 => self
                 .manage
                 .accounts(ui, area(28., top, w, r.height() - 24.), &entries),
-            4 => self
-                .manage
-                .settings(ui, area(28., top, w, r.height() - 24.), settings),
             _ => self.insights(ui, area(28., top, w, r.height() - 24.), history.as_ref()),
         }
 
@@ -300,7 +296,7 @@ impl Workspace {
             x += width + 5.;
         }
 
-        let label = ["Cards", "", "Summary", "Organize", "All settings"][self.page];
+        let label = ["Cards", "", "Summary", "Organize", ""][self.page];
         if !label.is_empty()
             && manage::button(
                 ui,

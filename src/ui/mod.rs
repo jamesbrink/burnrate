@@ -144,7 +144,7 @@ pub(crate) struct BurnrateApp {
     login_focus_frames: u8,
     login_activate_app: bool,
     dialog_needs_close_pass: bool,
-    scroll_settings_to_updates_frames: u8,
+    settings_section: settings_view::Section,
     agent_state: AgentIntegrationUiState,
     _ipc_server: Option<ipc::IpcServerHandle>,
     update_state: UpdateUiState,
@@ -310,7 +310,7 @@ impl BurnrateApp {
             login_focus_frames: 0,
             login_activate_app: false,
             dialog_needs_close_pass: false,
-            scroll_settings_to_updates_frames: 0,
+            settings_section: Default::default(),
             agent_state,
             _ipc_server: ipc_server,
             update_state: initial_update_state,
@@ -790,6 +790,7 @@ impl BurnrateApp {
                 self.open_account_editor(&id, false);
             }
             AccountsAction::OpenSettings => {
+                self.settings_section = settings_view::Section::Alerts;
                 self.show_main_window(ctx, Some(NavTab::Settings));
             }
             AccountsAction::StartLogin {
@@ -1115,7 +1116,7 @@ impl BurnrateApp {
                 TrayAction::CheckUpdates => {
                     self.close_hud(ctx);
                     self.selected_account_id = None;
-                    self.scroll_settings_to_updates_frames = 3;
+                    self.settings_section = settings_view::Section::Updates;
                     self.show_main_window(ctx, Some(NavTab::Settings));
                     self.trigger_update_check(true);
                 }
@@ -1329,10 +1330,6 @@ impl BurnrateApp {
                         continue;
                     }
                     self.update_state.checking = false;
-                    if manual && self.active_tab == NavTab::Settings {
-                        self.scroll_settings_to_updates_frames =
-                            self.scroll_settings_to_updates_frames.max(2);
-                    }
                     match result {
                         Ok(Some(info)) => {
                             let release_id = info.release_id.clone();
@@ -1655,7 +1652,7 @@ impl BurnrateApp {
                 HudAction::OpenUpdates => {
                     self.close_hud(ctx);
                     self.selected_account_id = None;
-                    self.scroll_settings_to_updates_frames = 3;
+                    self.settings_section = settings_view::Section::Updates;
                     self.show_main_window(ctx, Some(NavTab::Settings));
                 }
             }
@@ -1795,9 +1792,6 @@ impl eframe::App for BurnrateApp {
                 NavTab::Settings,
             ][self.workspace.page];
         }
-        if self.active_tab == NavTab::Settings && self.scroll_settings_to_updates_frames > 0 {
-            self.workspace.secondary = true;
-        }
         // Main content area
         egui::CentralPanel::default()
             .frame(
@@ -1933,11 +1927,11 @@ impl eframe::App for BurnrateApp {
                             }
                         }
                     }
-                } else if !self.workspace.secondary {
-                    self.workspace.body(ui,&self.accounts,&self.snapshots,&self.settings);
+                } else if !self.workspace.secondary && self.active_tab != NavTab::Settings {
+                    self.workspace.body(ui, &self.accounts, &self.snapshots);
                 } else {
                     match self.active_tab {
-                        NavTab::Dashboard|NavTab::Resets => {
+                        NavTab::Dashboard | NavTab::Resets => {
                             let focus_search = false;
                             if let Some(action) = dashboard::render_dashboard(
                                 ui,
@@ -2032,13 +2026,6 @@ impl eframe::App for BurnrateApp {
                             }
                         }
                         NavTab::Settings => {
-                            let scroll_to_updates = self.scroll_settings_to_updates_frames > 0;
-                            if self.scroll_settings_to_updates_frames > 0 {
-                                self.scroll_settings_to_updates_frames -= 1;
-                                if self.scroll_settings_to_updates_frames > 0 {
-                                    ctx.request_repaint();
-                                }
-                            }
                             for action in settings_view::render_settings(
                                 ui,
                                 palette,
@@ -2050,7 +2037,7 @@ impl eframe::App for BurnrateApp {
                                 self.open_at_login,
                                 self.sending_test_notif,
                                 self.test_notif_feedback.as_ref(),
-                                scroll_to_updates,
+                                &mut self.settings_section,
                             ) {
                                 match action {
                                     SettingsAction::SaveSettings(next) => {
@@ -2269,12 +2256,11 @@ impl eframe::App for BurnrateApp {
                     self.editor_focus_frames = 3;
                     self.editor_activate_app = false;
                 }
-                Action::Settings(next) => self.handle_save_settings(*next),
                 Action::Updates => {
                     self.selected_account_id = None;
                     self.active_tab = NavTab::Settings;
-                    self.workspace.secondary = true;
-                    self.scroll_settings_to_updates_frames = 3;
+                    self.workspace.reset_navigation();
+                    self.settings_section = settings_view::Section::Updates;
                 }
             }
             ctx.request_repaint();

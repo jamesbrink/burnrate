@@ -117,6 +117,9 @@ pub fn click(ui: &Ui, r: Rect, id: impl std::hash::Hash + std::fmt::Debug) -> Re
     let resp = ui
         .interact(r, ui.make_persistent_id(id), Sense::click())
         .on_hover_cursor(CursorIcon::PointingHand);
+    if resp.gained_focus() {
+        resp.scroll_to_me(None);
+    }
     if resp.has_focus() {
         ui.painter().rect_stroke(
             r.expand(1.),
@@ -165,7 +168,7 @@ pub fn segment_with_badges(
             .map(|&(_, n)| n);
         resp.widget_info(|| {
             let accessible = count.map_or_else(|| name.to_string(), |n| format!("{name}, {n}"));
-            WidgetInfo::selected(Role::Button, true, active == i, accessible)
+            WidgetInfo::selected(Role::Button, ui.is_enabled(), active == i, accessible)
         });
         if resp.clicked() {
             value = i;
