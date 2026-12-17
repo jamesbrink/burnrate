@@ -3,8 +3,44 @@ use SnapshotStatus::*;
 use models::ProviderCategory;
 
 impl Entry {
+    pub(super) fn banked(&self) -> Option<u64> {
+        self.snapshot.as_ref()?.subscription.as_ref()?.banked_resets
+    }
+    pub(super) fn plan(&self) -> String {
+        use models::{ProviderKind::*, SubscriptionPlan};
+        if let Some(s) = self.snapshot.as_ref().and_then(|s| s.subscription.as_ref()) {
+            match s.plan {
+                SubscriptionPlan::Free => return "Free plan".into(),
+                SubscriptionPlan::Unknown
+                    if s.plan_label.is_empty() || s.plan_label == "Unknown plan" => {}
+                SubscriptionPlan::Unknown => return s.plan_label.clone(),
+                _ => return format!("{} subscription", s.plan_label),
+            }
+        }
+        match self.account.provider {
+            OpenAiApi | AnthropicApi | DeepSeek | OpenRouter => "API account",
+            Aws | Runpod => "Cloud billing",
+            Nous => "Credits",
+            _ if self.category() == 3 => "Local · API equivalent",
+            _ => "Quota · Plan unavailable",
+        }
+        .into()
+    }
+    pub(super) fn plan_info(&self) -> String {
+        match self.banked() {
+            Some(n) => format!(
+                "{}  ·  {n} banked reset{}",
+                self.plan(),
+                if n == 1 { "" } else { "s" }
+            ),
+            None if self.account.provider == models::ProviderKind::Codex => {
+                format!("{}  ·  Banked resets unavailable", self.plan())
+            }
+            None => self.plan(),
+        }
+    }
     pub(super) fn accessible_name(&self) -> String {
-        let mut text = self.account.label.clone();
+        let mut text = format!("{}, {}", self.account.label, self.plan_info());
         if !self.account.enabled {
             return format!("{text}, disabled");
         }
@@ -403,7 +439,9 @@ impl Preview {
                     p.with_clip_rect(area(left, rect.top(), right - left - 9., rect.height()))
                 };
                 let c = if e.account.enabled { TEXT } else { SOFT };
-                bold(&clip(x, col(0.24)), x + 61., y, &e.account.label, 15., c);
+                let name = clip(x, col(0.24));
+                bold(&name, x + 61., y - 10., &e.account.label, 15., c);
+                label(&name, x + 61., y + 11., e.plan(), 12., SOFT);
                 if let Some(b) = e.primary().filter(|_| e.account.enabled) {
                     let name = match b.id.as_str() {
                         "aws-mtd" => "Month to date",
@@ -411,7 +449,20 @@ impl Preview {
                         "local-mtd" => "Local month to date",
                         _ => &b.label,
                     };
-                    label(&clip(col(0.24), col(0.44)), col(0.24), y, name, 14., SOFT);
+                    let window = clip(col(0.24), col(0.44));
+                    if let Some(n) = e.banked() {
+                        label(&window, col(0.24), y - 10., name, 14., TEXT);
+                        label(
+                            &window,
+                            col(0.24),
+                            y + 11.,
+                            format!("{n} banked reset{}", if n == 1 { "" } else { "s" }),
+                            12.,
+                            if n > 0 { MINT } else { SOFT },
+                        );
+                    } else {
+                        label(&window, col(0.24), y, name, 14., SOFT);
+                    }
                     if b.limit.is_some_and(|l| l > 0.) {
                         meter(p, col(0.44), y, col(0.60) - col(0.44), b);
                         bold(
@@ -508,12 +559,38 @@ impl Preview {
                 bold(
                     &p.with_clip_rect(area(x(0.15), y - 20., rect.width() * 0.24, 40.)),
                     x(0.15) + 48.,
-                    y,
+                    y - 9.,
                     &e.account.label,
                     15.,
                     TEXT,
                 );
-                label(p, x(0.40), y, &b.label, 14., SOFT);
+                label(
+                    &p.with_clip_rect(area(x(0.15), y, rect.width() * 0.25, 24.)),
+                    x(0.15) + 48.,
+                    y + 11.,
+                    e.plan(),
+                    12.,
+                    SOFT,
+                );
+                let w = if e.banked().is_some() { 0.12 } else { 0.25 };
+                label(
+                    &p.with_clip_rect(area(x(0.40), y - 12., w * rect.width(), 24.)),
+                    x(0.40),
+                    y,
+                    &b.label,
+                    14.,
+                    SOFT,
+                );
+                if let Some(n) = e.banked() {
+                    label(
+                        p,
+                        x(0.53),
+                        y,
+                        format!("{n} banked"),
+                        13.,
+                        if n > 0 { MINT } else { SOFT },
+                    );
+                }
                 bold(p, x(0.66), y, reading(b), 14., tint(Some(b.status)));
                 right(
                     p,
@@ -577,6 +654,29 @@ impl Preview {
                 p.rect_filled(close, 8, if resp.hovered() { RULE } else { HOVER });
                 glyph(p, close.center(), 6, TEXT);
                 ui.add_space(10.);
+                ui.horizontal(|ui| {
+                    ui.colored_label(
+                        if e.banked().is_some_and(|v| v > 0) {
+                            MINT
+                        } else {
+                            SOFT
+                        },
+                        e.plan_info(),
+                    );
+                    if e.account.enabled && e.category() == 1 {
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui
+                                .add_enabled(self.pending.is_none(), Button::new("Refresh quota"))
+                                .clicked()
+                            {
+                                self.refresh_quota(ui.ctx(), e);
+                            }
+                        });
+                    }
+                });
+                if self.quota_error.as_ref() == Some(&e.account.id) {
+                    ui.colored_label(GOLD, "Couldn’t refresh this account. Showing cached usage.");
+                }
                 if !e.account.enabled {
                     ui.label("This account is disabled.");
                 } else if let Some(note) = e.notice() {

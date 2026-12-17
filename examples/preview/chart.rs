@@ -1,6 +1,30 @@
 use super::*;
 use chrono::Datelike;
-use history::Usage;
+use history::{Provider, Usage};
+
+impl Provider {
+    fn color(&self) -> Color32 {
+        use models::ProviderKind::*;
+        match self.provider {
+            Some(ClaudeCode) => PEACH,
+            Some(Codex) => MINT,
+            Some(Omp) => rgb(255, 105, 158),
+            Some(Pi) => rgb(156, 147, 255),
+            Some(p) => theme::provider_accent(p).lerp_to_gamma(TEXT, 0.25),
+            None => match self.display_name.as_str() {
+                "Cursor" => rgb(132, 195, 255),
+                "Goose" => GOLD,
+                "Zed" => rgb(105, 220, 245),
+                "Kilo" => rgb(222, 203, 101),
+                "Droid" => rgb(239, 136, 99),
+                "Kiro" => rgb(192, 147, 249),
+                "Vibe" => rgb(249, 167, 210),
+                "Crush" => rgb(236, 135, 150),
+                _ => SOFT,
+            },
+        }
+    }
+}
 
 impl Preview {
     pub(super) fn chart(&mut self, ui: &Ui, r: Rect, h: Option<&History>, source: Option<usize>) {
@@ -20,10 +44,14 @@ impl Preview {
             );
             return;
         };
+        if history.providers.is_empty() {
+            centered(p, r.center(), "No sessions in the local index", 15., SOFT);
+            return;
+        }
         let series = history.series(source);
         let x = r.left() + 22.;
         let y = r.top() + 30.;
-        let wide = r.width() > 604.;
+        let wide = r.width() > 620.;
         self.brush
             .presets(ui, area(r.right() - 217., y - 16., 197., 32.));
         self.sessions = segment(
@@ -35,8 +63,8 @@ impl Preview {
         ) == 1;
         let title = match (self.sessions, wide) {
             (true, _) => "Local sessions",
-            (false, true) => "Estimated local usage",
-            _ => "Local estimate",
+            (false, true) => "Estimated API equivalent",
+            _ => "API equivalent",
         };
         let head = bold(p, x, y, title, 16., TEXT);
         let graph = Rect::from_min_max(
@@ -71,7 +99,7 @@ impl Preview {
             }
         };
         let total = value(&history.total(period, series));
-        let color = if self.sessions { MINT } else { PEACH };
+        let color = source.map_or(PEACH, |i| history.providers[i].color());
         let end = bold(
             p,
             x,
@@ -87,7 +115,7 @@ impl Preview {
                 series.undated.sessions
             )
         } else {
-            "Sessions grouped by local start date. Costs are estimates.".into()
+            "Local sessions by start date. API pricing estimates exclude subscription fees and may differ from billed amounts.".into()
         };
         ui.interact(head, ui.make_persistent_id("basis"), Sense::hover())
             .on_hover_text(hint);
@@ -165,7 +193,7 @@ impl Preview {
                     }
                 }
             }
-            if period != Period::All || edge - end > 348. {
+            if (period != Period::All && edge - end > 215.) || edge - end > 348. {
                 right(p, edge, y + 45., "Drag to zoom", 13., SOFT);
                 let x = edge - 101.;
                 let y = y + 45.;
@@ -235,21 +263,93 @@ impl Preview {
                 )
             })
             .collect();
-        if points.len() == 1 {
-            p.rect_filled(
-                Rect::from_min_max(
-                    points[0] - vec2(12., 0.),
-                    graph.center_bottom() + vec2(12., 0.),
-                ),
-                4,
-                color.gamma_multiply(0.4),
-            );
+        let mut layers: Vec<_> = history
+            .providers
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| source.is_none_or(|k| k == *i))
+            .map(|(_, provider)| {
+                (
+                    provider,
+                    visible
+                        .slice(&provider.series.daily)
+                        .iter()
+                        .map(value)
+                        .sum::<f64>(),
+                )
+            })
+            .filter(|(_, sum)| *sum > 0.)
+            .collect();
+        layers.sort_by(|a, b| b.1.total_cmp(&a.1));
+        if self.page == 0 && head.right() + 45. < r.right() - 374. {
+            let mut left = head.right() + 15.;
+            let edge = r.right() - 374.;
+            for (i, (provider, _)) in layers.iter().enumerate() {
+                let name = match provider.provider {
+                    Some(models::ProviderKind::ClaudeCode) => "Claude",
+                    _ => provider.display_name.as_str(),
+                };
+                let text = p.layout_no_wrap(name.into(), FontId::proportional(12.), SOFT);
+                if left + text.size().x + 34. > edge {
+                    label(p, left, y, format!("+{}", layers.len() - i), 12., SOFT);
+                    break;
+                }
+                p.circle_filled(pos2(left + 3., y), 3.5, provider.color());
+                let width = text.size().x;
+                p.galley(pos2(left + 11., y - text.size().y * 0.5), text, SOFT);
+                left += width + 22.;
+            }
+        }
+        let ink = layers.first().map_or(color, |v| v.0.color());
+        if layers.len() <= 1 && points.len() > 1 {
+            area_curve(p, &points, graph.bottom(), ink);
         } else {
-            area_curve(p, &points, graph.bottom(), color);
+            // Draw smaller series at the baseline so the largest series traces
+            // the total. Use shared boundaries to avoid gaps between bands.
+            let mut base: Vec<_> = points.iter().map(|pt| pos2(pt.x, graph.bottom())).collect();
+            let mut lower = curve(&base);
+            for (provider, _) in layers.iter().rev() {
+                let tint = provider.color();
+                for (pt, u) in base.iter_mut().zip(visible.slice(&provider.series.daily)) {
+                    pt.y -= graph.height() * (value(u) / (3. * step)) as f32;
+                }
+                if base.len() == 1 {
+                    p.rect_filled(
+                        area(base[0].x - 10., base[0].y, 20., lower[0].y - base[0].y),
+                        2,
+                        tint.gamma_multiply(0.75),
+                    );
+                    lower[0] = base[0];
+                    continue;
+                }
+                let mut upper = curve(&base);
+                let mut mesh = Mesh::default();
+                for (j, (a, b)) in upper.iter_mut().zip(&lower).enumerate() {
+                    a.y = a.y.min(b.y);
+                    mesh.colored_vertex(*a, tint.gamma_multiply(0.52));
+                    mesh.colored_vertex(*b, tint.gamma_multiply(0.14));
+                    if j > 0 {
+                        let k = j as u32 * 2;
+                        mesh.add_triangle(k - 2, k - 1, k);
+                        mesh.add_triangle(k, k - 1, k + 1);
+                    }
+                }
+                p.add(Shape::mesh(mesh));
+                // Do not stroke the empty portions of a series over another.
+                for (a, b) in upper.windows(2).zip(lower.windows(2)) {
+                    if a[0].y < b[0].y - 0.2 || a[1].y < b[1].y - 0.2 {
+                        p.line_segment(
+                            [a[0], a[1]],
+                            Stroke::new(if points.len() < 90 { 2.25 } else { 1.25 }, tint),
+                        );
+                    }
+                }
+                lower = upper;
+            }
         }
         if points.len() <= 20 {
             for pt in &points {
-                p.circle_filled(*pt, 3.7, color);
+                p.circle_filled(*pt, 3.7, ink);
                 p.circle_filled(*pt, 1.95, PANEL);
             }
         }
@@ -268,31 +368,67 @@ impl Preview {
                 pos2(focus.x, graph.bottom()),
                 SOFT,
             );
-            let tip = area(
-                (focus.x - 96.).clamp(x, (edge - 192.).max(x)),
-                if focus.y < graph.center().y {
-                    graph.bottom() - 32.
-                } else {
-                    graph.top()
-                },
-                192.,
-                28.,
-            );
-            box_fill(p, tip, 7, BG);
-            centered(
+            let mut rows: Vec<_> = layers
+                .iter()
+                .map(|(v, _)| (*v, value(&v.series.daily[index])))
+                .filter(|(_, v)| *v > 0.)
+                .collect();
+            rows.sort_by(|a, b| b.1.total_cmp(&a.1));
+            let width = 217.;
+            let limit = (((graph.height() + 22. - 34.) / 20.).floor() as usize).clamp(1, 4);
+            let height = 34. + rows.len().min(limit) as f32 * 20.;
+            let left = if focus.x < graph.center().x {
+                focus.x + 14.
+            } else {
+                focus.x - 14. - width
+            };
+            let tip = area(left.clamp(x, edge - width), graph.top(), width, height);
+            box_fill(p, tip, 10, BG);
+            label(
                 p,
-                tip.center(),
-                format!(
-                    "{}    {}",
-                    history.date(index).format("%b %-d, %Y"),
-                    display(values[index - visible.start])
-                ),
+                tip.left() + 12.,
+                tip.top() + 16.,
+                history.date(index).format("%b %-d, %Y"),
+                12.,
+                SOFT,
+            );
+            right(
+                p,
+                tip.right() - 12.,
+                tip.top() + 16.,
+                display(values[index - visible.start]),
                 13.,
                 TEXT,
             );
+            for (i, (v, n)) in rows.iter().take(limit).enumerate() {
+                let y = tip.top() + 37. + 20. * i as f32;
+                let grouped = i + 1 == limit && rows.len() > limit;
+                let c = if grouped { SOFT } else { v.color() };
+                p.circle_filled(pos2(tip.left() + 15., y), 3.5, c);
+                label(
+                    p,
+                    tip.left() + 26.,
+                    y,
+                    if grouped { "Other" } else { &v.display_name },
+                    12.,
+                    TEXT,
+                );
+                right(
+                    p,
+                    tip.right() - 12.,
+                    y,
+                    display(if grouped {
+                        rows[i..].iter().map(|r| r.1).sum()
+                    } else {
+                        *n
+                    }),
+                    12.,
+                    c,
+                );
+            }
         }
-        p.circle_filled(focus, 11., color.gamma_multiply(0.15));
-        p.circle_filled(focus, 5.5, color);
+        p.circle_filled(focus, 11., ink.gamma_multiply(0.15));
+        p.circle_filled(focus, 5.5, ink);
         p.circle_filled(focus, 3., PANEL);
     }
     pub(super) fn insights(&mut self, ui: &mut Ui, r: Rect, h: Option<&History>) {
@@ -320,7 +456,13 @@ impl Preview {
                 .enumerate()
                 .map(|(i, v)| (Some(i), history.total(period, &v.series)))
                 .collect();
-            totals.sort_by(|a, b| b.1.cost_usd.total_cmp(&a.1.cost_usd));
+            totals.sort_by(|a, b| {
+                if self.sessions {
+                    b.1.sessions.cmp(&a.1.sessions)
+                } else {
+                    b.1.cost_usd.total_cmp(&a.1.cost_usd)
+                }
+            });
             totals.retain(|(i, u)| u.sessions > 0 || *i == self.source);
             totals.insert(0, (None, history.total(period, &history.combined)));
             let list = Rect::from_min_max(panel.min + vec2(9., 53.), panel.max - vec2(9., 9.));
@@ -345,11 +487,16 @@ impl Preview {
                             source.map_or("All providers", |s| &s.display_name),
                         )
                     });
+                    let swatch = source.map_or(PEACH, Provider::color);
                     if selected || resp.hovered() {
                         ui.painter().rect_filled(
                             r,
                             9,
-                            if selected { rgb(61, 43, 36) } else { HOVER },
+                            if selected {
+                                swatch.gamma_multiply(0.13)
+                            } else {
+                                HOVER
+                            },
                         );
                     }
                     if let Some(provider) = source.and_then(|s| s.provider) {
@@ -362,7 +509,11 @@ impl Preview {
                     } else {
                         glyph(ui.painter(), pos2(x + 34., y), 0, SOFT);
                     }
-                    let c = if selected { PEACH } else { TEXT };
+                    let c = if selected { swatch } else { TEXT };
+                    if source.is_some() {
+                        ui.painter()
+                            .rect_filled(area(x + 11., y - 9., 3., 18.), 2, swatch);
+                    }
                     bold(
                         ui.painter(),
                         x + 58.,
@@ -385,7 +536,56 @@ impl Preview {
                     );
                 }
             });
-            let bottom = Rect::from_min_max(pos2(r.left(), panel.bottom() + 18.), r.max);
+            let strip = area(r.left(), panel.bottom() + 12., r.width(), 56.);
+            let p = ui.painter();
+            box_fill(p, strip, 12, PANEL);
+            let t = history.total(period, history.series(self.source));
+            for (i, (name, n)) in [
+                "Input tokens",
+                "Output tokens",
+                "Cache reads",
+                "Cache writes",
+            ]
+            .into_iter()
+            .zip(t.tokens)
+            .enumerate()
+            {
+                let cell = area(
+                    strip.left() + strip.width() * i as f32 / 4.,
+                    strip.top(),
+                    strip.width() / 4.,
+                    strip.height(),
+                );
+                let y = cell.center().y;
+                if i > 0 {
+                    line(
+                        p,
+                        pos2(cell.left(), y - 12.),
+                        pos2(cell.left(), y + 12.),
+                        RULE,
+                    );
+                }
+                label(p, cell.left() + 20., y, name, 13., SOFT);
+                let text = if t.tokens == [0; 4] {
+                    "—".into()
+                } else {
+                    breakdown::tokens(n)
+                };
+                let galley = p.layout_no_wrap(text, strong(18.), TEXT);
+                p.galley(
+                    pos2(
+                        cell.right() - 20. - galley.size().x,
+                        y - galley.size().y / 2.,
+                    ),
+                    galley,
+                    TEXT,
+                );
+                if t.tokens != [0; 4] {
+                    ui.interact(cell, ui.make_persistent_id(("token", i)), Sense::hover())
+                        .on_hover_text(format!("{name} · {n}"));
+                }
+            }
+            let bottom = Rect::from_min_max(pos2(r.left(), strip.bottom() + 12.), r.max);
             if self.brush.active() {
                 box_fill(ui.painter(), bottom, 14, PANEL);
                 bold(
@@ -486,6 +686,73 @@ pub(super) fn area_curve(p: &Painter, points: &[Pos2], bottom: f32, color: Color
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn compact_and_wide_charts_handle_one_day_and_long_histories() {
+        let ctx = Context::default();
+        let first = chrono::NaiveDate::from_ymd_opt(2025, 1, 1).unwrap();
+        let providers = [
+            models::ProviderKind::ClaudeCode,
+            models::ProviderKind::Codex,
+            models::ProviderKind::Omp,
+            models::ProviderKind::Pi,
+        ]
+        .into_iter()
+        .map(|p| {
+            let mut series = history::Series::default();
+            series.daily.resize(
+                600,
+                Usage {
+                    cost_usd: 230.,
+                    sessions: 2,
+                    ..Default::default()
+                },
+            );
+            Provider {
+                provider: Some(p),
+                display_name: p.display_name().into(),
+                ids: vec![],
+                series,
+            }
+        })
+        .collect();
+        let mut combined = history::Series::default();
+        combined.daily.resize(
+            600,
+            Usage {
+                cost_usd: 920.,
+                sessions: 8,
+                ..Default::default()
+            },
+        );
+        let history = History {
+            first,
+            providers,
+            combined,
+        };
+        let mut preview = Preview::default();
+        for w in [551., 764., 1178.] {
+            for period in [Period::Week, Period::All, Period::Custom(first, first)] {
+                preview.brush.period = period;
+                let mut out = ctx.run_ui(
+                    RawInput {
+                        events: vec![Event::PointerMoved(pos2(150., 150.))],
+                        ..Default::default()
+                    },
+                    |ui| {
+                        preview.chart(ui, area(0., 0., w, 252.), Some(&history), None);
+                    },
+                );
+                out.textures_delta.clear();
+                for shape in out.shapes {
+                    if let Shape::Text(t) = shape.shape {
+                        let rect = t.visual_bounding_rect();
+                        assert!(rect.left() >= 0. && rect.right() <= w, "{rect:?} at {w}");
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn spend_curve_preserves_daily_values_and_extrema() {
         let pts = [

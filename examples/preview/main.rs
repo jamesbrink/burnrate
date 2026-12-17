@@ -80,7 +80,13 @@ fn read<T: serde::de::DeserializeOwned>(args: &[&str]) -> anyhow::Result<T> {
     Ok(serde_json::from_slice(&output.stdout)?)
 }
 
+#[derive(Deserialize)]
+struct Refresh {
+    snapshots: Vec<UsageSnapshot>,
+}
+
 enum Update {
+    Quota(String, Option<Box<UsageSnapshot>>),
     Accounts(Snapshot),
     History(Option<Box<History>>),
 }
@@ -101,6 +107,7 @@ struct Preview {
     data: Option<Data>,
     pending: Option<mpsc::Receiver<Update>>,
     failed: bool,
+    quota_error: Option<String>,
     #[cfg(target_os = "macos")]
     opaque: bool,
 }
@@ -133,6 +140,30 @@ fn logo(ui: &Ui, center: Pos2, size: f32) {
 }
 
 impl Preview {
+    fn refresh_quota(&mut self, ctx: &Context, e: &Entry) {
+        if self.pending.is_some()
+            || !e.account.enabled
+            || e.category() != 1
+            || e.account.provider.is_billable()
+        {
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        self.pending = Some(rx);
+        self.quota_error = None;
+        let id = e.account.id.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            // Same account-specific, non-billable path as Burnrate CLI. Never
+            // send --force-billable or a reset redemption request.
+            let result = read::<Refresh>(&["refresh", &id])
+                .ok()
+                .and_then(|r| r.snapshots.into_iter().find(|s| s.account_id == id));
+            _ = tx.send(Update::Quota(id, result.map(Box::new)));
+            ctx.request_repaint();
+        });
+    }
+
     fn reload(&mut self, ctx: &Context) {
         let (tx, rx) = mpsc::channel();
         self.pending = Some(rx);
@@ -215,7 +246,23 @@ impl eframe::App for Preview {
         self.tray_events(ctx);
         if let Some(rx) = &self.pending {
             match rx.try_recv() {
+                Ok(Update::Quota(id, snapshot)) => {
+                    if let Some(s) = snapshot
+                        && let Some(entry) = self.data.as_mut().and_then(|d| {
+                            d.status
+                                .accounts
+                                .iter_mut()
+                                .find(|e| e.account.id == id && e.account.provider == s.provider)
+                        })
+                    {
+                        entry.snapshot = Some(*s);
+                    } else {
+                        self.quota_error = Some(id);
+                    }
+                    self.pending = None;
+                }
                 Ok(Update::Accounts(status)) => {
+                    self.quota_error = None;
                     let history = self.data.take().and_then(|d| d.history);
                     self.data = Some(Data { status, history });
                     self.dropdown.expanded = None;
@@ -227,7 +274,7 @@ impl eframe::App for Preview {
                     if let Some(data) = self.data.as_mut() {
                         data.history = history.map(|h| *h);
                     }
-                    self.details = Default::default();
+                    self.details.invalidate();
                     self.brush.cancel();
                     self.source = None;
                     self.failed = false;

@@ -10,6 +10,7 @@ pub(super) struct Dropdown {
     pub hidden: bool,
     open: bool,
     close_pass: bool,
+    dismissed: Option<std::time::Instant>,
     configured: bool,
     focused: bool,
     quitting: bool,
@@ -56,7 +57,24 @@ impl Dropdown {
             ctx.request_repaint();
         }
     }
+    // A status-item mouse-down can dismiss the HUD before mouse-up.
+    // Only guard automatic dismissal, so fast deliberate toggles still work.
+    fn dismiss(&mut self, ctx: &Context) {
+        if self.open {
+            self.dismissed = Some(std::time::Instant::now());
+            self.close(ctx);
+        }
+    }
     pub fn toggle(&mut self, ctx: &Context, anchor: Option<tray::TrayClickAnchor>) {
+        if anchor.is_some()
+            && self
+                .dismissed
+                .take()
+                .is_some_and(|t| t.elapsed() < Duration::from_millis(250))
+        {
+            return;
+        }
+        self.dismissed = None;
         if self.open {
             self.close(ctx);
             return;
@@ -119,73 +137,166 @@ impl Dropdown {
         let resp = click(ui, open, "dashboard");
         resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, "Open dashboard"));
         box_fill(&p, open, 9, if resp.hovered() { RULE } else { HOVER });
-        centered(&p, open.center(), "Open dashboard", 14., TEXT);
+        label(&p, x + 14., footer, "Open dashboard", 14., TEXT);
+        if let Some(h) = data
+            .and_then(|d| d.history.as_ref())
+            .filter(|h| !h.providers.is_empty())
+        {
+            right(
+                &p,
+                open.right() - 36.,
+                footer,
+                format!(
+                    "7d API equiv.   {}",
+                    money(h.total(Period::Week, &h.combined).cost_usd)
+                ),
+                12.,
+                SOFT,
+            );
+        }
         glyph(&p, open.right_center() - vec2(18., 0.), 4, SOFT);
         if resp.clicked() {
             return Some(TrayAction::OpenDashboard);
         }
-        let Some(data) = data else { return action };
-        let mut top = 56.;
-        if self.height >= 440. {
-            let band = area(x, top, w, 86.);
-            box_fill(&p, band, 12, PANEL);
-            if let Some(h) = data
-                .history
-                .as_ref()
-                .filter(|h| !h.combined.daily.is_empty())
-            {
-                label(&p, x + 16., top + 24., "7-day local estimate", 13., SOFT);
-                bold(
-                    &p,
-                    x + 16.,
-                    top + 54.,
-                    money(
-                        h.combined
-                            .daily
-                            .iter()
-                            .rev()
-                            .take(7)
-                            .map(|d| d.cost_usd)
-                            .sum(),
-                    ),
-                    25.,
-                    TEXT,
-                );
-                let days: Vec<_> = h.combined.daily.iter().rev().take(7).collect();
-                let peak = days.iter().map(|d| d.cost_usd).fold(1., f64::max);
-                let pts: Vec<_> = days
-                    .iter()
-                    .rev()
-                    .enumerate()
-                    .map(|(i, d)| {
-                        pos2(
-                            band.right() - 181. + i as f32 * 27.,
-                            band.bottom() - 15. - 49. * (d.cost_usd / peak) as f32,
-                        )
-                    })
-                    .collect();
-                if pts.len() >= 2 {
-                    chart::area_curve(&p, &pts, band.bottom() - 15., PEACH);
-                    p.circle_filled(*pts.last().unwrap(), 3.5, PEACH);
-                }
-                ui.interact(band, ui.make_persistent_id("mini-chart"), Sense::hover())
-                    .on_hover_text("Estimated daily usage over the last 7 days");
-            } else {
-                centered(
-                    &p,
-                    band.center(),
-                    if busy {
-                        "Reading local history…"
-                    } else {
-                        "Local history unavailable"
-                    },
-                    14.,
-                    SOFT,
-                );
-            }
-            top += 97.;
-        }
+        let Some(data) = data else {
+            centered(
+                &p,
+                r.center(),
+                if failed {
+                    "No cached accounts. Open the dashboard for details."
+                } else {
+                    "Reading cached accounts…"
+                },
+                14.,
+                SOFT,
+            );
+            return action;
+        };
         let accounts = &data.status.accounts;
+        let mut top = 56.;
+        let now = Utc::now();
+        let quotas = accounts
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| e.account.enabled && e.category() == 1);
+        let next = quotas
+            .clone()
+            .flat_map(|(i, e)| {
+                e.buckets()
+                    .iter()
+                    .filter_map(move |b| Some((b.reset_at?, i, e, b)))
+            })
+            .filter(|(t, ..)| *t > now)
+            .min_by_key(|v| v.0);
+        if self.height >= 440.
+            && let Some((time, index, e, b)) = next
+        {
+            let band = area(x, top, w, 86.);
+            let resp = click(ui, band, "next-reset");
+            resp.widget_info(|| {
+                WidgetInfo::labeled(
+                    Role::Button,
+                    true,
+                    format!(
+                        "Next reset, {}, {}, in {}",
+                        e.account.label,
+                        b.label,
+                        until(time)
+                    ),
+                )
+            });
+            box_fill(&p, band, 12, if resp.hovered() { HOVER } else { PANEL });
+            label(&p, x + 15., top + 21., "Next reset", 13., SOFT);
+            bold(
+                &p,
+                x + 15.,
+                top + 51.,
+                format!("in {}", until(time)),
+                22.,
+                TEXT,
+            );
+            let end = band.right() - 15.;
+            let clip = p.with_clip_rect(area(x + 151., top, w - 161., 86.));
+            right(
+                &clip,
+                end,
+                top + 21.,
+                format!("{}   ·   {}", e.account.label, b.label),
+                13.,
+                TEXT,
+            );
+            right(
+                &clip,
+                end,
+                top + 44.,
+                if b.unit == "%" {
+                    format!("{} used", reading(b))
+                } else {
+                    reading(b)
+                },
+                13.,
+                tint(Some(b.status)),
+            );
+            if notifications::bucket_used_pct(b).is_some() {
+                meter(&p, end - 154., top + 64., 154., b);
+            }
+            if resp.clicked() {
+                return Some(TrayAction::OpenFromNotification {
+                    account_id: Some(accounts[index].account.id.clone()),
+                });
+            }
+            top += 95.;
+        }
+        if self.height >= 480.
+            && let Some((_, e)) = quotas
+                .filter(|(_, e)| e.account.provider == models::ProviderKind::Codex)
+                .max_by_key(|(_, e)| e.banked())
+        {
+            let summary = area(x, top - 3., w, 27.);
+            let resp = click(ui, summary, "banked-details");
+            resp.widget_info(|| {
+                WidgetInfo::labeled(
+                    Role::Button,
+                    true,
+                    format!("{} · {}", e.account.label, e.plan_info()),
+                )
+            });
+            if resp.hovered() {
+                p.rect_filled(summary, 6, HOVER);
+            }
+            if resp.clicked() {
+                return Some(TrayAction::OpenFromNotification {
+                    account_id: Some(e.account.id.clone()),
+                });
+            }
+            let caption = e.plan_info();
+            let width = p
+                .layout_no_wrap(caption.clone(), FontId::proportional(13.), SOFT)
+                .size()
+                .x;
+            let name = p.with_clip_rect(area(x, top - 3., (w - width - 16.).max(1.), 26.));
+            label(
+                &name,
+                x + 6.,
+                top + 10.,
+                e.account.label.as_str(),
+                13.,
+                TEXT,
+            );
+            right(
+                &p,
+                x + w - 6.,
+                top + 10.,
+                caption,
+                13.,
+                if e.banked().unwrap_or(0) == 0 {
+                    SOFT
+                } else {
+                    MINT
+                },
+            );
+            top += 32.;
+        }
         let alerts = accounts.iter().filter(|e| e.priority() < 2).count();
         let old = self.filter;
         self.filter = segment_with_badges(
@@ -211,7 +322,13 @@ impl Dropdown {
                     }
             })
             .collect();
-        rows.sort_by_key(|(_, e)| e.priority());
+        rows.sort_by_key(|(_, e)| {
+            (
+                e.category() != 1,
+                e.priority(),
+                std::cmp::Reverse(e.banked()),
+            )
+        });
         let list = Rect::from_min_max(pos2(10., top + 43.), pos2(r.right() - 10., footer - 27.));
         if rows.is_empty() {
             centered(&p, list.center(), "Nothing to show", 14., SOFT);
@@ -282,6 +399,7 @@ impl Dropdown {
                     glyph(p, center, 4, SOFT);
                 }
                 if expanded {
+                    ui.colored_label(MINT, e.plan_info());
                     if let Some(note) = e.notice() {
                         ui.colored_label(GOLD, note);
                     }
@@ -336,6 +454,17 @@ impl Preview {
     fn handle_action(&mut self, ctx: &Context, action: TrayAction) {
         match action {
             TrayAction::ToggleHud { anchor } => self.dropdown.toggle(ctx, anchor),
+            TrayAction::OpenFromNotification {
+                account_id: Some(account_id),
+            } => {
+                self.handle_action(ctx, TrayAction::OpenDashboard);
+                self.detail = self.data.as_ref().and_then(|d| {
+                    d.status
+                        .accounts
+                        .iter()
+                        .position(|e| e.account.id == account_id)
+                });
+            }
             TrayAction::OpenDashboard => {
                 self.dropdown.close(ctx);
                 self.dropdown.hidden = false;
@@ -353,7 +482,7 @@ impl Preview {
                 ctx.send_viewport_cmd(ViewportCommand::Close);
             }
             #[cfg(target_os = "macos")]
-            TrayAction::DismissHud => self.dropdown.close(ctx),
+            TrayAction::DismissHud => self.dropdown.dismiss(ctx),
             _ => {}
         }
     }
@@ -430,7 +559,7 @@ impl Preview {
             self.dropdown.configured = tray::configure_macos_hud_window();
         }
         if close {
-            self.dropdown.close(ctx);
+            self.dropdown.dismiss(ctx);
         }
         if let Some(action) = action {
             self.handle_action(ctx, action);
@@ -442,6 +571,22 @@ impl Preview {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn automatic_dismissal_then_icon_release_stays_closed() {
+        let ctx = Context::default();
+        let mut d = Dropdown::default();
+        let anchor = Some(tray::TrayClickAnchor {
+            icon_center_x_px: 200.,
+            icon_bottom_y_px: 32.,
+        });
+        d.toggle(&ctx, anchor);
+        d.dismiss(&ctx);
+        d.toggle(&ctx, anchor);
+        assert!(!d.open);
+        d.toggle(&ctx, anchor);
+        assert!(d.open);
+        d.close(&ctx);
+    }
     #[test]
     fn repeated_icon_clicks_alternate_between_open_and_closed() {
         let ctx = Context::default();

@@ -11,11 +11,16 @@ use std::collections::BTreeMap;
 pub struct Usage {
     pub cost_usd: f64,
     pub sessions: i64,
+    // Input, output, cache reads, cache writes.
+    pub tokens: [i64; 4],
 }
 impl std::ops::AddAssign for Usage {
     fn add_assign(&mut self, other: Self) {
         self.cost_usd += other.cost_usd;
         self.sessions += other.sessions;
+        for (total, n) in self.tokens.iter_mut().zip(other.tokens) {
+            *total += n;
+        }
     }
 }
 
@@ -139,7 +144,8 @@ fn provider_id(id: &str) -> &str {
 // Only date, provider, count and sum leave SQLite.
 const DAILY: &str = r#"
 WITH usage AS (
-    SELECT session_id, SUM(cost_usd) cost,
+    SELECT session_id, SUM(cost_usd) cost, SUM(input_tokens) inp, SUM(output_tokens) outp,
+           SUM(cache_read_tokens) reads, SUM(cache_creation_tokens) writes,
            SUM(input_tokens+output_tokens+cache_creation_tokens+cache_read_tokens) tokens
     FROM token_usage GROUP BY session_id
 ), ranked AS (
@@ -148,7 +154,7 @@ WITH usage AS (
            THEN date(s.first_timestamp/1000,'unixepoch','localtime') END day,
            COALESCE(CASE WHEN s.provider <> 'codex' THEN s.parent_session_id END,
                     s.session_id,s.file_path) logical_id,
-           COALESCE(u.cost,0) cost,
+           COALESCE(u.cost,0) cost, u.inp,u.outp,u.reads,u.writes,
            CASE WHEN s.provider='codex' THEN ROW_NUMBER() OVER (
                PARTITION BY s.provider,s.project_name,COALESCE(s.source_key,s.session_id,s.file_path)
                ORDER BY COALESCE(u.tokens,0) DESC, COALESCE(s.last_timestamp,s.first_timestamp,0) DESC,s.id DESC
@@ -156,10 +162,13 @@ WITH usage AS (
     FROM sessions s LEFT JOIN usage u ON u.session_id=s.id WHERE s.superseded_by IS NULL
 ), appearances AS (
     SELECT provider,day,SUM(CASE WHEN rank=1 THEN cost ELSE 0 END) cost,
+           SUM(inp) FILTER (WHERE rank=1) inp, SUM(outp) FILTER (WHERE rank=1) outp,
+           SUM(reads) FILTER (WHERE rank=1) reads, SUM(writes) FILTER (WHERE rank=1) writes,
            LAG(day) OVER (PARTITION BY provider,project_name,logical_id ORDER BY day NULLS LAST) prior
     FROM ranked GROUP BY provider,project_name,logical_id,day
 )
-SELECT provider,day,COUNT(*),SUM(cost),prior
+SELECT provider,day,COUNT(*),SUM(cost),prior,COALESCE(SUM(inp),0),COALESCE(SUM(outp),0),
+       COALESCE(SUM(reads),0),COALESCE(SUM(writes),0)
 FROM appearances GROUP BY provider,day,prior
 "#;
 
@@ -181,6 +190,7 @@ fn aggregate(db: &Connection, today: NaiveDate) -> anyhow::Result<History> {
             Usage {
                 sessions: row.get(2)?,
                 cost_usd: row.get(3)?,
+                tokens: [row.get(5)?, row.get(6)?, row.get(7)?, row.get(8)?],
             },
             row.get::<_, Option<String>>(4)?,
         ))
@@ -247,10 +257,10 @@ fn aggregate(db: &Connection, today: NaiveDate) -> anyhow::Result<History> {
                     ));
                 }
             } else {
-                s.undated.cost_usd += usage.cost_usd;
-                if prior.is_none() {
-                    s.undated.sessions += usage.sessions;
-                }
+                s.undated += Usage {
+                    sessions: if prior.is_none() { usage.sessions } else { 0 },
+                    ..usage
+                };
             }
         }
     }
@@ -309,6 +319,8 @@ mod tests {
         assert_eq!(sum(Period::Fortnight), (3, 14.));
         assert_eq!(sum(Period::All), (4, 32.));
         assert_eq!(sum(Period::Custom(today, today - Days::new(20))), (3, 24.));
+        assert_eq!(h.total(Period::Week, &h.combined).tokens, [12, 0, 0, 0]);
+        assert_eq!(h.total(Period::All, &h.combined).tokens, [32, 0, 0, 0]);
         assert_eq!(h.providers.len(), 3);
     }
 }
