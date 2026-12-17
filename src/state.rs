@@ -71,6 +71,7 @@ pub(crate) enum BackendEvent {
     UpdateReadyToReload(crate::updater::PreparedRelaunch),
     #[cfg(feature = "updater")]
     UpdateInstallFailed {
+        channel: crate::models::UpdateChannel,
         release_id: String,
         error: String,
     },

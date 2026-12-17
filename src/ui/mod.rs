@@ -489,6 +489,7 @@ impl BurnrateApp {
         self.update_state.up_to_date_note = None;
         self.auto_install_failed_release_id = None;
 
+        let channel = self.settings.update_channel;
         let tx = self.event_tx.clone();
         let wake = Arc::clone(&self.wake_ui);
         self.runtime.spawn(async move {
@@ -505,6 +506,7 @@ impl BurnrateApp {
                 }
                 Err(err) => {
                     let _ = tx.send(BackendEvent::UpdateInstallFailed {
+                        channel,
                         release_id: info.release_id,
                         error: format!("{err:#}"),
                     });
@@ -517,6 +519,7 @@ impl BurnrateApp {
     #[cfg(feature = "updater")]
     fn is_busy_for_auto_reload(&self) -> bool {
         self.account_editor.is_some()
+            || self.workspace.picking_provider()
             || self.login_ui.is_some()
             || self.confirm_delete_id.is_some()
             || self.hud_open
@@ -1384,8 +1387,18 @@ impl BurnrateApp {
                     }
                 }
                 #[cfg(feature = "updater")]
-                BackendEvent::UpdateInstallFailed { release_id, error } => {
+                BackendEvent::UpdateInstallFailed {
+                    channel,
+                    release_id,
+                    error,
+                } => {
                     self.update_state.installing = None;
+                    // An IPC client may change channels during the download. Never
+                    // offer to retry a release from the previous channel.
+                    if channel != self.settings.update_channel {
+                        self.update_channel_changed();
+                        continue;
+                    }
                     self.update_state.error = Some(error);
                     self.auto_install_failed_release_id = Some(release_id);
                 }

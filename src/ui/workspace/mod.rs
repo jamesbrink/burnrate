@@ -96,6 +96,10 @@ fn logo(ui: &Ui, center: Pos2, size: f32) {
 }
 
 impl Workspace {
+    #[cfg(feature = "updater")]
+    pub(super) fn picking_provider(&self) -> bool {
+        self.manage.picker
+    }
     pub(super) fn reset_navigation(&mut self) {
         self.detail = None;
         self.manage.picker = false;
@@ -142,7 +146,7 @@ impl Workspace {
                     self.source = source.and_then(|old| {
                         h.as_ref()?.providers.iter().position(|p| p.ids == old.ids)
                     });
-                    self.details.invalidate();
+                    self.details.history_changed(self.history.take());
                     self.brush.cancel();
                     self.history = h;
                 }

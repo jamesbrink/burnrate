@@ -14,9 +14,22 @@ pub(super) struct Details {
     content: Option<Content>,
     expanded: Option<usize>,
     browser: explore::Browser,
+    pinned: Option<History>,
 }
 impl Details {
+    // While drilling down, the catalog, dates and provider indexes must stay
+    // together. Pin at most one previous series until Back returns to the list.
+    pub(super) fn history_changed(&mut self, previous: Option<History>) {
+        if self.browser.is_open() {
+            if self.pinned.is_none() {
+                self.pinned = previous;
+            }
+        } else {
+            self.invalidate();
+        }
+    }
     pub(super) fn invalidate(&mut self) {
+        self.pinned = None;
         self.key = None;
         self.content = None;
         self.expanded = None;
@@ -295,7 +308,13 @@ pub(super) fn show(
 }
 
 impl Details {
-    pub(super) fn detail(&mut self, ui: &mut Ui, rect: Rect, h: &History) -> bool {
+    pub(super) fn detail(&mut self, ui: &mut Ui, rect: Rect, history: Option<&History>) -> bool {
+        if self.pinned.is_some() && !self.browser.is_open() {
+            self.invalidate();
+        }
+        let Some(h) = self.pinned.as_ref().or(history) else {
+            return false;
+        };
         if let (Some((period, index, _)), Some(Content::Catalog(c))) = (self.key, &self.content) {
             return self.browser.detail(ui, rect, c, h, period, index);
         }

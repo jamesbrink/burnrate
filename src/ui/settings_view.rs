@@ -833,6 +833,9 @@ pub(crate) fn render_settings(
                             ui.label("Release channel");
                         },
                         |ui| {
+                            if update_state.installing.is_some() || update_state.pending_relaunch.is_some() {
+                                ui.disable();
+                            }
                             if widgets::segmented_control(
                                 ui,
                                 palette,

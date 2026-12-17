@@ -460,9 +460,7 @@ impl Workspace {
         p.circle_filled(focus, 3., palette().panel);
     }
     pub(super) fn insights(&mut self, ui: &mut Ui, r: Rect, h: Option<&History>) {
-        if let Some(history) = h
-            && self.details.detail(ui, r, history)
-        {
+        if self.details.detail(ui, r, h) {
             return;
         }
         let height = (r.height() * 0.48).clamp(270., 380.);

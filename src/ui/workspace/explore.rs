@@ -220,6 +220,10 @@ impl Line<'_> {
     }
 }
 impl Browser {
+    pub(super) fn is_open(&self) -> bool {
+        !self.trail.is_empty()
+    }
+
     fn open(&mut self, model: bool, i: usize) {
         self.scoped = !self.trail.is_empty() && !self.trail.contains(&(model, i));
         if let Some(j) = self.trail.iter().position(|v| *v == (model, i)) {
