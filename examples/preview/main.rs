@@ -3,6 +3,8 @@ mod accounts;
 mod breakdown;
 mod brush;
 mod chart;
+mod explore;
+mod explore_data;
 mod history;
 use history::{History, Period, Span};
 mod dropdown;

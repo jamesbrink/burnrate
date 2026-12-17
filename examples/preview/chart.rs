@@ -3,7 +3,7 @@ use chrono::Datelike;
 use history::{Provider, Usage};
 
 impl Provider {
-    fn color(&self) -> Color32 {
+    pub(super) fn color(&self) -> Color32 {
         use models::ProviderKind::*;
         match self.provider {
             Some(ClaudeCode) => PEACH,
@@ -432,6 +432,11 @@ impl Preview {
         p.circle_filled(focus, 3., PANEL);
     }
     pub(super) fn insights(&mut self, ui: &mut Ui, r: Rect, h: Option<&History>) {
+        if let Some(history) = h
+            && self.details.detail(ui, r, history)
+        {
+            return;
+        }
         let height = (r.height() * 0.48).clamp(270., 380.);
         let side = (r.width() * 0.35).clamp(335., 476.);
         let x = r.right() - side;
