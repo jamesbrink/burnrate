@@ -326,7 +326,18 @@ impl Browser {
                 glyph(p, pos2(x + 26., y), 4, palette().soft);
                 x += 38.;
             }
-            let text = fitted(p, name, 14., ((end - x) * 0.42).min(225.), palette().peach);
+            let caption = if level > 0 && !self.scoped {
+                format!("Back to {name}")
+            } else {
+                name.to_owned()
+            };
+            let text = fitted(
+                p,
+                &caption,
+                14.,
+                ((end - x) * 0.42).min(225.),
+                palette().peach,
+            );
             let rect = area(x, y - 17., text.size().x + 16., 34.);
             let resp = click(ui, rect, ("ancestor", level));
             resp.widget_info(|| {
@@ -343,7 +354,17 @@ impl Browser {
             if resp.on_hover_text(format!("Return to {name}")).clicked() {
                 destination = Some(level);
             }
-            glyph(p, pos2(rect.right() + 9., y), 4, palette().soft);
+            if level > 0 && !self.scoped {
+                let divider = pos2(rect.right() + 9., y);
+                line(
+                    p,
+                    divider - vec2(0., 10.),
+                    divider + vec2(0., 10.),
+                    palette().rule,
+                );
+            } else {
+                glyph(p, pos2(rect.right() + 9., y), 4, palette().soft);
+            }
             x = rect.right() + 21.;
         }
         if let Some(level) = destination {
@@ -383,10 +404,11 @@ impl Browser {
                 (i, parent_idx)
             })
         });
-        let mut height = (r.height() * 0.31).clamp(if pair.is_some() { 192. } else { 166. }, 244.);
+        let minimum = if pair.is_some() { 192. } else { 166. };
+        let mut height = (r.height() * 0.31).clamp(minimum, 244.);
         // Fit a short breakdown by borrowing space from the graph before scrolling.
         let fit = r.height() - 244. - 36. * item.related.len() as f32;
-        if fit >= if pair.is_some() { 192. } else { 170. } {
+        if fit >= minimum {
             height = height.min(fit);
         }
         let card = area(r.left(), r.top() + 57., r.width(), height);
@@ -488,7 +510,10 @@ impl Browser {
             .iter()
             .map(|u| usage_value(*u, self.metric))
             .fold(0., f64::max);
-        let max = if max == 0. { 1. } else { max };
+        // Round the scale up, leaving exact daily values in the hover readout.
+        let half = (max * 0.5).max(if self.metric == 0 { 0.01 } else { 1. });
+        let step = 10f64.powf(half.log10().floor());
+        let max = (half / step).ceil() * step * 2.;
         for fraction in [0., 0.5, 1.] {
             let tick = max * fraction;
             if fraction == 0.5 && ((self.metric != 0 && tick.fract() != 0.) || max < 0.02) {
