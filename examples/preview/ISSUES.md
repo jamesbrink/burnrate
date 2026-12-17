@@ -10,4 +10,4 @@
 | Account edits | A failed status reload after a successful mutation could prompt a duplicate submission. | Fixed. Only the read is retried. |
 | Preferences | An in-flight history load could restore insights after disabling them. | Fixed. |
 | Subscription | An unverified login could inherit a cached Antigravity tier. | Fixed. Require the current CLI identity. |
-| Insights | Crossing between projects and models changed the scope without showing the path. | Fixed with clickable ancestors and explicit scope labels. |
+| Insights | Crossing between projects and models changed the scope without showing the path. | Keep the selected project or model by default. Use the scope switch to see all, and clickable ancestors to return. |

@@ -11,6 +11,7 @@ use super::{
 pub(super) struct Browser {
     trail: Vec<(bool, usize)>,
     section: usize,
+    scoped: bool,
     metric: usize,
 }
 fn items(c: &Catalog, models: bool) -> &[Item] {
@@ -220,6 +221,7 @@ impl Line<'_> {
 }
 impl Browser {
     fn open(&mut self, model: bool, i: usize) {
+        self.scoped = !self.trail.is_empty() && !self.trail.contains(&(model, i));
         if let Some(j) = self.trail.iter().position(|v| *v == (model, i)) {
             self.trail.truncate(j);
         }
@@ -346,26 +348,20 @@ impl Browser {
         }
         if let Some(level) = destination {
             self.trail.truncate(level);
+            self.scoped = false;
             self.section = 0;
             ui.ctx().request_repaint();
             return true;
         }
         symbol(p, area(x, y - 17., 34., 34.), model, tint);
         x += 45.;
-        let scope = if model { "All projects" } else { "All models" };
-        let scope_width = if parent.is_some() { 109. } else { 0. };
-        let name = fitted(p, &item.name, 21., end - x - scope_width, palette().text);
+        let name = fitted(p, &item.name, 21., end - x, palette().text);
         let rect = Rect::from_min_size(pos2(x, y - name.size().y / 2.), name.size());
         if name.elided {
             ui.interact(rect, ui.make_persistent_id("detail-name"), Sense::hover())
                 .on_hover_text(&item.name);
         }
         p.galley(rect.min, name, palette().text);
-        if parent.is_some() {
-            let chip = area(rect.right() + 12., y - 13., 94., 26.);
-            p.rect_filled(chip, 7, tint.gamma_multiply(0.12));
-            centered(p, chip.center(), scope, 13., tint);
-        }
         right(
             p,
             r.right(),
@@ -379,39 +375,58 @@ impl Browser {
             palette().soft,
         );
 
-        let mut height = (r.height() * 0.31).clamp(166., 244.);
+        let pair = depth.checked_sub(2).and_then(|j| {
+            let parent_idx = self.trail[j].1;
+            c.pairs.get(&if model {
+                (parent_idx, i)
+            } else {
+                (i, parent_idx)
+            })
+        });
+        let mut height = (r.height() * 0.31).clamp(if pair.is_some() { 192. } else { 166. }, 244.);
         // Fit a short breakdown by borrowing space from the graph before scrolling.
         let fit = r.height() - 244. - 36. * item.related.len() as f32;
-        if fit >= 170. {
+        if fit >= if pair.is_some() { 192. } else { 170. } {
             height = height.min(fit);
         }
         let card = area(r.left(), r.top() + 57., r.width(), height);
         box_fill(p, card, 15, palette().panel);
         let x = card.left() + 22.;
         let y = card.top() + 26.;
+        if pair.is_some() {
+            let choices = if model {
+                ["This project", "All projects"]
+            } else {
+                ["This model", "All models"]
+            };
+            let selected = segment(
+                ui,
+                area(x, y + 55., 268., 31.),
+                "detail-scope",
+                &choices,
+                usize::from(!self.scoped),
+            );
+            if (selected == 0) != self.scoped {
+                self.scoped = selected == 0;
+                self.section = 0;
+                ui.ctx().request_repaint();
+            }
+        }
+        let item = if self.scoped {
+            pair.unwrap_or(item)
+        } else {
+            item
+        };
         label(p, x, y, "Estimated API equivalent", 13., palette().soft);
         bold(
             p,
             x,
-            y + 35.,
+            y + 31.,
             money(item.total.cost_usd),
             30.,
             palette().text,
         );
-        if let Some(previous) = parent
-            && let Some((_, pair)) = item
-                .related
-                .iter()
-                .find(|(idx, _)| *idx == self.trail[depth - 2].1)
-        {
-            let caption = if model {
-                format!("{} in {previous}", money(pair.cost_usd))
-            } else {
-                format!("{} with {previous}", money(pair.cost_usd))
-            };
-            let text = fitted(p, &caption, 13., 277., palette().soft);
-            p.galley(pos2(x, y + 64. - text.size().y / 2.), text, palette().soft);
-        } else {
+        if parent.is_none() {
             label(
                 p,
                 x,
@@ -429,8 +444,19 @@ impl Browser {
             ("Sessions", item.total.sessions.to_string()),
             ("Active days", item.daily.len().to_string()),
             (
-                if model { "Projects" } else { "Models" },
-                item.related.len().to_string(),
+                if self.scoped {
+                    "Providers"
+                } else if model {
+                    "Projects"
+                } else {
+                    "Models"
+                },
+                if self.scoped {
+                    item.providers.len()
+                } else {
+                    item.related.len()
+                }
+                .to_string(),
             ),
         ];
         for (j, (k, v)) in stats.iter().enumerate() {
@@ -603,7 +629,9 @@ impl Browser {
         let body = Rect::from_min_max(pos2(r.left(), strip.bottom() + 14.), r.max);
         box_fill(p, body, 15, palette().panel);
         let y = body.top() + 27.;
-        let tabs = if model {
+        let tabs = if self.scoped {
+            &["Providers", "Worktrees"][..]
+        } else if model {
             &["Projects", "Providers"][..]
         } else {
             &["Models", "Providers", "Worktrees"][..]
@@ -617,6 +645,7 @@ impl Browser {
             self.section,
         );
         let heading = match (model, self.section) {
+            _ if self.scoped => format!("{} in {}", tabs[self.section], item.name),
             (true, 0) => format!("Projects using {}", item.name),
             (true, _) => format!("Providers serving {}", item.name),
             (false, _) => format!("{} in {}", tabs[self.section], item.name),
@@ -632,59 +661,84 @@ impl Browser {
         header(p, list, tabs[self.section]);
         let rows = Rect::from_min_max(list.min + vec2(0., 31.), list.max);
         let related = items(c, !model);
-        let section = self.section;
+        let section = self.section + usize::from(self.scoped);
         let count = [
             item.related.len(),
             item.providers.len(),
             item.worktrees.len(),
         ][section];
         let height = ((rows.height() - 1.) / count.max(1) as f32).clamp(36., 48.);
-        accounts::scroll(ui, rows, &format!("related-{model}-{i}-{section}"), |ui| {
-            if section == 0 {
-                for &(idx, u) in &item.related {
-                    let target = &related[idx];
-                    if (Line {
-                        name: &target.name,
-                        model: !model,
-                        usage: u,
-                        cost: item.total.cost_usd,
-                        color: tint,
-                        link: true,
-                    })
-                    .draw(ui, height)
-                    {
-                        self.open(!model, idx);
-                        ui.ctx().request_repaint();
+        accounts::scroll(
+            ui,
+            rows,
+            &format!("related-{:?}-{section}", self.trail),
+            |ui| {
+                if section == 0 {
+                    for &(idx, u) in &item.related {
+                        let target = &related[idx];
+                        if (Line {
+                            name: &target.name,
+                            model: !model,
+                            usage: u,
+                            cost: item.total.cost_usd,
+                            color: tint,
+                            link: true,
+                        })
+                        .draw(ui, height)
+                        {
+                            self.open(!model, idx);
+                            ui.ctx().request_repaint();
+                        }
                     }
-                }
-                if item.related.is_empty() {
-                    ui.label("No attributed usage in this range.");
-                }
-            } else {
-                let list = if section == 1 {
-                    &item.providers
+                    if item.related.is_empty() {
+                        ui.label("No attributed usage in this range.");
+                    }
                 } else {
-                    &item.worktrees
-                };
-                for (name, u) in list {
-                    let provider = h.providers.iter().find(|p| p.ids.contains(name));
-                    Line {
-                        name: provider
-                            .filter(|_| section == 1)
-                            .map_or(name.as_str(), |p| &p.display_name),
-                        model: section == 1,
-                        usage: *u,
-                        cost: item.total.cost_usd,
-                        color: provider.map_or(tint, |p| p.color()),
-                        link: false,
+                    let list = if section == 1 {
+                        &item.providers
+                    } else {
+                        &item.worktrees
+                    };
+                    for (name, u) in list {
+                        let provider = h.providers.iter().find(|p| p.ids.contains(name));
+                        Line {
+                            name: provider
+                                .filter(|_| section == 1)
+                                .map_or(name.as_str(), |p| &p.display_name),
+                            model: section == 1,
+                            usage: *u,
+                            cost: item.total.cost_usd,
+                            color: provider.map_or(tint, |p| p.color()),
+                            link: false,
+                        }
+                        .draw(ui, height);
                     }
-                    .draw(ui, height);
+                    if list.is_empty() {
+                        ui.label("No worktrees recorded for this project.");
+                    }
                 }
-                if list.is_empty() {
-                    ui.label("No worktrees recorded for this project.");
-                }
-            }
-        });
+            },
+        );
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn crossing_between_lists_preserves_scope_and_returning_removes_cycles() {
+        for model in [false, true] {
+            let mut browser = Browser::default();
+            browser.open(model, 3);
+            assert!(!browser.scoped);
+            browser.open(!model, 7);
+            assert!(browser.scoped);
+            browser.scoped = false;
+            browser.open(model, 3);
+            assert_eq!(browser.trail, vec![(model, 3)]);
+            assert!(!browser.scoped);
+        }
     }
 }

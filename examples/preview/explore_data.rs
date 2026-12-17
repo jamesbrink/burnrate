@@ -13,6 +13,8 @@ use std::{collections::BTreeMap, path::PathBuf};
 pub struct Catalog {
     pub projects: Vec<Item>,
     pub models: Vec<Item>,
+    /// Filtered project/model intersections keyed by ranked indices.
+    pub pairs: BTreeMap<(usize, usize), Item>,
 }
 
 #[derive(Debug, Default)]
@@ -214,7 +216,7 @@ fn aggregate(db: &Connection, f: &ResolvedFilter, today: NaiveDate) -> anyhow::R
     let mut rows = stmt.query(params_from_iter(binds))?;
     let mut projects = BTreeMap::<String, Group>::new();
     let mut models = BTreeMap::<String, Group>::new();
-    let mut pairs = BTreeMap::<(String, String), Counter>::new();
+    let mut pairs = BTreeMap::<(String, String), Group>::new();
     while let Some(row) = rows.next()? {
         let logical = row.get(0)?;
         let provider: String = row.get(1)?;
@@ -232,8 +234,13 @@ fn aggregate(db: &Connection, f: &ResolvedFilter, today: NaiveDate) -> anyhow::R
         };
         let group = projects.entry(project.clone()).or_default();
         group.add(logical, day, &provider, usage);
-        if let Some(wt) = worktree.filter(|s| !s.is_empty()) {
-            group.worktrees.entry(wt).or_default().add(logical, usage);
+        let worktree = worktree.filter(|s| !s.is_empty());
+        if let Some(wt) = &worktree {
+            group
+                .worktrees
+                .entry(wt.clone())
+                .or_default()
+                .add(logical, usage);
         }
         // As in query_model_usage, aggregate by exact indexed model, not by
         // pricing family. Family names combine distinct models and revisions.
@@ -242,10 +249,11 @@ fn aggregate(db: &Connection, f: &ResolvedFilter, today: NaiveDate) -> anyhow::R
                 .entry(model.clone())
                 .or_default()
                 .add(logical, day, &provider, usage);
-            pairs
-                .entry((project, model))
-                .or_default()
-                .add(logical, usage);
+            let pair = pairs.entry((project, model)).or_default();
+            pair.add(logical, day, &provider, usage);
+            if let Some(wt) = worktree {
+                pair.worktrees.entry(wt).or_default().add(logical, usage);
+            }
         }
     }
     let (mut projects, by_project) = ranked_items(projects, project_name);
@@ -257,16 +265,23 @@ fn aggregate(db: &Connection, f: &ResolvedFilter, today: NaiveDate) -> anyhow::R
             label
         }
     });
-    for ((project, model), counter) in pairs {
+    let mut ranked_pairs = BTreeMap::new();
+    for ((project, model), group) in pairs {
         let p = by_project[&project];
         let m = by_model[&model];
-        projects[p].related.push((m, counter.usage));
-        models[m].related.push((p, counter.usage));
+        let pair = group.finish(projects[p].name.clone());
+        projects[p].related.push((m, pair.total));
+        models[m].related.push((p, pair.total));
+        ranked_pairs.insert((p, m), pair);
     }
     for item in projects.iter_mut().chain(&mut models) {
         sort_usage(&mut item.related);
     }
-    Ok(Catalog { models, projects })
+    Ok(Catalog {
+        models,
+        projects,
+        pairs: ranked_pairs,
+    })
 }
 
 #[cfg(test)]
@@ -387,6 +402,16 @@ mod tests {
         assert_eq!(model.related[1].0, 1);
         assert_eq!(model.related[1].1.cost_usd, 6.);
         assert_eq!(model.total.sessions, 2);
+        let linked = &catalog.pairs[&(0, 1)];
+        assert_eq!(linked.total.tokens, model.related[0].1.tokens);
+        assert_eq!(linked.total.cost_usd, model.related[0].1.cost_usd);
+        assert_eq!(linked.total.sessions, 1);
+        assert_eq!(linked.providers.len(), 1);
+        assert_eq!(linked.providers[0].1.tokens, linked.total.tokens);
+        assert_eq!(
+            linked.daily.values().map(|v| v.cost_usd).sum::<f64>(),
+            linked.total.cost_usd
+        );
         assert!(!format!("{catalog:?}").contains("/a/"));
         for f in [
             f,
