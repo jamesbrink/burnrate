@@ -267,7 +267,9 @@ impl Preview {
         } else {
             "No snapshot".into()
         };
-        right(p, r.right() - 76., y, stamp, 13., palette().soft);
+        if r.width() >= 1010. {
+            right(p, r.right() - 76., y, stamp, 13., palette().soft);
+        }
         let refresh = area(r.right() - 62., y - 17., 34., 34.);
         let resp = click(ui, refresh, "reload")
             .on_hover_text("Reload cached accounts and update local history with Scriber.");
@@ -458,7 +460,10 @@ impl eframe::App for Preview {
 }
 
 fn main() -> eframe::Result {
-    let show_dashboard = std::env::args().any(|arg| arg == "--show");
+    let quick = std::env::args().any(|arg| arg == "--quick");
+    let show_dashboard = !quick
+        && (std::env::args().any(|arg| arg == "--show")
+            || read::<models::AppSettings>(&["settings", "get"]).is_ok_and(|s| !s.start_in_tray));
     let options = eframe::NativeOptions {
         viewport: ViewportBuilder::default()
             // eframe sets the Dock image at runtime, overriding the bundle icon.
@@ -484,7 +489,10 @@ fn main() -> eframe::Result {
             app.dropdown.hidden = !show_dashboard && app.dropdown.installed();
             cc.egui_ctx
                 .send_viewport_cmd(ViewportCommand::Visible(!app.dropdown.hidden));
-            if std::env::args().any(|a| a == "--quick") {
+            if app.dropdown.hidden {
+                tray::apply_activation_policy(true);
+            }
+            if quick {
                 app.dropdown.toggle(&cc.egui_ctx, None);
             }
             app.reload(&cc.egui_ctx);

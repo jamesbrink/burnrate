@@ -14,6 +14,7 @@ pub(super) struct Dropdown {
     configured: bool,
     focused: bool,
     quitting: bool,
+    menu_patched: bool,
     destination: Option<usize>,
     position: Option<Pos2>,
     height: f32,
@@ -516,7 +517,10 @@ impl Preview {
             }
             TrayAction::OpenDashboard => {
                 self.dropdown.close(ctx);
-                self.dropdown.hidden = false;
+                if self.dropdown.hidden {
+                    tray::apply_activation_policy(false);
+                    self.dropdown.hidden = false;
+                }
                 self.page = 0;
                 self.detail = None;
                 tray::activate_app();
@@ -536,6 +540,9 @@ impl Preview {
         }
     }
     pub fn tray_events(&mut self, ctx: &Context) {
+        if self.dropdown.installed() && !self.dropdown.menu_patched {
+            self.dropdown.menu_patched = tray::configure_macos_cmd_q_hides_to_tray();
+        }
         while let Some(action) = self
             .dropdown
             .events
@@ -546,11 +553,19 @@ impl Preview {
         }
         if !self.dropdown.quitting
             && self.dropdown.handle.is_some()
-            && ctx.input(|i| i.viewport().close_requested())
+            && ctx.input_mut(|i| {
+                i.viewport().close_requested()
+                    || i.consume_key(Modifiers::COMMAND, Key::Q)
+                    || i.consume_key(Modifiers::COMMAND, Key::W)
+            })
         {
-            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+            if ctx.input(|i| i.viewport().close_requested()) {
+                ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+            }
+            self.dropdown.close(ctx);
             ctx.send_viewport_cmd(ViewportCommand::Visible(false));
             self.dropdown.hidden = true;
+            tray::apply_activation_policy(true);
         }
         if self.dropdown.open || self.dropdown.close_pass {
             ctx.send_viewport_cmd(ViewportCommand::RequestPaintWhileHidden);
