@@ -237,7 +237,10 @@ body:has(.landing dialog[open]) { overflow: hidden; }
   .open-screen { border-radius: 9px; aspect-ratio: 1.22; }
   /* Focus each thumbnail on its feature. The viewer keeps the entire capture. */
   .open-screen img { position: absolute; max-width: none; width: 215%; left: 0; top: -16%; }
-  .open-screen[data-screen="release"] img { left: -34%; top: -32%; width: 242%; }
+  /* Keep both summary tiles and the full quota card, including “% left”. */
+  .open-screen[data-screen="release"] { aspect-ratio: 1.25; }
+  .open-screen[data-screen="release"] img { left: -42.6%; top: -18%; width: 242.5%; }
+  .open-screen[data-screen="release"] .enlarge { top: 33%; right: 3%; bottom: auto; transform: translateY(-50%); }
   .open-screen[data-screen="insights"] img { width: 161%; top: -12%; }
   .open-screen:is([data-screen="picker"],[data-screen="quota"]) img { width: 188%; top: -26%; left: -44%; }
   .open-screen:is([data-screen="project"],[data-screen="model"]) img { top: -16%; }
