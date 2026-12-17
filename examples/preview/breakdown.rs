@@ -111,10 +111,7 @@ fn query(f: &ResolvedFilter, tab: usize) -> anyhow::Result<Content> {
                 ("Cache reads", tokens(t.cache_read_tokens)),
                 (
                     "Cache writes",
-                    writes(
-                        t.cache_creation_tokens,
-                        f.providers.iter().map(String::as_str),
-                    ),
+                    writes(t.cache_creation_tokens, t.cache_write_coverage),
                 ),
                 (
                     "Cache hit rate",
@@ -306,19 +303,23 @@ impl Details {
     }
 }
 
-pub(super) const WRITE_NOTE: &str = "Only recorded cache writes are counted. Some logs omit this counter. Uncached input does not tell us how many tokens were written.";
+pub(super) const WRITE_NOTE: &str = "Only reported cache writes are counted. A partial count excludes missing samples. Unknown means older records lack coverage data.";
 
-// Scriber 0.18 does not retain field presence. Keep positive counters from
-// any source and avoid claiming that a zero rules out server-side caching.
-pub(super) fn writes<'a>(n: i64, sources: impl IntoIterator<Item = &'a str>) -> String {
-    if n > 0 {
+pub(super) fn writes(n: i64, coverage: scriber::types::CacheWriteCoverage) -> String {
+    if coverage.unknown == 0 && coverage.unreported == 0 && coverage.reported > 0 {
         return tokens(n);
     }
-    let mut sources = sources.into_iter();
-    if sources.next() == Some("antigravity") && sources.all(|v| v == "antigravity") {
+    if n > 0 {
+        return format!("≥{}", tokens(n));
+    }
+    if coverage.reported > 0 {
+        "0 (partial)".into()
+    } else if coverage.unknown > 0 {
+        "Unknown".into()
+    } else if coverage.unreported > 0 {
         "Not reported".into()
     } else {
-        "0 recorded".into()
+        "—".into()
     }
 }
 
@@ -344,11 +345,26 @@ fn activity(p: &Painter, r: Rect, values: &[(&str, String); 8]) {
 mod tests {
     use super::*;
     #[test]
-    fn zero_cache_writes_do_not_imply_missing_reads() {
-        assert_eq!(writes(0, ["codex"]), "0 recorded");
-        assert_eq!(writes(0, ["antigravity"]), "Not reported");
-        assert_eq!(writes(18, ["antigravity"]), "18");
-        assert_eq!(writes(2500, ["codex", "claude"]), "2.50K");
+    fn cache_counts_distinguish_absent_legacy_partial_and_explicit_zero() {
+        use scriber::types::CacheWriteCoverage;
+        let fmt = |n, reported, unreported, unknown| {
+            writes(
+                n,
+                CacheWriteCoverage {
+                    reported,
+                    unreported,
+                    unknown,
+                },
+            )
+        };
+        assert_eq!(fmt(0, 1, 0, 0), "0");
+        assert_eq!(fmt(0, 0, 1, 0), "Not reported");
+        assert_eq!(fmt(0, 0, 0, 1), "Unknown");
+        assert_eq!(fmt(0, 1, 1, 0), "0 (partial)");
+        assert_eq!(fmt(0, 0, 0, 0), "—");
+        assert_eq!(fmt(2500, 2, 0, 0), "2.50K");
+        assert_eq!(fmt(2500, 2, 0, 1), "≥2.50K");
+        assert_eq!(fmt(2500, 2, 1, 0), "≥2.50K");
     }
     #[test]
     fn stale_results_are_discarded_before_the_next_request() {
@@ -439,7 +455,7 @@ fn ranked(db: &IndexStore, filter: &ResolvedFilter) -> anyhow::Result<Vec<Sessio
                 tokens(s.input_tokens),
                 tokens(s.output_tokens),
                 tokens(s.cache_read_tokens),
-                writes(s.cache_creation_tokens, [s.provider.as_str()]),
+                writes(s.cache_creation_tokens, s.cache_write_coverage),
             ],
             cost: s.cost_usd,
         })

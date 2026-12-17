@@ -13,11 +13,13 @@ pub struct Usage {
     pub sessions: i64,
     // Input, output, cache reads, cache writes.
     pub tokens: [i64; 4],
+    pub coverage: scriber::types::CacheWriteCoverage,
 }
 impl std::ops::AddAssign for Usage {
     fn add_assign(&mut self, other: Self) {
         self.cost_usd += other.cost_usd;
         self.sessions += other.sessions;
+        self.coverage.add(other.coverage);
         for (total, n) in self.tokens.iter_mut().zip(other.tokens) {
             *total += n;
         }
@@ -146,6 +148,8 @@ const DAILY: &str = r#"
 WITH usage AS (
     SELECT session_id, SUM(cost_usd) cost, SUM(input_tokens) inp, SUM(output_tokens) outp,
            SUM(cache_read_tokens) reads, SUM(cache_creation_tokens) writes,
+           SUM(cache_write_reported) reported, SUM(cache_write_unreported) unreported,
+           COUNT(*) - COUNT(cache_write_reported) unknown_rows,
            SUM(input_tokens+output_tokens+cache_creation_tokens+cache_read_tokens) tokens
     FROM token_usage GROUP BY session_id
 ), ranked AS (
@@ -154,7 +158,7 @@ WITH usage AS (
            THEN date(s.first_timestamp/1000,'unixepoch','localtime') END day,
            COALESCE(CASE WHEN s.provider <> 'codex' THEN s.parent_session_id END,
                     s.session_id,s.file_path) logical_id,
-           COALESCE(u.cost,0) cost, u.inp,u.outp,u.reads,u.writes,
+           COALESCE(u.cost,0) cost, u.inp,u.outp,u.reads,u.writes,u.reported,u.unreported,u.unknown_rows,
            CASE WHEN s.provider='codex' THEN ROW_NUMBER() OVER (
                PARTITION BY s.provider,s.project_name,COALESCE(s.source_key,s.session_id,s.file_path)
                ORDER BY COALESCE(u.tokens,0) DESC, COALESCE(s.last_timestamp,s.first_timestamp,0) DESC,s.id DESC
@@ -164,13 +168,31 @@ WITH usage AS (
     SELECT provider,day,SUM(CASE WHEN rank=1 THEN cost ELSE 0 END) cost,
            SUM(inp) FILTER (WHERE rank=1) inp, SUM(outp) FILTER (WHERE rank=1) outp,
            SUM(reads) FILTER (WHERE rank=1) reads, SUM(writes) FILTER (WHERE rank=1) writes,
+           SUM(reported) FILTER (WHERE rank=1) reported,
+           SUM(unreported) FILTER (WHERE rank=1) unreported,
+           SUM(unknown_rows) FILTER (WHERE rank=1) unknown_rows,
            LAG(day) OVER (PARTITION BY provider,project_name,logical_id ORDER BY day NULLS LAST) prior
     FROM ranked GROUP BY provider,project_name,logical_id,day
 )
 SELECT provider,day,COUNT(*),SUM(cost),prior,COALESCE(SUM(inp),0),COALESCE(SUM(outp),0),
-       COALESCE(SUM(reads),0),COALESCE(SUM(writes),0)
+       COALESCE(SUM(reads),0),COALESCE(SUM(writes),0),
+       SUM(reported),SUM(unreported),SUM(unknown_rows)
 FROM appearances GROUP BY provider,day,prior
 "#;
+
+// Scriber counts known samples, but unknown coverage is counted per legacy row.
+// A tokenless session adds neither missing samples nor legacy rows.
+pub(super) fn read_coverage(
+    row: &rusqlite::Row<'_>,
+    start: usize,
+) -> rusqlite::Result<scriber::types::CacheWriteCoverage> {
+    let count = |i| row.get::<_, Option<i64>>(i).map(Option::unwrap_or_default);
+    Ok(scriber::types::CacheWriteCoverage {
+        reported: count(start)?,
+        unreported: count(start + 1)?,
+        unknown: count(start + 2)?,
+    })
+}
 
 pub fn load() -> anyhow::Result<History> {
     let mut client = scriber::api::Scriber::new()?;
@@ -191,6 +213,7 @@ fn aggregate(db: &Connection, today: NaiveDate) -> anyhow::Result<History> {
                 sessions: row.get(2)?,
                 cost_usd: row.get(3)?,
                 tokens: [row.get(5)?, row.get(6)?, row.get(7)?, row.get(8)?],
+                coverage: read_coverage(row, 9)?,
             },
             row.get::<_, Option<String>>(4)?,
         ))
@@ -279,7 +302,7 @@ mod tests {
         let db = Connection::open_in_memory().unwrap();
         db.execute_batch("
         CREATE TABLE sessions(id INTEGER,provider,project_name,session_id,parent_session_id,source_key,file_path,first_timestamp,last_timestamp,superseded_by);
-        CREATE TABLE token_usage(session_id,cost_usd,input_tokens,output_tokens,cache_creation_tokens,cache_read_tokens);
+        CREATE TABLE token_usage(session_id,cost_usd,input_tokens,output_tokens,cache_creation_tokens,cache_read_tokens,cache_write_reported,cache_write_unreported);
         ").unwrap();
         let today = NaiveDate::from_ymd_opt(2026, 12, 17).unwrap();
         for (i, provider, project, id, parent, source, age, cost) in [
@@ -305,12 +328,31 @@ mod tests {
             )
             .unwrap();
             db.execute(
-                "INSERT INTO token_usage VALUES(?,?,?,0,0,0)",
+                "INSERT INTO token_usage VALUES(?,?,?,0,0,0,1,0)",
                 [i, cost, cost],
             )
             .unwrap();
         }
+        db.execute_batch("UPDATE token_usage SET cache_write_reported = NULL,cache_write_unreported = NULL WHERE session_id=7;
+                          UPDATE token_usage SET cache_write_reported = 0,cache_write_unreported = 1 WHERE session_id=3;").unwrap();
         let h = aggregate(&db, today).unwrap();
+        use scriber::types::CacheWriteCoverage;
+        assert_eq!(
+            h.total(Period::Week, &h.combined).coverage,
+            CacheWriteCoverage {
+                reported: 2,
+                unreported: 1,
+                unknown: 0
+            }
+        );
+        assert_eq!(
+            h.total(Period::All, &h.combined).coverage,
+            CacheWriteCoverage {
+                reported: 4,
+                unreported: 1,
+                unknown: 1
+            }
+        );
         let sum = |p| {
             let u = h.total(p, &h.combined);
             (u.sessions, u.cost_usd)

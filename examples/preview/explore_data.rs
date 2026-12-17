@@ -80,7 +80,9 @@ WITH ranked AS (
 SELECT s.logical, s.provider, s.project_name, s.worktree_name, s.day,
        CASE WHEN t.session_id IS NOT NULL THEN COALESCE(t.model,'') END AS model_id,
        COALESCE(SUM(t.cost_usd),0), COALESCE(SUM(t.input_tokens),0), COALESCE(SUM(t.output_tokens),0),
-       COALESCE(SUM(t.cache_read_tokens),0), COALESCE(SUM(t.cache_creation_tokens),0)
+       COALESCE(SUM(t.cache_read_tokens),0), COALESCE(SUM(t.cache_creation_tokens),0),
+       SUM(t.cache_write_reported), SUM(t.cache_write_unreported),
+       COUNT(t.session_id) - COUNT(t.cache_write_reported)
 FROM selected s LEFT JOIN token_usage t ON s.usage_rank = 1 AND t.session_id = s.id
 GROUP BY s.logical, s.provider, s.project_name, s.worktree_name, s.day, model_id
 ORDER BY s.logical
@@ -231,6 +233,7 @@ fn aggregate(db: &Connection, f: &ResolvedFilter, today: NaiveDate) -> anyhow::R
             cost_usd: row.get(6)?,
             tokens: [row.get(7)?, row.get(8)?, row.get(9)?, row.get(10)?],
             sessions: 0,
+            coverage: super::history::read_coverage(row, 11)?,
         };
         let group = projects.entry(project.clone()).or_default();
         group.add(logical, day, &provider, usage);
@@ -374,7 +377,8 @@ mod tests {
             (4,'losing-copy',90,1,1,1,1),
             (5,'test-model',15,100,2,3,4),
             (6,'test-model',12,20,2,3,4),
-            (7,NULL,1,1,1,1,1);")?;
+            (7,NULL,1,1,1,1,1);
+            UPDATE token_usage SET cache_write_reported=2,cache_write_unreported=1 WHERE session_id IN (1,4,5);")?;
         let f = ResolvedFilter::default();
         let catalog = aggregate(&db, &f, today)?;
         assert_eq!(catalog.projects.len(), 2);
@@ -404,6 +408,14 @@ mod tests {
         assert_eq!(model.total.sessions, 2);
         let linked = &catalog.pairs[&(0, 1)];
         assert_eq!(linked.total.tokens, model.related[0].1.tokens);
+        assert_eq!(
+            linked.total.coverage,
+            scriber::types::CacheWriteCoverage {
+                reported: 2,
+                unreported: 1,
+                unknown: 1
+            }
+        );
         assert_eq!(linked.total.cost_usd, model.related[0].1.cost_usd);
         assert_eq!(linked.total.sessions, 1);
         assert_eq!(linked.providers.len(), 1);
@@ -433,6 +445,7 @@ mod tests {
             assert_eq!(expected.len(), c.models.len());
             for (reference, model) in expected.into_iter().zip(c.models) {
                 assert_eq!(reference.cost_usd, model.total.cost_usd);
+                assert_eq!(reference.cache_write_coverage, model.total.coverage);
                 assert_eq!(reference.session_count, model.total.sessions);
                 assert_eq!(
                     [

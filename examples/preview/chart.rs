@@ -600,21 +600,10 @@ impl Preview {
                     );
                 }
                 label(p, cell.left() + 20., y, name, 13., palette().soft);
-                let text = if t.tokens == [0; 4] {
+                let text = if i == 3 {
+                    breakdown::writes(n, t.coverage)
+                } else if t.tokens == [0; 4] {
                     "—".into()
-                } else if i == 3 {
-                    breakdown::writes(
-                        n,
-                        history
-                            .providers
-                            .iter()
-                            .enumerate()
-                            .filter(|(idx, provider)| {
-                                self.source.is_none_or(|v| v == *idx)
-                                    && history.total(period, &provider.series).sessions > 0
-                            })
-                            .flat_map(|(_, provider)| provider.ids.iter().map(String::as_str)),
-                    )
                 } else {
                     breakdown::tokens(n)
                 };
@@ -635,7 +624,11 @@ impl Preview {
                 if t.tokens != [0; 4] {
                     ui.interact(cell, ui.make_persistent_id(("token", i)), Sense::hover())
                         .on_hover_text(if i == 3 {
-                            format!("{} · {n} recorded\n{}", name, breakdown::WRITE_NOTE)
+                            format!(
+                                "{name} · {}\n{}",
+                                breakdown::writes(n, t.coverage),
+                                breakdown::WRITE_NOTE
+                            )
                         } else {
                             format!("{name} · {n}")
                         });

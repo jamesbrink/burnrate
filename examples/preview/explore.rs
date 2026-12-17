@@ -631,10 +631,10 @@ impl Browser {
             }
             label(p, x + 20., strip.top() + 19., name, 12., palette().soft);
             let n = item.total.tokens[j];
-            let value = if item.total.tokens == [0; 4] {
+            let value = if j == 3 {
+                breakdown::writes(n, item.total.coverage)
+            } else if item.total.tokens == [0; 4] {
                 "—".into()
-            } else if j == 3 {
-                breakdown::writes(n, item.providers.iter().map(|(name, _)| name.as_str()))
             } else {
                 tokens(n)
             };

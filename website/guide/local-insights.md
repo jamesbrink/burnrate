@@ -14,7 +14,16 @@ Local history is grouped by provider. If you use two accounts with the same prov
 
 <AppScreen name="project" alt="Preview showing sample daily project usage and the share attributed to each model." />
 
-**Input**, **output**, **cache reads** and **cache writes** come from local session records. Some tools omit cache writes or record zero. A zero alone cannot tell you whether the provider created a cache entry.
+**Input**, **output**, **cache reads** and **cache writes** come from local session records. The preview uses Scriber’s coverage data to distinguish cache writes.
+
+| Display | Meaning |
+| --- | --- |
+| `0` | The selected records explicitly report zero writes. |
+| **Not reported** | The source omitted the counter. |
+| **Unknown** | Older records lack coverage data. |
+| `≥` or **0 (partial)** | Only part of the selection has a known count. |
+
+A recorded zero alone cannot tell you whether the provider created a cache entry.
 
 ## How it works
 

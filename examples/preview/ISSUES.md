@@ -2,9 +2,9 @@
 
 | Area | Finding | Status |
 | --- | --- | --- |
-| Scriber 0.18 | An absent cache-write counter and an explicit zero both become zero in the index. | [Scriber PR #116](https://github.com/utensils/scriber/pull/116) adds `cache_write_coverage`. Preserve presence on new records and treat legacy data as unknown where necessary. |
+| Scriber 0.18.1 | An absent cache-write counter and an explicit zero both become zero in the index. | Fixed in [Scriber 0.18.2](https://github.com/utensils/scriber/pull/116). The preview now reads coverage from the index and marks partial and legacy totals. |
 | Codex | The investigated token-count stream explicitly recorded zero writes. Deduplicated totals agree with Scriber. The separate usage stream can have different totals. | Verified. Keep the streams separate and label recorded values. Server-side cache creation cannot be inferred. |
-| Antigravity | The sampled records contain reads without writes. | Show an unavailable state for a zero Antigravity-only total pending upstream presence metadata. Preserve positive counts. |
+| Antigravity | The sampled records contain reads without writes. | Use the same coverage checks as every other provider. Omitted counters show “Not reported”. |
 | Claude | The sampled records contain both reads and writes and match Scriber after deduplication. | Verified. |
 | Accounts | Clearing an AWS profile or budget could silently retain it across IPC. Adding the singleton Nous account could reset its settings. | Fixed in the preview and bundled CLI. |
 | Account edits | A failed status reload after a successful mutation could prompt a duplicate submission. | Fixed. Only the read is retried. |
