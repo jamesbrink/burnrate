@@ -183,7 +183,7 @@ impl Brush {
             p.rect_filled(
                 area(a, graph.top(), b - a, graph.height()),
                 0,
-                PANEL.gamma_multiply(0.7),
+                palette().panel.gamma_multiply(0.7),
             );
         }
         p.rect_filled(
@@ -209,7 +209,7 @@ impl Brush {
         let selected = h.span(self.preview(h));
         let (left, right) = handles(nav, full, selected);
         let peak = daily.iter().map(&values).fold(1., f64::max);
-        p.rect_filled(nav.expand2(vec2(0., 3.)), 5, BG);
+        p.rect_filled(nav.expand2(vec2(0., 3.)), 5, palette().bg);
         let path: Vec<_> = daily
             .iter()
             .enumerate()
@@ -239,7 +239,7 @@ impl Brush {
                 p,
                 pos2(x, nav.center().y - 4.),
                 pos2(x, nav.center().y + 4.),
-                BG,
+                palette().bg,
             );
         }
     }

@@ -167,16 +167,24 @@ pub(super) fn show(
 ) {
     let provider = index.and_then(|i| report.providers.get(i));
     let p = ui.painter();
-    box_fill(p, rect, 14, PANEL);
+    box_fill(p, rect, 14, palette().panel);
     let y = rect.top() + 31.;
-    let end = bold(p, rect.left() + 22., y, report.caption(period), 17., TEXT).right();
+    let end = bold(
+        p,
+        rect.left() + 22.,
+        y,
+        report.caption(period),
+        17.,
+        palette().text,
+    )
+    .right();
     label(
         p,
         end + 16.,
         y,
         provider.map_or("All providers", |v| &v.display_name),
         14.,
-        SOFT,
+        palette().soft,
     );
     *tab = segment(
         ui,
@@ -186,10 +194,16 @@ pub(super) fn show(
         *tab,
     );
     let list = Rect::from_min_max(rect.min + vec2(20., 60.), rect.max - vec2(20., 12.));
-    line(p, list.left_top(), list.right_top(), RULE);
+    line(p, list.left_top(), list.right_top(), palette().rule);
     let key = (period, index, if *tab == 1 { 0 } else { *tab });
     if details.waiting(key) {
-        centered(p, list.center(), "Reading local index…", 14., SOFT);
+        centered(
+            p,
+            list.center(),
+            "Reading local index…",
+            14.,
+            palette().soft,
+        );
         return;
     }
     if details.key != Some(key) {
@@ -210,7 +224,13 @@ pub(super) fn show(
                 ctx.request_repaint();
             }
         });
-        centered(p, list.center(), "Reading local index…", 14., SOFT);
+        centered(
+            p,
+            list.center(),
+            "Reading local index…",
+            14.,
+            palette().soft,
+        );
         return;
     }
     let rows = match &details.content {
@@ -221,12 +241,24 @@ pub(super) fn show(
         Some(Content::Activity(values)) => return activity(p, list, values),
         Some(Content::Sessions(rows)) => return sessions(ui, list, rows, &mut details.expanded),
         None => {
-            centered(p, list.center(), "Breakdown unavailable", 14., SOFT);
+            centered(
+                p,
+                list.center(),
+                "Breakdown unavailable",
+                14.,
+                palette().soft,
+            );
             return;
         }
     };
     if rows.is_empty() {
-        centered(p, list.center(), "No activity in this range", 14., SOFT);
+        centered(
+            p,
+            list.center(),
+            "No activity in this range",
+            14.,
+            palette().soft,
+        );
         return;
     }
     let peak = rows[0].value.max(1.);
@@ -246,15 +278,15 @@ pub(super) fn show(
                 y,
                 &row.name,
                 14.,
-                TEXT,
+                palette().text,
             );
-            p.rect_filled(area(x, y - 3., width, 6.), 3, RULE);
+            p.rect_filled(area(x, y - 3., width, 6.), 3, palette().rule);
             p.rect_filled(
                 area(x, y - 3., width * (row.value / peak) as f32, 6.),
                 3,
-                MINT,
+                palette().mint,
             );
-            right(p, r.right() - 12., y, &row.activity, 14., TEXT);
+            right(p, r.right() - 12., y, &row.activity, 14., palette().text);
         }
     });
 }
@@ -281,8 +313,8 @@ fn activity(p: &Painter, r: Rect, values: &[(&str, String); 8]) {
     for (i, (title, value)) in values.iter().enumerate() {
         let x = r.left() + 5. + (i % 4) as f32 * r.width() / 4.;
         let y = r.top() + if i < 4 { 0.25 } else { 0.75 } * r.height();
-        label(p, x, y - 14., title, 13., SOFT);
-        bold(p, x, y + 12., value, 21., TEXT);
+        label(p, x, y - 14., title, 13., palette().soft);
+        bold(p, x, y + 12., value, 21., palette().text);
     }
 }
 
@@ -391,7 +423,7 @@ fn sessions(ui: &mut Ui, list: Rect, rows: &[Session], expanded: &mut Option<usi
             list.center(),
             "No sessions with token usage in this range",
             14.,
-            SOFT,
+            palette().soft,
         );
         return;
     }
@@ -401,7 +433,7 @@ fn sessions(ui: &mut Ui, list: Rect, rows: &[Session], expanded: &mut Option<usi
         list.top() + 19.,
         "Top 10 sessions by estimated API equivalent",
         13.,
-        SOFT,
+        palette().soft,
     );
     super::accounts::scroll(
         ui,
@@ -417,17 +449,45 @@ fn sessions(ui: &mut Ui, list: Rect, rows: &[Session], expanded: &mut Option<usi
                 }
                 let p = ui.painter();
                 if resp.hovered() || *expanded == Some(i) {
-                    p.rect_filled(r, 7, HOVER);
+                    p.rect_filled(r, 7, palette().hover);
                 }
                 let y = r.center().y;
                 let x = |f: f32| r.left() + f * r.width();
                 let clip =
                     |a: f32, b: f32| p.with_clip_rect(area(x(a), r.top(), x(b) - x(a) - 8., 44.));
-                bold(&clip(0., 0.25), x(0.) + 6., y, &s.project, 14., TEXT);
-                label(&clip(0.25, 0.40), x(0.25), y, &s.provider, 14., SOFT);
-                label(&clip(0.40, 0.59), x(0.40), y, &s.started, 14., SOFT);
-                label(&clip(0.59, 0.82), x(0.59), y, &s.models, 14., SOFT);
-                right(p, r.right() - 42., y, money(s.cost), 14., TEXT);
+                bold(
+                    &clip(0., 0.25),
+                    x(0.) + 6.,
+                    y,
+                    &s.project,
+                    14.,
+                    palette().text,
+                );
+                label(
+                    &clip(0.25, 0.40),
+                    x(0.25),
+                    y,
+                    &s.provider,
+                    14.,
+                    palette().soft,
+                );
+                label(
+                    &clip(0.40, 0.59),
+                    x(0.40),
+                    y,
+                    &s.started,
+                    14.,
+                    palette().soft,
+                );
+                label(
+                    &clip(0.59, 0.82),
+                    x(0.59),
+                    y,
+                    &s.models,
+                    14.,
+                    palette().soft,
+                );
+                right(p, r.right() - 42., y, money(s.cost), 14., palette().text);
                 resp.widget_info(|| {
                     WidgetInfo::selected(
                         Role::Button,
@@ -439,7 +499,12 @@ fn sessions(ui: &mut Ui, list: Rect, rows: &[Session], expanded: &mut Option<usi
                 if *expanded == Some(i) {
                     let center = r.right_center() - vec2(18., 0.);
                     for dx in [-4., 4.] {
-                        line(p, center + vec2(dx, -2.), center + vec2(0., 2.), PEACH);
+                        line(
+                            p,
+                            center + vec2(dx, -2.),
+                            center + vec2(0., 2.),
+                            palette().peach,
+                        );
                     }
                     let (detail, _) =
                         ui.allocate_exact_size(vec2(ui.available_width(), 90.), Sense::hover());
@@ -450,7 +515,7 @@ fn sessions(ui: &mut Ui, list: Rect, rows: &[Session], expanded: &mut Option<usi
                         detail.top() + 16.,
                         &s.models,
                         13.,
-                        SOFT,
+                        palette().soft,
                     );
                     for (j, name) in [
                         "Input tokens",
@@ -462,14 +527,21 @@ fn sessions(ui: &mut Ui, list: Rect, rows: &[Session], expanded: &mut Option<usi
                     .enumerate()
                     {
                         let left = x(j as f32 / 4.) + 8.;
-                        label(p, left, detail.top() + 41., name, 12., SOFT);
-                        bold(p, left, detail.top() + 63., &s.usage[j], 17., PEACH);
+                        label(p, left, detail.top() + 41., name, 12., palette().soft);
+                        bold(
+                            p,
+                            left,
+                            detail.top() + 63.,
+                            &s.usage[j],
+                            17.,
+                            palette().peach,
+                        );
                     }
                     if resp.clicked() {
                         ui.scroll_to_rect(r.union(detail), None);
                     }
                 } else {
-                    glyph(p, r.right_center() - vec2(18., 0.), 4, SOFT);
+                    glyph(p, r.right_center() - vec2(18., 0.), 4, palette().soft);
                 }
             }
         },

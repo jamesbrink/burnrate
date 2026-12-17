@@ -14,6 +14,7 @@ pub(super) struct Dropdown {
     configured: bool,
     focused: bool,
     quitting: bool,
+    destination: Option<usize>,
     position: Option<Pos2>,
     height: f32,
     filter: usize,
@@ -102,11 +103,11 @@ impl Dropdown {
         let mut action = None;
         let r = ui.max_rect();
         let p = ui.painter().clone();
-        box_fill(&p, r, 18, BAR);
+        box_fill(&p, r, 18, palette().bar);
         let x = 19.;
         let w = r.width() - 2. * x;
         logo(ui, pos2(x + 13., 29.), 34.);
-        bold(&p, x + 38., 29., "Burnrate", 19., TEXT);
+        bold(&p, x + 38., 29., "Burnrate", 19., palette().text);
         let stamp = if failed {
             "Reload failed".to_string()
         } else if busy {
@@ -122,13 +123,27 @@ impl Dropdown {
         } else {
             "No data".into()
         };
-        right(&p, r.right() - 61., 29., stamp, 12.5, SOFT);
+        right(&p, r.right() - 139., 29., stamp, 12.5, palette().soft);
+        for (offset, kind, page, name) in [(128., 7, 3, "Manage accounts"), (89., 8, 4, "Settings")]
+        {
+            let r = area(r.right() - offset, 13., 32., 32.);
+            let resp = click(ui, r, name);
+            resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, name));
+            if resp.hovered() {
+                p.rect_filled(r, 8, palette().hover);
+            }
+            glyph(&p, r.center(), kind, palette().soft);
+            if resp.clicked() {
+                self.destination = Some(page);
+            }
+            resp.on_hover_text(name);
+        }
         let reload = area(r.right() - 50., 13., 32., 32.);
         let resp = click(ui, reload, "reload-dropdown").on_hover_text("Reload snapshot from disk");
         if resp.hovered() {
-            p.rect_filled(reload, 8, HOVER);
+            p.rect_filled(reload, 8, palette().hover);
         }
-        glyph(&p, reload.center(), 3, SOFT);
+        glyph(&p, reload.center(), 3, palette().soft);
         if resp.clicked() && !busy {
             action = Some(TrayAction::RefreshFree);
         }
@@ -136,8 +151,17 @@ impl Dropdown {
         let open = area(x, footer - 17., w, 34.);
         let resp = click(ui, open, "dashboard");
         resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, "Open dashboard"));
-        box_fill(&p, open, 9, if resp.hovered() { RULE } else { HOVER });
-        label(&p, x + 14., footer, "Open dashboard", 14., TEXT);
+        box_fill(
+            &p,
+            open,
+            9,
+            if resp.hovered() {
+                palette().rule
+            } else {
+                palette().hover
+            },
+        );
+        label(&p, x + 14., footer, "Open dashboard", 14., palette().text);
         if let Some(h) = data
             .and_then(|d| d.history.as_ref())
             .filter(|h| !h.providers.is_empty())
@@ -151,10 +175,10 @@ impl Dropdown {
                     money(h.total(Period::Week, &h.combined).cost_usd)
                 ),
                 12.,
-                SOFT,
+                palette().soft,
             );
         }
-        glyph(&p, open.right_center() - vec2(18., 0.), 4, SOFT);
+        glyph(&p, open.right_center() - vec2(18., 0.), 4, palette().soft);
         if resp.clicked() {
             return Some(TrayAction::OpenDashboard);
         }
@@ -168,7 +192,7 @@ impl Dropdown {
                     "Reading cached accounts…"
                 },
                 14.,
-                SOFT,
+                palette().soft,
             );
             return action;
         };
@@ -205,15 +229,24 @@ impl Dropdown {
                     ),
                 )
             });
-            box_fill(&p, band, 12, if resp.hovered() { HOVER } else { PANEL });
-            label(&p, x + 15., top + 21., "Next reset", 13., SOFT);
+            box_fill(
+                &p,
+                band,
+                12,
+                if resp.hovered() {
+                    palette().hover
+                } else {
+                    palette().panel
+                },
+            );
+            label(&p, x + 15., top + 21., "Next reset", 13., palette().soft);
             bold(
                 &p,
                 x + 15.,
                 top + 51.,
                 format!("in {}", until(time)),
                 22.,
-                TEXT,
+                palette().text,
             );
             let end = band.right() - 15.;
             let clip = p.with_clip_rect(area(x + 151., top, w - 161., 86.));
@@ -223,7 +256,7 @@ impl Dropdown {
                 top + 21.,
                 format!("{}   ·   {}", e.account.label, b.label),
                 13.,
-                TEXT,
+                palette().text,
             );
             right(
                 &clip,
@@ -262,7 +295,7 @@ impl Dropdown {
                 )
             });
             if resp.hovered() {
-                p.rect_filled(summary, 6, HOVER);
+                p.rect_filled(summary, 6, palette().hover);
             }
             if resp.clicked() {
                 return Some(TrayAction::OpenFromNotification {
@@ -271,7 +304,7 @@ impl Dropdown {
             }
             let caption = e.plan_info();
             let width = p
-                .layout_no_wrap(caption.clone(), FontId::proportional(13.), SOFT)
+                .layout_no_wrap(caption.clone(), FontId::proportional(13.), palette().soft)
                 .size()
                 .x;
             let name = p.with_clip_rect(area(x, top - 3., (w - width - 16.).max(1.), 26.));
@@ -281,7 +314,7 @@ impl Dropdown {
                 top + 10.,
                 e.account.label.as_str(),
                 13.,
-                TEXT,
+                palette().text,
             );
             right(
                 &p,
@@ -290,9 +323,9 @@ impl Dropdown {
                 caption,
                 13.,
                 if e.banked().unwrap_or(0) == 0 {
-                    SOFT
+                    palette().soft
                 } else {
-                    MINT
+                    palette().mint
                 },
             );
             top += 32.;
@@ -331,7 +364,7 @@ impl Dropdown {
         });
         let list = Rect::from_min_max(pos2(10., top + 43.), pos2(r.right() - 10., footer - 27.));
         if rows.is_empty() {
-            centered(&p, list.center(), "Nothing to show", 14., SOFT);
+            centered(&p, list.center(), "Nothing to show", 14., palette().soft);
         }
         scroll(ui, list, &format!("dropdown-{}", self.filter), |ui| {
             for (i, e) in rows {
@@ -351,7 +384,7 @@ impl Dropdown {
                     WidgetInfo::selected(Role::Button, true, expanded, e.accessible_name())
                 });
                 if expanded || resp.hovered() {
-                    ui.painter().rect_filled(row, 9, HOVER);
+                    ui.painter().rect_filled(row, 9, palette().hover);
                 }
                 let y = row.center().y;
                 e.badge(ui, x, y);
@@ -359,14 +392,21 @@ impl Dropdown {
                 let color = tint(e.status());
                 let right_edge = row.right() - 30.;
                 let clip = p.with_clip_rect(area(x + 45., row.top(), w - 194., row.height()));
-                bold(&clip, x + 46., y - 10., &e.account.label, 14.5, TEXT);
+                bold(
+                    &clip,
+                    x + 46.,
+                    y - 10.,
+                    &e.account.label,
+                    14.5,
+                    palette().text,
+                );
                 if let Some(b) = e.primary() {
                     let caption = if let Some(t) = b.reset_at {
                         format!("{}   ·   {}", b.label, until(t))
                     } else {
                         b.label.clone()
                     };
-                    label(&clip, x + 46., y + 11., caption, 12.5, SOFT);
+                    label(&clip, x + 46., y + 11., caption, 12.5, palette().soft);
                     right(p, right_edge, y - 10., reading(b), 14., color);
                     if notifications::bucket_used_pct(b).is_some() {
                         meter(p, right_edge - 116., y + 11., 116., b);
@@ -377,7 +417,7 @@ impl Dropdown {
                             y + 11.,
                             e.status().map_or("No data", |s| s.long_label()),
                             12.,
-                            SOFT,
+                            palette().soft,
                         );
                     }
                 } else {
@@ -393,15 +433,20 @@ impl Dropdown {
                 let center = row.right_center() - vec2(13., 0.);
                 if expanded {
                     for dx in [-4., 4.] {
-                        line(p, center + vec2(dx, -2.), center + vec2(0., 2.), SOFT);
+                        line(
+                            p,
+                            center + vec2(dx, -2.),
+                            center + vec2(0., 2.),
+                            palette().soft,
+                        );
                     }
                 } else {
-                    glyph(p, center, 4, SOFT);
+                    glyph(p, center, 4, palette().soft);
                 }
                 if expanded {
-                    ui.colored_label(MINT, e.plan_info());
+                    ui.colored_label(palette().mint, e.plan_info());
                     if let Some(note) = e.notice() {
-                        ui.colored_label(GOLD, note);
+                        ui.colored_label(palette().gold, note);
                     }
                     for b in e.buckets() {
                         let (sub, _) =
@@ -409,7 +454,7 @@ impl Dropdown {
                         let y = sub.center().y;
                         let p = ui.painter();
                         let clipped = p.with_clip_rect(area(x, sub.top(), w - 147., sub.height()));
-                        label(&clipped, x + 14., y - 8., &b.label, 13., TEXT);
+                        label(&clipped, x + 14., y - 8., &b.label, 13., palette().text);
                         let hint = b
                             .reset_at
                             .map(|t| {
@@ -418,7 +463,7 @@ impl Dropdown {
                                     .to_string()
                             })
                             .unwrap_or_else(|| "No scheduled reset".into());
-                        label(&clipped, x + 14., y + 8., hint, 12., SOFT);
+                        label(&clipped, x + 14., y + 8., hint, 12., palette().soft);
                         right(p, right_edge, y, reading(b), 13., tint(Some(b.status)));
                     }
                     let (foot, _) =
@@ -432,7 +477,7 @@ impl Dropdown {
                                 .with_timezone(&Local)
                                 .format("Fetched %b %-d at %-I:%M %p"),
                             12.,
-                            SOFT,
+                            palette().soft,
                         );
                     }
                 }
@@ -443,7 +488,7 @@ impl Dropdown {
                     );
                 }
                 let y = ui.cursor().top();
-                line(ui.painter(), pos2(x, y), pos2(x + w, y), RULE);
+                line(ui.painter(), pos2(x, y), pos2(x + w, y), palette().rule);
             }
         });
         action
@@ -451,6 +496,10 @@ impl Dropdown {
 }
 
 impl Preview {
+    pub fn open_page(&mut self, ctx: &Context, page: usize) {
+        self.handle_action(ctx, TrayAction::OpenDashboard);
+        self.page = page;
+    }
     fn handle_action(&mut self, ctx: &Context, action: TrayAction) {
         match action {
             TrayAction::ToggleHud { anchor } => self.dropdown.toggle(ctx, anchor),
@@ -555,6 +604,10 @@ impl Preview {
                 );
             },
         );
+        if let Some(page) = self.dropdown.destination.take() {
+            self.open_page(ctx, page);
+            return;
+        }
         if !self.dropdown.configured {
             self.dropdown.configured = tray::configure_macos_hud_window();
         }

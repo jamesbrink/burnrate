@@ -6,21 +6,21 @@ impl Provider {
     pub(super) fn color(&self) -> Color32 {
         use models::ProviderKind::*;
         match self.provider {
-            Some(ClaudeCode) => PEACH,
-            Some(Codex) => MINT,
+            Some(ClaudeCode) => palette().peach,
+            Some(Codex) => palette().mint,
             Some(Omp) => rgb(255, 105, 158),
             Some(Pi) => rgb(156, 147, 255),
-            Some(p) => theme::provider_accent(p).lerp_to_gamma(TEXT, 0.25),
+            Some(p) => theme::provider_accent(p).lerp_to_gamma(palette().text, 0.25),
             None => match self.display_name.as_str() {
                 "Cursor" => rgb(132, 195, 255),
-                "Goose" => GOLD,
+                "Goose" => palette().gold,
                 "Zed" => rgb(105, 220, 245),
                 "Kilo" => rgb(222, 203, 101),
                 "Droid" => rgb(239, 136, 99),
                 "Kiro" => rgb(192, 147, 249),
                 "Vibe" => rgb(249, 167, 210),
                 "Crush" => rgb(236, 135, 150),
-                _ => SOFT,
+                _ => palette().soft,
             },
         }
     }
@@ -29,7 +29,7 @@ impl Provider {
 impl Preview {
     pub(super) fn chart(&mut self, ui: &Ui, r: Rect, h: Option<&History>, source: Option<usize>) {
         let p = ui.painter();
-        box_fill(p, r, 16, PANEL);
+        box_fill(p, r, 16, palette().panel);
         let Some(history) = h else {
             centered(
                 p,
@@ -40,12 +40,18 @@ impl Preview {
                     "Local history unavailable"
                 },
                 16.,
-                SOFT,
+                palette().soft,
             );
             return;
         };
         if history.providers.is_empty() {
-            centered(p, r.center(), "No sessions in the local index", 15., SOFT);
+            centered(
+                p,
+                r.center(),
+                "No sessions in the local index",
+                15.,
+                palette().soft,
+            );
             return;
         }
         let series = history.series(source);
@@ -66,7 +72,7 @@ impl Preview {
             (false, true) => "Estimated API equivalent",
             _ => "API equivalent",
         };
-        let head = bold(p, x, y, title, 16., TEXT);
+        let head = bold(p, x, y, title, 16., palette().text);
         let graph = Rect::from_min_max(
             pos2(x + 43., r.top() + 106.),
             r.right_bottom() - vec2(41., 74.),
@@ -99,14 +105,14 @@ impl Preview {
             }
         };
         let total = value(&history.total(period, series));
-        let color = source.map_or(PEACH, |i| history.providers[i].color());
+        let color = source.map_or(palette().peach, |i| history.providers[i].color());
         let end = bold(
             p,
             x,
             y + 44.,
             display(total),
             if wide { 35. } else { 30. },
-            TEXT,
+            palette().text,
         )
         .right();
         let hint = if period == Period::All && series.undated.sessions > 0 {
@@ -155,7 +161,7 @@ impl Preview {
                     y + 46.,
                     format!("Since {}{}", history.first.format("%b %Y"), extra),
                     12.5,
-                    SOFT,
+                    palette().soft,
                 );
             } else if current.start >= n {
                 let prev = value(&history.total(
@@ -167,7 +173,11 @@ impl Preview {
                 ));
                 if prev > 0. {
                     let delta = 100. * (total - prev) / prev;
-                    let tint = if delta < 0. { MINT } else { PEACH };
+                    let tint = if delta < 0. {
+                        palette().mint
+                    } else {
+                        palette().peach
+                    };
                     let b = area(end + 13., y + 33., 74., 23.);
                     p.rect_filled(b, 6, tint.gamma_multiply(0.1));
                     centered(
@@ -188,13 +198,13 @@ impl Preview {
                             y + 45.,
                             format!("vs prior {n} days"),
                             13.,
-                            SOFT,
+                            palette().soft,
                         );
                     }
                 }
             }
             if (period != Period::All && edge - end > 215.) || edge - end > 348. {
-                right(p, edge, y + 45., "Drag to zoom", 13., SOFT);
+                right(p, edge, y + 45., "Drag to zoom", 13., palette().soft);
                 let x = edge - 101.;
                 let y = y + 45.;
                 line(p, pos2(x - 7., y), pos2(x + 7., y), color);
@@ -222,10 +232,17 @@ impl Preview {
                     .trim_end_matches('.')
                     .to_string()
             };
-            right(p, graph.left() - 12., y, format!("{prefix}{t}"), 12., SOFT);
+            right(
+                p,
+                graph.left() - 12.,
+                y,
+                format!("{prefix}{t}"),
+                12.,
+                palette().soft,
+            );
             p.extend(Shape::dashed_line(
                 &[pos2(graph.left(), y), pos2(graph.right(), y)],
-                Stroke::new(1., rgb(58, 61, 69)),
+                Stroke::new(1., palette().rule),
                 3.,
                 4.,
             ));
@@ -250,7 +267,7 @@ impl Preview {
                 pos2(brush::x_at(graph, visible, index), graph.bottom() + 18.),
                 date.format(fmt),
                 12.,
-                SOFT,
+                palette().soft,
             );
         }
         let points: Vec<_> = values
@@ -289,14 +306,25 @@ impl Preview {
                     Some(models::ProviderKind::ClaudeCode) => "Claude",
                     _ => provider.display_name.as_str(),
                 };
-                let text = p.layout_no_wrap(name.into(), FontId::proportional(12.), SOFT);
+                let text = p.layout_no_wrap(name.into(), FontId::proportional(12.), palette().soft);
                 if left + text.size().x + 34. > edge {
-                    label(p, left, y, format!("+{}", layers.len() - i), 12., SOFT);
+                    label(
+                        p,
+                        left,
+                        y,
+                        format!("+{}", layers.len() - i),
+                        12.,
+                        palette().soft,
+                    );
                     break;
                 }
                 p.circle_filled(pos2(left + 3., y), 3.5, provider.color());
                 let width = text.size().x;
-                p.galley(pos2(left + 11., y - text.size().y * 0.5), text, SOFT);
+                p.galley(
+                    pos2(left + 11., y - text.size().y * 0.5),
+                    text,
+                    palette().soft,
+                );
                 left += width + 22.;
             }
         }
@@ -350,7 +378,7 @@ impl Preview {
         if points.len() <= 20 {
             for pt in &points {
                 p.circle_filled(*pt, 3.7, ink);
-                p.circle_filled(*pt, 1.95, PANEL);
+                p.circle_filled(*pt, 1.95, palette().panel);
             }
         }
         self.brush.shade(p, graph, visible, color);
@@ -366,7 +394,7 @@ impl Preview {
                 p,
                 pos2(focus.x, graph.top()),
                 pos2(focus.x, graph.bottom()),
-                SOFT,
+                palette().soft,
             );
             let mut rows: Vec<_> = layers
                 .iter()
@@ -383,14 +411,14 @@ impl Preview {
                 focus.x - 14. - width
             };
             let tip = area(left.clamp(x, edge - width), graph.top(), width, height);
-            box_fill(p, tip, 10, BG);
+            box_fill(p, tip, 10, palette().bg);
             label(
                 p,
                 tip.left() + 12.,
                 tip.top() + 16.,
                 history.date(index).format("%b %-d, %Y"),
                 12.,
-                SOFT,
+                palette().soft,
             );
             right(
                 p,
@@ -398,12 +426,12 @@ impl Preview {
                 tip.top() + 16.,
                 display(values[index - visible.start]),
                 13.,
-                TEXT,
+                palette().text,
             );
             for (i, (v, n)) in rows.iter().take(limit).enumerate() {
                 let y = tip.top() + 37. + 20. * i as f32;
                 let grouped = i + 1 == limit && rows.len() > limit;
-                let c = if grouped { SOFT } else { v.color() };
+                let c = if grouped { palette().soft } else { v.color() };
                 p.circle_filled(pos2(tip.left() + 15., y), 3.5, c);
                 label(
                     p,
@@ -411,7 +439,7 @@ impl Preview {
                     y,
                     if grouped { "Other" } else { &v.display_name },
                     12.,
-                    TEXT,
+                    palette().text,
                 );
                 right(
                     p,
@@ -429,7 +457,7 @@ impl Preview {
         }
         p.circle_filled(focus, 11., ink.gamma_multiply(0.15));
         p.circle_filled(focus, 5.5, ink);
-        p.circle_filled(focus, 3., PANEL);
+        p.circle_filled(focus, 3., palette().panel);
     }
     pub(super) fn insights(&mut self, ui: &mut Ui, r: Rect, h: Option<&History>) {
         if let Some(history) = h
@@ -441,9 +469,9 @@ impl Preview {
         let side = (r.width() * 0.35).clamp(335., 476.);
         let x = r.right() - side;
         let panel = area(x, r.top(), side, height);
-        box_fill(ui.painter(), panel, 16, PANEL);
+        box_fill(ui.painter(), panel, 16, palette().panel);
         let y = r.top() + 30.;
-        bold(ui.painter(), x + 20., y, "Providers", 17., TEXT);
+        bold(ui.painter(), x + 20., y, "Providers", 17., palette().text);
 
         if let Some(history) = h {
             let period = self.brush.preview(history);
@@ -453,7 +481,7 @@ impl Preview {
                 y,
                 history.caption(period),
                 13.,
-                SOFT,
+                palette().soft,
             );
             let mut totals: Vec<_> = history
                 .providers
@@ -492,7 +520,7 @@ impl Preview {
                             source.map_or("All providers", |s| &s.display_name),
                         )
                     });
-                    let swatch = source.map_or(PEACH, Provider::color);
+                    let swatch = source.map_or(palette().peach, Provider::color);
                     if selected || resp.hovered() {
                         ui.painter().rect_filled(
                             r,
@@ -500,7 +528,7 @@ impl Preview {
                             if selected {
                                 swatch.gamma_multiply(0.13)
                             } else {
-                                HOVER
+                                palette().hover
                             },
                         );
                     }
@@ -512,9 +540,9 @@ impl Preview {
                             7.into(),
                         );
                     } else {
-                        glyph(ui.painter(), pos2(x + 34., y), 0, SOFT);
+                        glyph(ui.painter(), pos2(x + 34., y), 0, palette().soft);
                     }
-                    let c = if selected { swatch } else { TEXT };
+                    let c = if selected { swatch } else { palette().text };
                     if source.is_some() {
                         ui.painter()
                             .rect_filled(area(x + 11., y - 9., 3., 18.), 2, swatch);
@@ -543,7 +571,7 @@ impl Preview {
             });
             let strip = area(r.left(), panel.bottom() + 12., r.width(), 56.);
             let p = ui.painter();
-            box_fill(p, strip, 12, PANEL);
+            box_fill(p, strip, 12, palette().panel);
             let t = history.total(period, history.series(self.source));
             for (i, (name, n)) in [
                 "Input tokens",
@@ -567,23 +595,23 @@ impl Preview {
                         p,
                         pos2(cell.left(), y - 12.),
                         pos2(cell.left(), y + 12.),
-                        RULE,
+                        palette().rule,
                     );
                 }
-                label(p, cell.left() + 20., y, name, 13., SOFT);
+                label(p, cell.left() + 20., y, name, 13., palette().soft);
                 let text = if t.tokens == [0; 4] {
                     "—".into()
                 } else {
                     breakdown::tokens(n)
                 };
-                let galley = p.layout_no_wrap(text, strong(18.), TEXT);
+                let galley = p.layout_no_wrap(text, strong(18.), palette().text);
                 p.galley(
                     pos2(
                         cell.right() - 20. - galley.size().x,
                         y - galley.size().y / 2.,
                     ),
                     galley,
-                    TEXT,
+                    palette().text,
                 );
                 if t.tokens != [0; 4] {
                     ui.interact(cell, ui.make_persistent_id(("token", i)), Sense::hover())
@@ -592,21 +620,21 @@ impl Preview {
             }
             let bottom = Rect::from_min_max(pos2(r.left(), strip.bottom() + 12.), r.max);
             if self.brush.active() {
-                box_fill(ui.painter(), bottom, 14, PANEL);
+                box_fill(ui.painter(), bottom, 14, palette().panel);
                 bold(
                     ui.painter(),
                     bottom.left() + 22.,
                     bottom.top() + 30.,
                     history.caption(period),
                     17.,
-                    TEXT,
+                    palette().text,
                 );
                 centered(
                     ui.painter(),
                     bottom.center(),
                     "Release to update the breakdown",
                     15.,
-                    SOFT,
+                    palette().soft,
                 );
             } else {
                 breakdown::show(

@@ -123,10 +123,10 @@ impl Entry {
 
 pub(super) fn tint(s: Option<SnapshotStatus>) -> Color32 {
     match s {
-        Some(Healthy) => MINT,
-        Some(Warning | Stale) => GOLD,
-        Some(Exhausted | Error) => RED,
-        _ => SOFT,
+        Some(Healthy) => palette().mint,
+        Some(Warning | Stale) => palette().gold,
+        Some(Exhausted | Error) => palette().red,
+        _ => palette().soft,
     }
 }
 fn fraction_or_missing(e: &Entry) -> f64 {
@@ -176,7 +176,7 @@ pub(super) fn meter(p: &Painter, x: f32, y: f32, width: f32, b: &Bucket) {
     let step = width / 42.;
     for i in 0..42 {
         let rect = area(x + i as f32 * step, y - 5., step - 1.5, 10.);
-        p.rect_filled(rect, 1, rgb(58, 63, 73));
+        p.rect_filled(rect, 1, palette().control);
         let filled = (42. * f - i as f32).clamp(0., 1.);
         if filled > 0. {
             p.rect_filled(
@@ -214,9 +214,14 @@ fn row(ui: &mut Ui, e: &Entry, h: f32) -> (Rect, bool) {
     response.widget_info(|| WidgetInfo::labeled(Role::Button, true, e.accessible_name()));
     let response = response.on_hover_cursor(CursorIcon::PointingHand);
     if response.hovered() || response.has_focus() {
-        ui.painter().rect_filled(r, 7, HOVER);
+        ui.painter().rect_filled(r, 7, palette().hover);
     }
-    glyph(ui.painter(), r.right_center() - vec2(16., 0.), 4, SOFT);
+    glyph(
+        ui.painter(),
+        r.right_center() - vec2(16., 0.),
+        4,
+        palette().soft,
+    );
     (r, response.clicked())
 }
 pub(super) fn scroll(ui: &mut Ui, r: Rect, id: &str, f: impl FnOnce(&mut Ui)) {
@@ -236,14 +241,14 @@ impl Preview {
             .collect();
         alerts.sort_by_key(|(_, e)| e.priority());
         let p = ui.painter();
-        box_fill(p, r, 16, PANEL);
+        box_fill(p, r, 16, palette().panel);
         let x = r.left() + 22.;
         let y = r.top() + 34.;
-        let end = bold(p, x, y, "Needs attention", 16., TEXT).right();
-        p.circle_filled(pos2(end + 22., y), 11., GOLD.gamma_multiply(0.14));
-        centered(p, pos2(end + 22., y), alerts.len(), 13., GOLD);
+        let end = bold(p, x, y, "Needs attention", 16., palette().text).right();
+        p.circle_filled(pos2(end + 22., y), 11., palette().gold.gamma_multiply(0.14));
+        centered(p, pos2(end + 22., y), alerts.len(), 13., palette().gold);
         if alerts.is_empty() {
-            centered(p, r.center(), "No active alerts", 15., SOFT);
+            centered(p, r.center(), "No active alerts", 15., palette().soft);
             return;
         }
         let list = Rect::from_min_max(pos2(x - 10., r.top() + 57.), r.max - vec2(12., 12.));
@@ -259,9 +264,9 @@ impl Preview {
                     rect.intersect(Rect::from_min_max(rect.min, rect.max - vec2(32., 0.))),
                 );
                 if idx > 0 {
-                    line(&p, pos2(x, rect.top()), rect.right_top(), RULE);
+                    line(&p, pos2(x, rect.top()), rect.right_top(), palette().rule);
                 }
-                bold(&p, x + 48., y - 10., &e.account.label, 15., TEXT);
+                bold(&p, x + 48., y - 10., &e.account.label, 15., palette().text);
                 label(&p, x + 48., y + 11., reason(e), 13.5, tint(e.status()));
             }
         });
@@ -271,7 +276,7 @@ impl Preview {
         let x = r.left();
         let y = r.top() + 28.;
         let p = ui.painter().clone();
-        bold(&p, x, y, "Accounts", 20., TEXT);
+        bold(&p, x, y, "Accounts", 20., palette().text);
         let filters = ["All", "Quotas", "Cloud & APIs", "Local"];
         let mut counts = [(0, entries.len()), (1, 0), (2, 0), (3, 0)];
         for entry in entries {
@@ -280,23 +285,23 @@ impl Preview {
         let tabs = area(x + 116., y - 18., 506., 36.);
         self.filter = segment_with_badges(ui, tabs, "filter", &filters, self.filter, &counts);
         let search = area(r.right() - 229., y - 17., 229., 34.);
-        box_fill(&p, search, 9, PANEL);
-        glyph(&p, search.left_center() + vec2(18., 0.), 5, SOFT);
+        box_fill(&p, search, 9, palette().panel);
+        glyph(&p, search.left_center() + vec2(18., 0.), 5, palette().soft);
         let resp = ui.put(
             search.shrink2(vec2(33., 6.)),
             TextEdit::singleline(&mut self.query)
                 .frame(Frame::NONE)
                 .font(FontId::proportional(14.))
-                .hint_text(RichText::new("Search accounts").color(SOFT)),
+                .hint_text(RichText::new("Search accounts").color(palette().soft)),
         );
         if self.detail.is_none() && ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::F)) {
             resp.request_focus();
         }
         let end = search.right_center() - vec2(19., 0.);
         if self.query.is_empty() {
-            centered(&p, end, "⌘F", 12., SOFT);
+            centered(&p, end, "⌘F", 12., palette().soft);
         } else {
-            glyph(&p, end, 6, SOFT);
+            glyph(&p, end, 6, palette().soft);
             if click(ui, Rect::from_center_size(end, Vec2::splat(24.)), "clear").clicked()
                 || ui.input(|i| i.key_pressed(Key::Escape)) && self.detail.is_none()
             {
@@ -304,7 +309,7 @@ impl Preview {
             }
         }
         let table = Rect::from_min_max(pos2(x, y + 35.), r.max);
-        box_fill(&p, table, 14, PANEL);
+        box_fill(&p, table, 14, palette().panel);
         let col = |f: f32| x + table.width() * f;
         let hy = table.top() + 21.;
         let columns = [
@@ -328,11 +333,11 @@ impl Preview {
             });
             let active = self.sort.is_some_and(|(k, _)| k == i);
             let color = if active {
-                PEACH
+                palette().peach
             } else if resp.hovered() {
-                TEXT
+                palette().text
             } else {
-                SOFT
+                palette().soft
             };
             let end = p
                 .text(
@@ -363,7 +368,7 @@ impl Preview {
             &p,
             pos2(x + 1., hy + 21.),
             pos2(r.right() - 1., hy + 21.),
-            RULE,
+            palette().rule,
         );
         let list = Rect::from_min_max(pos2(x + 7., hy + 22.), table.max - vec2(7., 7.));
         let query = self.query.trim().to_lowercase();
@@ -409,7 +414,13 @@ impl Preview {
         }
         rows.sort_by_key(|(_, e)| !e.account.enabled);
         if rows.is_empty() {
-            centered(&p, list.center(), "No matching accounts", 15., SOFT);
+            centered(
+                &p,
+                list.center(),
+                "No matching accounts",
+                15.,
+                palette().soft,
+            );
         }
         scroll(ui, list, "accounts", |ui| {
             for (idx, (i, e)) in rows.iter().enumerate() {
@@ -432,16 +443,20 @@ impl Preview {
                         p,
                         rect.left_top() + vec2(12., 0.),
                         rect.right_top() - vec2(12., 0.),
-                        RULE,
+                        palette().rule,
                     );
                 }
                 let clip = |left: f32, right: f32| {
                     p.with_clip_rect(area(left, rect.top(), right - left - 9., rect.height()))
                 };
-                let c = if e.account.enabled { TEXT } else { SOFT };
+                let c = if e.account.enabled {
+                    palette().text
+                } else {
+                    palette().soft
+                };
                 let name = clip(x, col(0.24));
                 bold(&name, x + 61., y - 10., &e.account.label, 15., c);
-                label(&name, x + 61., y + 11., e.plan(), 12., SOFT);
+                label(&name, x + 61., y + 11., e.plan(), 12., palette().soft);
                 if let Some(b) = e.primary().filter(|_| e.account.enabled) {
                     let name = match b.id.as_str() {
                         "aws-mtd" => "Month to date",
@@ -451,17 +466,21 @@ impl Preview {
                     };
                     let window = clip(col(0.24), col(0.44));
                     if let Some(n) = e.banked() {
-                        label(&window, col(0.24), y - 10., name, 14., TEXT);
+                        label(&window, col(0.24), y - 10., name, 14., palette().text);
                         label(
                             &window,
                             col(0.24),
                             y + 11.,
                             format!("{n} banked reset{}", if n == 1 { "" } else { "s" }),
                             12.,
-                            if n > 0 { MINT } else { SOFT },
+                            if n > 0 {
+                                palette().mint
+                            } else {
+                                palette().soft
+                            },
                         );
                     } else {
-                        label(&window, col(0.24), y, name, 14., SOFT);
+                        label(&window, col(0.24), y, name, 14., palette().soft);
                     }
                     if b.limit.is_some_and(|l| l > 0.) {
                         meter(p, col(0.44), y, col(0.60) - col(0.44), b);
@@ -474,7 +493,7 @@ impl Preview {
                             tint(Some(b.status)),
                         );
                     } else {
-                        label(p, col(0.44), y, reading(b), 14., TEXT);
+                        label(p, col(0.44), y, reading(b), 14., palette().text);
                     }
                     label(
                         p,
@@ -482,7 +501,7 @@ impl Preview {
                         y,
                         b.reset_at.map(until).unwrap_or_else(|| "—".into()),
                         14.,
-                        TEXT,
+                        palette().text,
                     );
                 }
                 let status = e.status().map_or(
@@ -502,8 +521,22 @@ impl Preview {
 
     pub(super) fn resets(&mut self, ui: &mut Ui, r: Rect, entries: &[Entry]) {
         let p = ui.painter();
-        bold(p, r.left(), r.top() + 20., "Upcoming resets", 23., TEXT);
-        right(p, r.right(), r.top() + 20., "Local time", 14., SOFT);
+        bold(
+            p,
+            r.left(),
+            r.top() + 20.,
+            "Upcoming resets",
+            23.,
+            palette().text,
+        );
+        right(
+            p,
+            r.right(),
+            r.top() + 20.,
+            "Local time",
+            14.,
+            palette().soft,
+        );
         let now = Utc::now();
         let mut events: Vec<_> = entries
             .iter()
@@ -518,14 +551,14 @@ impl Preview {
             .collect();
         events.sort_by_key(|v| v.0);
         let list = Rect::from_min_max(r.min + vec2(0., 56.), r.max);
-        box_fill(p, list, 16, PANEL);
+        box_fill(p, list, 16, palette().panel);
         if events.is_empty() {
             centered(
                 p,
                 r.center(),
                 "No upcoming resets in this snapshot",
                 15.,
-                SOFT,
+                palette().soft,
             );
         }
         scroll(ui, list.shrink(12.), "resets", |ui| {
@@ -542,7 +575,7 @@ impl Preview {
                         rect.center().y,
                         date.format("%A, %B %-d"),
                         15.,
-                        PEACH,
+                        palette().peach,
                     );
                     prev = Some(date);
                 }
@@ -554,15 +587,22 @@ impl Preview {
                 let x = |f: f32| rect.left() + rect.width() * f;
                 e.badge(ui, x(0.15), y);
                 let p = ui.painter();
-                line(p, rect.left_bottom(), rect.right_bottom(), RULE);
-                label(p, x(0.) + 12., y, local.format("%-I:%M %p"), 15., TEXT);
+                line(p, rect.left_bottom(), rect.right_bottom(), palette().rule);
+                label(
+                    p,
+                    x(0.) + 12.,
+                    y,
+                    local.format("%-I:%M %p"),
+                    15.,
+                    palette().text,
+                );
                 bold(
                     &p.with_clip_rect(area(x(0.15), y - 20., rect.width() * 0.24, 40.)),
                     x(0.15) + 48.,
                     y - 9.,
                     &e.account.label,
                     15.,
-                    TEXT,
+                    palette().text,
                 );
                 label(
                     &p.with_clip_rect(area(x(0.15), y, rect.width() * 0.25, 24.)),
@@ -570,7 +610,7 @@ impl Preview {
                     y + 11.,
                     e.plan(),
                     12.,
-                    SOFT,
+                    palette().soft,
                 );
                 let w = if e.banked().is_some() { 0.12 } else { 0.25 };
                 label(
@@ -579,7 +619,7 @@ impl Preview {
                     y,
                     &b.label,
                     14.,
-                    SOFT,
+                    palette().soft,
                 );
                 if let Some(n) = e.banked() {
                     label(
@@ -588,7 +628,11 @@ impl Preview {
                         y,
                         format!("{n} banked"),
                         13.,
-                        if n > 0 { MINT } else { SOFT },
+                        if n > 0 {
+                            palette().mint
+                        } else {
+                            palette().soft
+                        },
                     );
                 }
                 bold(p, x(0.66), y, reading(b), 14., tint(Some(b.status)));
@@ -598,7 +642,7 @@ impl Preview {
                     y,
                     format!("in {}", until(time)),
                     14.,
-                    TEXT,
+                    palette().text,
                 );
             }
         });
@@ -608,10 +652,10 @@ impl Preview {
         let result = Modal::new(Id::unique("detail"))
             .frame(
                 Frame::NONE
-                    .fill(PANEL)
+                    .fill(palette().panel)
                     .corner_radius(18)
                     .inner_margin(24)
-                    .stroke(Stroke::new(1., RULE)),
+                    .stroke(Stroke::new(1., palette().rule)),
             )
             .backdrop_color(Color32::from_black_alpha(155))
             .show(ui.ctx(), |ui| {
@@ -627,7 +671,7 @@ impl Preview {
                     y - 11.,
                     &e.account.label,
                     20.,
-                    TEXT,
+                    palette().text,
                 );
                 let fetched = e
                     .snapshot
@@ -647,19 +691,27 @@ impl Preview {
                     y + 13.,
                     format!("{}   ·   {}", e.account.provider.display_name(), fetched),
                     13.,
-                    SOFT,
+                    palette().soft,
                 );
                 let close = area(head.right() - 32., y - 16., 32., 32.);
                 let resp = click(ui, close, "close");
-                p.rect_filled(close, 8, if resp.hovered() { RULE } else { HOVER });
-                glyph(p, close.center(), 6, TEXT);
+                p.rect_filled(
+                    close,
+                    8,
+                    if resp.hovered() {
+                        palette().rule
+                    } else {
+                        palette().hover
+                    },
+                );
+                glyph(p, close.center(), 6, palette().text);
                 ui.add_space(10.);
                 ui.horizontal(|ui| {
                     ui.colored_label(
                         if e.banked().is_some_and(|v| v > 0) {
-                            MINT
+                            palette().mint
                         } else {
-                            SOFT
+                            palette().soft
                         },
                         e.plan_info(),
                     );
@@ -675,12 +727,15 @@ impl Preview {
                     }
                 });
                 if self.quota_error.as_ref() == Some(&e.account.id) {
-                    ui.colored_label(GOLD, "Couldn’t refresh this account. Showing cached usage.");
+                    ui.colored_label(
+                        palette().gold,
+                        "Couldn’t refresh this account. Showing cached usage.",
+                    );
                 }
                 if !e.account.enabled {
                     ui.label("This account is disabled.");
                 } else if let Some(note) = e.notice() {
-                    ui.colored_label(GOLD, note);
+                    ui.colored_label(palette().gold, note);
                 }
                 detail_rows(ui, &e.account.id, head.top(), e.buckets());
                 resp.clicked()
@@ -707,7 +762,7 @@ fn detail_rows(ui: &mut Ui, id: &str, top: f32, buckets: &[Bucket]) -> bool {
             let x = r.left();
             let y = r.top() + 23.;
             let p = ui.painter();
-            line(p, r.left_top(), r.right_top(), RULE);
+            line(p, r.left_top(), r.right_top(), palette().rule);
             let value = if let Some(l) = b.limit.filter(|v| *v > 0.)
                 && b.unit == "USD"
                 && b.id != "credits"
@@ -726,9 +781,9 @@ fn detail_rows(ui: &mut Ui, id: &str, top: f32, buckets: &[Bucket]) -> bool {
                 y,
                 &b.label,
                 15.,
-                TEXT,
+                palette().text,
             );
-            p.galley(pos2(left, y - number.size().y / 2.), number, TEXT);
+            p.galley(pos2(left, y - number.size().y / 2.), number, palette().text);
             if b.limit.is_some_and(|l| l > 0.) {
                 meter(p, x, y + 28., 211., b);
             }
@@ -739,7 +794,7 @@ fn detail_rows(ui: &mut Ui, id: &str, top: f32, buckets: &[Bucket]) -> bool {
                     y + 28.,
                     t.with_timezone(&Local).format("Reset  %b %-d, %-I:%M %p"),
                     13.,
-                    SOFT,
+                    palette().soft,
                 );
             }
         }

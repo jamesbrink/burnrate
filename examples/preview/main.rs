@@ -6,6 +6,7 @@ mod chart;
 mod explore;
 mod explore_data;
 mod history;
+mod manage;
 use history::{History, Period, Span};
 mod dropdown;
 #[allow(dead_code)]
@@ -50,6 +51,12 @@ struct Data {
 }
 
 fn read<T: serde::de::DeserializeOwned>(args: &[&str]) -> anyhow::Result<T> {
+    invoke(args, None)
+}
+fn invoke<T: serde::de::DeserializeOwned>(
+    args: &[&str],
+    secret: Option<&str>,
+) -> anyhow::Result<T> {
     // The standard CLI creates the config database on a first launch. A
     // preview should only run against an existing, current installation.
     let dir = std::env::var_os("BURNRATE_CONFIG_DIR")
@@ -77,7 +84,21 @@ fn read<T: serde::de::DeserializeOwned>(args: &[&str]) -> anyhow::Result<T> {
             .ok_or_else(|| anyhow::anyhow!("Missing build directory"))?
             .join("burnrate")
     };
-    let output = Command::new(cli).args(args).arg("--json").output()?;
+    use std::{io::Write, process::Stdio};
+    let mut cmd = Command::new(cli);
+    cmd.args(args)
+        .arg("--json")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .stdin(Stdio::null());
+    if secret.is_some() {
+        cmd.arg("--secret-stdin").stdin(Stdio::piped());
+    }
+    let mut child = cmd.spawn()?;
+    if let Some(value) = secret {
+        child.stdin.take().unwrap().write_all(value.as_bytes())?;
+    }
+    let output = child.wait_with_output()?;
     anyhow::ensure!(output.status.success(), "Cannot read Burnrate snapshot");
     Ok(serde_json::from_slice(&output.stdout)?)
 }
@@ -89,13 +110,14 @@ struct Refresh {
 
 enum Update {
     Quota(String, Option<Box<UsageSnapshot>>),
-    Accounts(Snapshot),
+    Accounts(Snapshot, Option<Box<models::AppSettings>>),
     History(Option<Box<History>>),
 }
 
 #[derive(Default)]
 struct Preview {
     dropdown: dropdown::Dropdown,
+    manage: manage::Manage,
     sort: Option<(usize, bool)>,
     page: usize,
     breakdown_tab: usize,
@@ -172,14 +194,16 @@ impl Preview {
         let ctx = ctx.clone();
         std::thread::spawn(move || {
             if let Ok(status) = read(&["status", "--cached"]) {
-                if tx.send(Update::Accounts(status)).is_err() {
+                let prefs = read::<models::AppSettings>(&["settings", "get"]).ok();
+                let insights = prefs.as_ref().is_some_and(|s| s.local_insights);
+                if tx
+                    .send(Update::Accounts(status, prefs.map(Box::new)))
+                    .is_err()
+                {
                     return;
                 }
                 ctx.request_repaint();
-                let history = read::<models::AppSettings>(&["settings", "get"])
-                    .ok()
-                    .filter(|settings| settings.local_insights)
-                    .and_then(|_| history::load().ok());
+                let history = if insights { history::load().ok() } else { None };
                 _ = tx.send(Update::History(history.map(Box::new)));
             }
             drop(tx);
@@ -190,13 +214,16 @@ impl Preview {
     fn header(&mut self, ui: &mut Ui, r: Rect) {
         let p = ui.painter();
         let y = r.center().y;
-        p.rect_filled(r, 0, BAR);
-        line(p, r.left_bottom(), r.right_bottom(), RULE);
+        p.rect_filled(r, 0, palette().bar);
+        line(p, r.left_bottom(), r.right_bottom(), palette().rule);
         logo(ui, pos2(44., y), 43.);
-        bold(p, 74., y, "Burnrate", 21., TEXT);
+        bold(p, 74., y, "Burnrate", 21., palette().text);
         let mut x = 191.;
-        for (i, label) in ["Overview", "Resets", "Insights"].iter().enumerate() {
-            let width = [127., 104., 110.][i];
+        for (i, label) in ["Overview", "Resets", "Insights", "Accounts", "Settings"]
+            .iter()
+            .enumerate()
+        {
+            let width = [122., 100., 107., 119., 109.][i];
             let tab = area(x, y - 18., width, 36.);
             let resp = click(ui, tab, ("page", i));
             if resp.clicked() {
@@ -204,11 +231,23 @@ impl Preview {
             }
             let active = self.page == i;
             resp.widget_info(|| WidgetInfo::selected(Role::Button, true, active, label));
-            let color = if active { PEACH } else { SOFT };
+            let color = if active {
+                palette().peach
+            } else {
+                palette().soft
+            };
             if active || resp.hovered() {
-                p.rect_filled(tab, 9, if active { rgb(61, 43, 36) } else { HOVER });
+                p.rect_filled(
+                    tab,
+                    9,
+                    if active {
+                        palette().selected
+                    } else {
+                        palette().hover
+                    },
+                );
             }
-            glyph(p, pos2(x + 23., y), i, color);
+            glyph(p, pos2(x + 23., y), [0, 1, 2, 7, 8][i], color);
             bold(p, x + 40., y, label, 14., color);
             x += width + 5.;
         }
@@ -228,12 +267,21 @@ impl Preview {
         } else {
             "No snapshot".into()
         };
-        right(p, r.right() - 76., y, stamp, 13., SOFT);
+        right(p, r.right() - 76., y, stamp, 13., palette().soft);
         let refresh = area(r.right() - 62., y - 17., 34., 34.);
         let resp = click(ui, refresh, "reload")
             .on_hover_text("Reload cached accounts and update local history with Scriber.");
-        box_fill(p, refresh, 9, if resp.hovered() { HOVER } else { PANEL });
-        glyph(p, refresh.center(), 3, TEXT);
+        box_fill(
+            p,
+            refresh,
+            9,
+            if resp.hovered() {
+                palette().hover
+            } else {
+                palette().panel
+            },
+        );
+        glyph(p, refresh.center(), 3, palette().text);
         if resp.clicked() && self.pending.is_none() {
             self.reload(ui.ctx());
         }
@@ -246,6 +294,24 @@ impl eframe::App for Preview {
     }
     fn logic(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
         self.tray_events(ctx);
+        self.poll_changes(ctx);
+        if self.detail.is_none() && !self.manage.editing() {
+            let shortcut = ctx.input_mut(|i| {
+                if i.consume_key(Modifiers::COMMAND, Key::Comma) {
+                    Some(4)
+                } else if i.consume_key(Modifiers::COMMAND, Key::N) {
+                    Some(3)
+                } else {
+                    None
+                }
+            });
+            if let Some(page) = shortcut {
+                self.open_page(ctx, page);
+                if page == 3 {
+                    self.manage.add();
+                }
+            }
+        }
         if let Some(rx) = &self.pending {
             match rx.try_recv() {
                 Ok(Update::Quota(id, snapshot)) => {
@@ -263,7 +329,10 @@ impl eframe::App for Preview {
                     }
                     self.pending = None;
                 }
-                Ok(Update::Accounts(status)) => {
+                Ok(Update::Accounts(status, settings)) => {
+                    if let Some(s) = settings {
+                        self.manage.apply(ctx, *s);
+                    }
                     self.quota_error = None;
                     let history = self.data.take().and_then(|d| d.history);
                     self.data = Some(Data { status, history });
@@ -298,6 +367,7 @@ impl eframe::App for Preview {
         if !self.opaque {
             self.opaque = tray::configure_macos_window_opaque(TITLE);
         }
+        use_dark(ui.visuals().dark_mode);
         self.show_dropdown(&ctx);
         if self.dropdown.hidden {
             return;
@@ -310,7 +380,7 @@ impl eframe::App for Preview {
             ctx.set_zoom_factor((ctx.zoom_factor() * fit).max(1.));
             return;
         }
-        ui.painter().rect_filled(r, 0, BG);
+        ui.painter().rect_filled(r, 0, palette().bg);
         self.header(ui, area(0., 0., r.width(), 70.));
         let Some(data) = self.data.take() else {
             centered(
@@ -322,12 +392,15 @@ impl eframe::App for Preview {
                     "Reading cached usage…"
                 },
                 16.,
-                SOFT,
+                palette().soft,
             );
             return;
         };
-        if self.detail.is_none() {
-            for (i, key) in [Key::Num1, Key::Num2, Key::Num3].iter().enumerate() {
+        if self.detail.is_none() && !self.manage.editing() {
+            for (i, key) in [Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5]
+                .iter()
+                .enumerate()
+            {
                 if ui.input_mut(|input| input.consume_key(Modifiers::COMMAND, *key)) {
                     self.page = i;
                 }
@@ -361,6 +434,14 @@ impl eframe::App for Preview {
                 area(28., top, w, r.height() - top - 24.),
                 &data.status.accounts,
             ),
+            3 => self.manage.accounts(
+                ui,
+                area(28., top, w, r.height() - top - 24.),
+                &data.status.accounts,
+            ),
+            4 => self
+                .manage
+                .settings(ui, area(28., top, w, r.height() - top - 24.)),
             _ => self.insights(
                 ui,
                 area(28., top, w, r.height() - top - 24.),
@@ -370,6 +451,7 @@ impl eframe::App for Preview {
         if let Some(i) = self.detail {
             self.details(ui, &data.status.accounts[i]);
         }
+        self.manage.editor(ui);
         self.data = Some(data);
         ctx.request_repaint_after(Duration::from_secs(30));
     }

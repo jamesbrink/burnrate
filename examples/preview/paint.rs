@@ -2,17 +2,61 @@ use egui::*;
 pub const fn rgb(r: u8, g: u8, b: u8) -> Color32 {
     Color32::from_rgb(r, g, b)
 }
-pub const BG: Color32 = rgb(16, 18, 22);
-pub const BAR: Color32 = rgb(21, 23, 28);
-pub const PANEL: Color32 = rgb(26, 29, 35);
-pub const HOVER: Color32 = rgb(39, 43, 51);
-pub const RULE: Color32 = rgb(48, 52, 60);
-pub const TEXT: Color32 = rgb(244, 245, 247);
-pub const SOFT: Color32 = rgb(173, 181, 194);
-pub const PEACH: Color32 = rgb(255, 155, 99);
-pub const MINT: Color32 = rgb(97, 219, 186);
-pub const GOLD: Color32 = rgb(255, 193, 91);
-pub const RED: Color32 = rgb(255, 119, 124);
+#[derive(Clone, Copy)]
+pub struct Palette {
+    pub bg: Color32,
+    pub bar: Color32,
+    pub panel: Color32,
+    pub hover: Color32,
+    pub rule: Color32,
+    pub text: Color32,
+    pub soft: Color32,
+    pub peach: Color32,
+    pub mint: Color32,
+    pub gold: Color32,
+    pub red: Color32,
+    pub selected: Color32,
+    pub control: Color32,
+}
+const DARK: Palette = Palette {
+    bg: rgb(16, 18, 22),
+    bar: rgb(21, 23, 28),
+    panel: rgb(26, 29, 35),
+    hover: rgb(39, 43, 51),
+    rule: rgb(48, 52, 60),
+    text: rgb(244, 245, 247),
+    soft: rgb(173, 181, 194),
+    peach: rgb(255, 155, 99),
+    mint: rgb(97, 219, 186),
+    gold: rgb(255, 193, 91),
+    red: rgb(255, 119, 124),
+    selected: rgb(61, 43, 36),
+    control: rgb(53, 58, 68),
+};
+const LIGHT: Palette = Palette {
+    bg: rgb(240, 242, 246),
+    bar: rgb(250, 251, 253),
+    panel: Color32::WHITE,
+    hover: rgb(231, 235, 242),
+    rule: rgb(210, 217, 228),
+    text: rgb(27, 32, 43),
+    soft: rgb(83, 95, 113),
+    peach: rgb(175, 65, 10),
+    mint: rgb(0, 115, 90),
+    gold: rgb(153, 88, 0),
+    red: rgb(180, 34, 59),
+    selected: rgb(255, 232, 215),
+    control: rgb(213, 220, 231),
+};
+
+// Immediate-mode painting and all child viewports share one UI thread.
+thread_local! {static COLORS:std::cell::Cell<Palette>=const{std::cell::Cell::new(DARK)};}
+pub fn palette() -> Palette {
+    COLORS.get()
+}
+pub fn use_dark(dark: bool) {
+    COLORS.set(if dark { DARK } else { LIGHT });
+}
 
 pub fn fonts(ctx: &Context) {
     let mut defs = FontDefinitions::default();
@@ -40,7 +84,12 @@ pub fn area(x: f32, y: f32, w: f32, h: f32) -> Rect {
 }
 pub fn box_fill(p: &Painter, r: Rect, radius: u8, color: Color32) {
     p.rect_filled(r, radius, color);
-    p.rect_stroke(r, radius, Stroke::new(1., RULE), StrokeKind::Inside);
+    p.rect_stroke(
+        r,
+        radius,
+        Stroke::new(1., palette().rule),
+        StrokeKind::Inside,
+    );
 }
 pub fn line(p: &Painter, a: Pos2, b: Pos2, c: Color32) {
     p.line_segment([a, b], Stroke::new(1., c));
@@ -78,7 +127,7 @@ pub fn click(ui: &Ui, r: Rect, id: impl std::hash::Hash + std::fmt::Debug) -> Re
         .on_hover_cursor(CursorIcon::PointingHand);
     if resp.has_focus() {
         ui.painter()
-            .rect_stroke(r, 7, Stroke::new(1., PEACH), StrokeKind::Inside);
+            .rect_stroke(r, 7, Stroke::new(1., palette().peach), StrokeKind::Inside);
     }
     resp
 }
@@ -103,7 +152,7 @@ pub fn segment_with_badges(
     badges: &[(usize, usize)],
 ) -> usize {
     let p = ui.painter();
-    p.rect_filled(r, 9, BG);
+    p.rect_filled(r, 9, palette().bg);
     let mut value = active;
     let w = (r.width() - 6.) / labels.len() as f32;
     for (i, name) in labels.iter().enumerate() {
@@ -126,12 +175,20 @@ pub fn segment_with_badges(
             value = i;
         }
         if i == active || resp.hovered() {
-            p.rect_filled(a, 7, if i == active { rgb(53, 58, 68) } else { HOVER });
+            p.rect_filled(
+                a,
+                7,
+                if i == active {
+                    palette().control
+                } else {
+                    palette().hover
+                },
+            );
         }
         let color = if i == active || resp.hovered() {
-            TEXT
+            palette().text
         } else {
-            SOFT
+            palette().soft
         };
         if let Some(digits) = count.and_then(badge_text) {
             let width = match digits.len() {
@@ -150,12 +207,12 @@ pub fn segment_with_badges(
             );
             let pill = Rect::from_center_size(center, vec2(width, 17.));
             let ink = if badges.len() == 1 || active == i {
-                p.rect_filled(pill.expand(1.5), 10, GOLD.gamma_multiply(0.12));
+                p.rect_filled(pill.expand(1.5), 10, palette().gold.gamma_multiply(0.12));
                 p.rect_filled(pill, 9, rgb(255, 181, 86));
                 rgb(51, 30, 8)
             } else {
-                p.rect_filled(pill, 9, rgb(48, 53, 63));
-                TEXT
+                p.rect_filled(pill, 9, palette().control);
+                palette().text
             };
             p.text(center, Align2::CENTER_CENTER, digits, strong(11.5), ink);
         } else {
@@ -202,6 +259,28 @@ pub fn glyph(p: &Painter, at: Pos2, kind: usize, c: Color32) {
                 p.add(Shape::line(points, s));
                 path(&[(-7. * k, 5.5 * k), (-7. * k, 1.5 * k), (-3. * k, 1.5 * k)]);
             }
+        }
+        7 => {
+            p.circle_stroke(at - vec2(0., 3.5), 3.4, s);
+            path(&[
+                (-7., 7.),
+                (-6., 4.),
+                (-3., 2.),
+                (3., 2.),
+                (6., 4.),
+                (7., 7.),
+            ]);
+        }
+        8 => {
+            for (y, x) in [(-5., 3.), (0., -3.), (5., 2.)] {
+                path(&[(-7., y), (x - 2., y)]);
+                path(&[(x + 2., y), (7., y)]);
+                p.circle_stroke(at + vec2(x, y), 1.8, s);
+            }
+        }
+        9 => {
+            path(&[(-6., 0.), (6., 0.)]);
+            path(&[(0., -6.), (0., 6.)]);
         }
         4 => path(&[(-2., -4.5), (2.5, 0.), (-2., 4.5)]),
         5 => {

@@ -37,7 +37,7 @@ fn accent(h: &History, item: &Item) -> Color32 {
     item.providers
         .first()
         .and_then(|(id, _)| h.providers.iter().find(|p| p.ids.contains(id)))
-        .map_or(PEACH, |p| p.color())
+        .map_or(palette().peach, |p| p.color())
 }
 fn symbol(p: &Painter, r: Rect, model: bool, color: Color32) {
     p.rect_filled(r, 7, color.gamma_multiply(0.12));
@@ -78,7 +78,7 @@ fn symbol(p: &Painter, r: Rect, model: bool, color: Color32) {
 }
 fn header(p: &Painter, r: Rect, name: &str) {
     let y = r.top() + 16.;
-    label(p, r.left() + 7., y, name, 12., SOFT);
+    label(p, r.left() + 7., y, name, 12., palette().soft);
     for (f, t) in [
         (0.46, "Output tokens"),
         (0.60, "Sessions"),
@@ -91,7 +91,7 @@ fn header(p: &Painter, r: Rect, name: &str) {
             y,
             t,
             12.,
-            SOFT,
+            palette().soft,
         );
     }
 }
@@ -122,21 +122,28 @@ impl Line<'_> {
         let y = r.center().y;
         let hover = resp.hovered() || resp.has_focus();
         if hover {
-            p.rect_filled(r, 8, HOVER);
+            p.rect_filled(r, 8, palette().hover);
         }
         let start = r.left() + 7.;
         symbol(p, area(start, y - 14., 28., 28.), self.model, self.color);
         let name = p.with_clip_rect(area(start + 38., r.top(), r.width() * 0.33 - 48., height));
-        bold(&name, start + 39., y, self.name, 14., TEXT);
-        right(p, x(0.46), y, tokens(self.usage.tokens[1]), 14., SOFT);
-        right(p, x(0.60), y, self.usage.sessions, 14., TEXT);
+        bold(&name, start + 39., y, self.name, 14., palette().text);
+        right(
+            p,
+            x(0.46),
+            y,
+            tokens(self.usage.tokens[1]),
+            14.,
+            palette().soft,
+        );
+        right(p, x(0.60), y, self.usage.sessions, 14., palette().text);
         let ratio = if self.cost > 0. {
             (self.usage.cost_usd / self.cost).clamp(0., 1.)
         } else {
             0.
         };
         let width = x(0.82) - x(0.65) - 54.;
-        p.rect_filled(area(x(0.65), y - 3., width, 6.), 3, RULE);
+        p.rect_filled(area(x(0.65), y - 3., width, 6.), 3, palette().rule);
         if ratio > 0. {
             p.rect_filled(
                 area(x(0.65), y - 3., (width * ratio as f32).max(2.), 6.),
@@ -154,15 +161,22 @@ impl Line<'_> {
                 format!("{:.1}%", ratio * 100.)
             },
             12.,
-            SOFT,
+            palette().soft,
         );
-        right(p, r.right() - 36., y, money(self.usage.cost_usd), 14., TEXT);
+        right(
+            p,
+            r.right() - 36.,
+            y,
+            money(self.usage.cost_usd),
+            14.,
+            palette().text,
+        );
         if self.link {
             glyph(
                 p,
                 r.right_center() - vec2(13., 0.),
                 4,
-                if hover { self.color } else { SOFT },
+                if hover { self.color } else { palette().soft },
             );
             resp.widget_info(|| {
                 WidgetInfo::labeled(
@@ -208,7 +222,7 @@ impl Browser {
                 list.center(),
                 "No usage in this range",
                 14.,
-                SOFT,
+                palette().soft,
             );
             return;
         }
@@ -262,16 +276,25 @@ impl Browser {
             title(model)
         };
         resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, format!("Back to {previous}")));
-        box_fill(p, back, 9, if resp.hovered() { HOVER } else { PANEL });
+        box_fill(
+            p,
+            back,
+            9,
+            if resp.hovered() {
+                palette().hover
+            } else {
+                palette().panel
+            },
+        );
         for d in [-4., 4.] {
             line(
                 p,
                 back.left_center() + vec2(14., 0.),
                 back.left_center() + vec2(18., d),
-                PEACH,
+                palette().peach,
             );
         }
-        bold(p, back.left() + 28., y, previous, 14., PEACH);
+        bold(p, back.left() + 28., y, previous, 14., palette().peach);
         if resp.clicked() || ui.input_mut(|s| s.consume_key(Modifiers::NONE, Key::Escape)) {
             self.trail.pop();
             self.section = 0;
@@ -285,7 +308,7 @@ impl Browser {
             y,
             &item.name,
             22.,
-            TEXT,
+            palette().text,
         );
         right(
             p,
@@ -297,16 +320,23 @@ impl Browser {
                 index.map_or("All providers", |j| &h.providers[j].display_name)
             ),
             14.,
-            SOFT,
+            palette().soft,
         );
 
         let height = (r.height() * 0.31).clamp(166., 244.);
         let card = area(r.left(), r.top() + 57., r.width(), height);
-        box_fill(p, card, 15, PANEL);
+        box_fill(p, card, 15, palette().panel);
         let x = card.left() + 22.;
         let y = card.top() + 26.;
-        label(p, x, y, "Estimated API equivalent", 13., SOFT);
-        bold(p, x, y + 35., money(item.total.cost_usd), 30., TEXT);
+        label(p, x, y, "Estimated API equivalent", 13., palette().soft);
+        bold(
+            p,
+            x,
+            y + 35.,
+            money(item.total.cost_usd),
+            30.,
+            palette().text,
+        );
         let stats = [
             ("Sessions", item.total.sessions.to_string()),
             ("Active days", item.daily.len().to_string()),
@@ -317,17 +347,17 @@ impl Browser {
         ];
         for (j, (k, v)) in stats.iter().enumerate() {
             let x = x + 97. * j as f32;
-            label(p, x, card.bottom() - 53., k, 12., SOFT);
-            bold(p, x, card.bottom() - 27., v, 19., TEXT);
+            label(p, x, card.bottom() - 53., k, 12., palette().soft);
+            bold(p, x, card.bottom() - 27., v, 19., palette().text);
         }
         let gx = x + 305.;
         line(
             p,
             pos2(gx - 12., y - 6.),
             pos2(gx - 12., card.bottom() - 20.),
-            RULE,
+            palette().rule,
         );
-        bold(p, gx + 10., y, "Daily usage", 15., TEXT);
+        bold(p, gx + 10., y, "Daily usage", 15., palette().text);
         self.metric = segment(
             ui,
             area(card.right() - 258., y - 14., 236., 30.),
@@ -371,11 +401,11 @@ impl Browser {
                     pos2(x, graph.bottom() + 16.),
                     h.date(span.start + j).format("%b %-d"),
                     12.,
-                    SOFT,
+                    palette().soft,
                 );
             }
         }
-        line(p, graph.left_bottom(), graph.right_bottom(), RULE);
+        line(p, graph.left_bottom(), graph.right_bottom(), palette().rule);
         if days.len() > 8 {
             label(
                 p,
@@ -383,7 +413,7 @@ impl Browser {
                 graph.bottom() + 16.,
                 h.date(span.start).format("%b %-d, %Y"),
                 12.,
-                SOFT,
+                palette().soft,
             );
             right(
                 p,
@@ -391,7 +421,7 @@ impl Browser {
                 graph.bottom() + 16.,
                 h.date(span.end).format("%b %-d, %Y"),
                 12.,
-                SOFT,
+                palette().soft,
             );
         }
         if let Some(j) = hover {
@@ -409,7 +439,7 @@ impl Browser {
             );
         }
         let strip = area(r.left(), card.bottom() + 12., r.width(), 66.);
-        box_fill(p, strip, 12, PANEL);
+        box_fill(p, strip, 12, palette().panel);
         for (j, name) in [
             "Input tokens",
             "Output tokens",
@@ -425,21 +455,21 @@ impl Browser {
                     p,
                     pos2(x, strip.top() + 14.),
                     pos2(x, strip.bottom() - 14.),
-                    RULE,
+                    palette().rule,
                 );
             }
-            label(p, x + 20., strip.top() + 19., name, 12., SOFT);
+            label(p, x + 20., strip.top() + 19., name, 12., palette().soft);
             bold(
                 p,
                 x + 20.,
                 strip.top() + 44.,
                 tokens(item.total.tokens[j]),
                 19.,
-                TEXT,
+                palette().text,
             );
         }
         let body = Rect::from_min_max(pos2(r.left(), strip.bottom() + 14.), r.max);
-        box_fill(p, body, 15, PANEL);
+        box_fill(p, body, 15, palette().panel);
         let y = body.top() + 27.;
         bold(
             p,
@@ -451,7 +481,7 @@ impl Browser {
                 "Project breakdown"
             },
             17.,
-            TEXT,
+            palette().text,
         );
         let tabs = if model {
             &["Projects", "Providers"][..]
@@ -467,7 +497,7 @@ impl Browser {
             self.section,
         );
         let list = Rect::from_min_max(body.min + vec2(15., 53.), body.max - vec2(15., 10.));
-        line(p, list.left_top(), list.right_top(), RULE);
+        line(p, list.left_top(), list.right_top(), palette().rule);
         header(p, list, tabs[self.section]);
         let rows = Rect::from_min_max(list.min + vec2(0., 31.), list.max);
         let related = items(c, !model);
