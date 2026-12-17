@@ -233,7 +233,7 @@ pub(super) fn scroll(ui: &mut Ui, r: Rect, id: &str, f: impl FnOnce(&mut Ui)) {
         .auto_shrink([false, false])
         .show(&mut child, f);
 }
-impl Preview {
+impl Workspace {
     pub(super) fn alerts(&mut self, ui: &mut Ui, r: Rect, entries: &[Entry]) {
         let mut alerts: Vec<_> = entries
             .iter()
@@ -254,10 +254,10 @@ impl Preview {
         }
         let list = Rect::from_min_max(pos2(x - 10., r.top() + 57.), r.max - vec2(12., 12.));
         scroll(ui, list, "alerts", |ui| {
-            for (idx, (i, e)) in alerts.iter().enumerate() {
+            for (idx, (_, e)) in alerts.iter().enumerate() {
                 let (rect, clicked) = row(ui, e, list.height() / 3.);
                 if clicked {
-                    self.detail = Some(*i);
+                    self.detail = Some(e.account.id.clone());
                 }
                 let y = rect.center().y;
                 e.badge(ui, x, y);
@@ -424,7 +424,7 @@ impl Preview {
             );
         }
         scroll(ui, list, "accounts", |ui| {
-            for (idx, (i, e)) in rows.iter().enumerate() {
+            for (idx, (_, e)) in rows.iter().enumerate() {
                 let (rect, clicked) = row(
                     ui,
                     e,
@@ -434,7 +434,7 @@ impl Preview {
                     continue;
                 }
                 if clicked {
-                    self.detail = Some(*i);
+                    self.detail = Some(e.account.id.clone());
                 }
                 let y = rect.center().y;
                 e.badge(ui, x + 15., y);
@@ -564,7 +564,7 @@ impl Preview {
         }
         scroll(ui, list.shrink(12.), "resets", |ui| {
             let mut prev = None;
-            for (time, index, e, b) in events {
+            for (time, _, e, b) in events {
                 let local = time.with_timezone(&Local);
                 let date = local.date_naive();
                 if prev != Some(date) {
@@ -582,7 +582,7 @@ impl Preview {
                 }
                 let (rect, clicked) = row(ui, e, 57.);
                 if clicked {
-                    self.detail = Some(index)
+                    self.detail = Some(e.account.id.clone())
                 }
                 let y = rect.center().y;
                 let x = |f: f32| rect.left() + rect.width() * f;
@@ -719,20 +719,23 @@ impl Preview {
                     if e.account.enabled && e.category() == 1 {
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if ui
-                                .add_enabled(self.pending.is_none(), Button::new("Refresh quota"))
+                                .add_enabled(!self.busy, Button::new("Refresh quota"))
                                 .clicked()
                             {
-                                self.refresh_quota(ui.ctx(), e);
+                                self.action = Some(Action::Fetch(e.account.id.clone()));
                             }
                         });
                     }
                 });
-                if self.quota_error.as_ref() == Some(&e.account.id) {
-                    ui.colored_label(
-                        palette().gold,
-                        "Couldn’t refresh this account. Showing cached usage.",
-                    );
-                }
+
+                ui.horizontal(|ui| {
+                    if ui.button("Full details").clicked() {
+                        self.action = Some(Action::Full(e.account.id.clone()));
+                    }
+                    if ui.button("Edit account").clicked() {
+                        self.action = Some(Action::Edit(e.account.id.clone()));
+                    }
+                });
                 if !e.account.enabled {
                     ui.label("This account is disabled.");
                 } else if let Some(note) = e.notice() {
@@ -741,7 +744,7 @@ impl Preview {
                 detail_rows(ui, &e.account.id, head.top(), e.buckets());
                 resp.clicked()
             });
-        if result.inner || result.should_close() {
+        if self.action.is_some() || result.inner || result.should_close() {
             self.detail = None;
         }
     }
@@ -834,7 +837,7 @@ mod tests {
     #[test]
     fn account_dialog_grows_to_fit_and_scrolls_only_for_overflow() {
         let ctx = Context::default();
-        fonts(&ctx);
+        theme::install_system_fonts(&ctx);
         for (screen, n, overflow) in [
             (650., 1, false),
             (650., 4, false),

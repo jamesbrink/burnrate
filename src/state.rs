@@ -288,35 +288,23 @@ impl AppState {
             ));
         }
 
-        // Pre-resolve the target account ID and execute OS keyring I/O OUTSIDE
-        // SQLite's `IMMEDIATE` write transaction so a slow macOS Keychain prompt
-        // can never stall concurrent Burnrate processes.
-        let previous = match input.id.as_deref() {
-            Some(id) => self.account_config(id),
-            None if input.provider == ProviderKind::Nous => {
-                let mut guard = self.config.lock().expect("config lock");
-                self.sync_if_external_changed_locked(&mut guard);
-                guard
-                    .accounts
-                    .iter()
-                    .find(|a| a.provider == ProviderKind::Nous)
-                    .cloned()
-            }
-            None => None,
-        };
-
-        if input.id.is_none() {
-            input.id = Some(if let Some(prev) = &previous {
-                prev.id.clone()
-            } else if input.provider == ProviderKind::Nous {
-                config::NOUS_ACCOUNT_ID.to_string()
-            } else {
-                format!(
-                    "{}-{}",
-                    input.provider.as_str(),
-                    uuid::Uuid::new_v4().simple()
-                )
+        // Hermes owns one credential. Preserve the singleton guard under the
+        // transaction even if another process added Nous while the picker was open.
+        if input.provider == ProviderKind::Nous && input.id.is_none() {
+            return self.update_config(|config| {
+                config.upsert_manual(input);
+                Ok(config.views())
             });
+        }
+
+        // Resolve the target and perform keyring I/O before taking the SQLite write lock.
+        let previous = input.id.as_deref().and_then(|id| self.account_config(id));
+        if input.id.is_none() {
+            input.id = Some(format!(
+                "{}-{}",
+                input.provider.as_str(),
+                uuid::Uuid::new_v4().simple()
+            ));
         }
 
         let mut staged = previous.clone().unwrap_or_else(|| {
@@ -1150,6 +1138,25 @@ mod tests {
             refresh_policy: RefreshPolicy::Inherit,
             notifications: AccountNotificationConfig::default(),
         }
+    }
+
+    #[test]
+    fn adding_nous_twice_preserves_existing_preferences() {
+        let (_dir, state) = test_state();
+        let mut first = base_input(ProviderKind::Nous, "Personal");
+        first.enabled = false;
+        first.refresh_policy = RefreshPolicy::ManualOnly;
+        state.save_account(first).unwrap();
+        let accounts = state
+            .save_account(base_input(ProviderKind::Nous, "Nous"))
+            .unwrap();
+        assert_eq!(accounts.len(), 1);
+        assert_eq!(accounts[0].label, "Personal");
+        assert!(!accounts[0].enabled);
+        assert!(matches!(
+            accounts[0].refresh_policy,
+            RefreshPolicy::ManualOnly
+        ));
     }
 
     #[test]

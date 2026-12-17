@@ -1,106 +1,20 @@
 use super::*;
 use accounts::{meter, reading, scroll, tint, until};
-use tray::{TrayAction, TrayHandle};
-
-const WIDTH: f32 = 454.;
 #[derive(Default)]
 pub(super) struct Dropdown {
-    handle: Option<TrayHandle>,
-    events: Option<mpsc::Receiver<TrayAction>>,
-    pub hidden: bool,
-    open: bool,
-    close_pass: bool,
-    dismissed: Option<std::time::Instant>,
-    configured: bool,
-    focused: bool,
-    quitting: bool,
-    menu_patched: bool,
-    destination: Option<usize>,
-    position: Option<Pos2>,
-    height: f32,
     filter: usize,
-    pub expanded: Option<usize>,
+    expanded: Option<String>,
+    pub compact: bool,
 }
-
 impl Dropdown {
-    pub fn installed(&self) -> bool {
-        self.handle.is_some()
-    }
-    pub fn install(&mut self, ctx: &Context) {
-        let (tx, rx) = mpsc::channel();
-        let menu = muda::Menu::new();
-        for (id, label) in [
-            (tray::MENU_TOGGLE_HUD, "Quick view"),
-            (tray::MENU_OPEN_DASHBOARD, "Open dashboard"),
-            (tray::MENU_REFRESH, "Reload snapshot"),
-            (tray::MENU_QUIT, "Quit Burnrate Preview"),
-        ] {
-            if menu
-                .append(&muda::MenuItem::with_id(id, label, true, None))
-                .is_err()
-            {
-                return;
-            }
-        }
-        let wake = ctx.clone();
-        match TrayHandle::install_with_menu(tx, move || wake.request_repaint(), menu) {
-            Ok(handle) => {
-                self.handle = Some(handle);
-                self.events = Some(rx);
-            }
-            Err(e) => eprintln!("Menu bar unavailable: {e}"),
-        }
-    }
-    fn close(&mut self, ctx: &Context) {
-        if self.open {
-            self.open = false;
-            self.close_pass = true;
-            tray::set_hud_open_flag(false);
-            ctx.request_repaint();
-        }
-    }
-    // A status-item mouse-down can dismiss the HUD before mouse-up.
-    // Only guard automatic dismissal, so fast deliberate toggles still work.
-    fn dismiss(&mut self, ctx: &Context) {
-        if self.open {
-            self.dismissed = Some(std::time::Instant::now());
-            self.close(ctx);
-        }
-    }
-    pub fn toggle(&mut self, ctx: &Context, anchor: Option<tray::TrayClickAnchor>) {
-        if anchor.is_some()
-            && self
-                .dismissed
-                .take()
-                .is_some_and(|t| t.elapsed() < Duration::from_millis(250))
-        {
-            return;
-        }
-        self.dismissed = None;
-        if self.open {
-            self.close(ctx);
-            return;
-        }
-        let anchor = anchor.or_else(|| self.handle.as_ref().and_then(TrayHandle::anchor));
-        let (pos, max_h) =
-            tray::compute_hud_placement(anchor, WIDTH, ctx.pixels_per_point(), ctx.zoom_factor());
-        self.position = pos;
-        self.height = max_h.min(703.);
-        self.open = true;
-        self.configured = false;
-        self.focused = false;
-        self.expanded = None;
-        tray::set_hud_open_flag(true);
-        ctx.request_repaint();
-    }
-
-    fn contents(
+    pub fn contents(
         &mut self,
         ui: &mut Ui,
-        data: Option<&Data>,
+        accounts: &[Entry],
+        history: Option<&History>,
         busy: bool,
-        failed: bool,
-    ) -> Option<TrayAction> {
+        update: bool,
+    ) -> Option<HudAction> {
         let mut action = None;
         let r = ui.max_rect();
         let p = ui.painter().clone();
@@ -109,22 +23,14 @@ impl Dropdown {
         let w = r.width() - 2. * x;
         logo(ui, pos2(x + 13., 29.), 34.);
         bold(&p, x + 38., 29., "Burnrate", 19., palette().text);
-        let stamp = if failed {
-            "Reload failed".to_string()
-        } else if busy {
-            "Reading snapshot…".into()
-        } else if let Some(d) = data {
-            format!(
-                "Cache read   {}",
-                d.status
-                    .generated_at
-                    .with_timezone(&Local)
-                    .format("%-I:%M %p")
-            )
-        } else {
-            "No data".into()
-        };
-        right(&p, r.right() - 139., 29., stamp, 12.5, palette().soft);
+
+        if update && manage::button(ui, area(r.right() - 304., 13., 76., 32.), "Update", true) {
+            return Some(HudAction::OpenUpdates);
+        }
+        if manage::button(ui, area(r.right() - 221., 13., 86., 32.), "Compact", false) {
+            self.compact = true;
+            ui.ctx().request_repaint();
+        }
         for (offset, kind, page, name) in [(128., 7, 3, "Manage accounts"), (89., 8, 4, "Settings")]
         {
             let r = area(r.right() - offset, 13., 32., 32.);
@@ -135,18 +41,23 @@ impl Dropdown {
             }
             glyph(&p, r.center(), kind, palette().soft);
             if resp.clicked() {
-                self.destination = Some(page);
+                return Some(if page == 3 {
+                    HudAction::OpenAccounts
+                } else {
+                    HudAction::OpenSettings
+                });
             }
             resp.on_hover_text(name);
         }
         let reload = area(r.right() - 50., 13., 32., 32.);
-        let resp = click(ui, reload, "reload-dropdown").on_hover_text("Reload snapshot from disk");
+        let resp =
+            click(ui, reload, "reload-dropdown").on_hover_text("Refresh usage except billable AWS");
         if resp.hovered() {
             p.rect_filled(reload, 8, palette().hover);
         }
         glyph(&p, reload.center(), 3, palette().soft);
         if resp.clicked() && !busy {
-            action = Some(TrayAction::RefreshFree);
+            action = Some(HudAction::RefreshAllFree);
         }
         let footer = r.bottom() - 30.;
         let open = area(x, footer - 17., w, 34.);
@@ -163,10 +74,7 @@ impl Dropdown {
             },
         );
         label(&p, x + 14., footer, "Open dashboard", 14., palette().text);
-        if let Some(h) = data
-            .and_then(|d| d.history.as_ref())
-            .filter(|h| !h.providers.is_empty())
-        {
+        if let Some(h) = history.filter(|h| !h.providers.is_empty()) {
             right(
                 &p,
                 open.right() - 36.,
@@ -181,23 +89,8 @@ impl Dropdown {
         }
         glyph(&p, open.right_center() - vec2(18., 0.), 4, palette().soft);
         if resp.clicked() {
-            return Some(TrayAction::OpenDashboard);
+            return Some(HudAction::OpenDashboard);
         }
-        let Some(data) = data else {
-            centered(
-                &p,
-                r.center(),
-                if failed {
-                    "No cached accounts. Open the dashboard for details."
-                } else {
-                    "Reading cached accounts…"
-                },
-                14.,
-                palette().soft,
-            );
-            return action;
-        };
-        let accounts = &data.status.accounts;
         let mut top = 56.;
         let now = Utc::now();
         let quotas = accounts
@@ -213,7 +106,7 @@ impl Dropdown {
             })
             .filter(|(t, ..)| *t > now)
             .min_by_key(|v| v.0);
-        if self.height >= 440.
+        if r.height() >= 440.
             && let Some((time, index, e, b)) = next
         {
             let band = area(x, top, w, 86.);
@@ -275,13 +168,11 @@ impl Dropdown {
                 meter(&p, end - 154., top + 64., 154., b);
             }
             if resp.clicked() {
-                return Some(TrayAction::OpenFromNotification {
-                    account_id: Some(accounts[index].account.id.clone()),
-                });
+                return Some(HudAction::OpenDetail(accounts[index].account.id.clone()));
             }
             top += 95.;
         }
-        if self.height >= 480.
+        if r.height() >= 480.
             && let Some((_, e)) = quotas
                 .filter(|(_, e)| e.account.provider == models::ProviderKind::Codex)
                 .max_by_key(|(_, e)| e.banked())
@@ -299,9 +190,7 @@ impl Dropdown {
                 p.rect_filled(summary, 6, palette().hover);
             }
             if resp.clicked() {
-                return Some(TrayAction::OpenFromNotification {
-                    account_id: Some(e.account.id.clone()),
-                });
+                return Some(HudAction::OpenDetail(e.account.id.clone()));
             }
             let caption = e.plan_info();
             let width = p
@@ -368,7 +257,7 @@ impl Dropdown {
             centered(&p, list.center(), "Nothing to show", 14., palette().soft);
         }
         scroll(ui, list, &format!("dropdown-{}", self.filter), |ui| {
-            for (i, e) in rows {
+            for (_, e) in rows {
                 let (row, resp) = ui.allocate_exact_size(
                     vec2(
                         ui.available_width(),
@@ -379,9 +268,10 @@ impl Dropdown {
                 focus_row(ui, &resp);
                 let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
                 if resp.clicked() {
-                    self.expanded = (self.expanded != Some(i)).then_some(i);
+                    self.expanded = (self.expanded.as_ref() != Some(&e.account.id))
+                        .then(|| e.account.id.clone());
                 }
-                let expanded = self.expanded == Some(i);
+                let expanded = self.expanded.as_ref() == Some(&e.account.id);
                 resp.widget_info(|| {
                     WidgetInfo::selected(Role::Button, true, expanded, e.accessible_name())
                 });
@@ -470,6 +360,14 @@ impl Dropdown {
                     }
                     let (foot, _) =
                         ui.allocate_exact_size(vec2(ui.available_width(), 30.), Sense::hover());
+                    if manage::button(
+                        ui,
+                        area(foot.right() - 100., foot.top(), 96., 28.),
+                        "Details",
+                        false,
+                    ) {
+                        action = Some(HudAction::OpenDetail(e.account.id.clone()));
+                    }
                     if let Some(s) = &e.snapshot {
                         label(
                             ui.painter(),
@@ -494,175 +392,5 @@ impl Dropdown {
             }
         });
         action
-    }
-}
-
-impl Preview {
-    pub fn open_page(&mut self, ctx: &Context, page: usize) {
-        self.handle_action(ctx, TrayAction::OpenDashboard);
-        self.page = page;
-    }
-    fn handle_action(&mut self, ctx: &Context, action: TrayAction) {
-        match action {
-            TrayAction::ToggleHud { anchor } => self.dropdown.toggle(ctx, anchor),
-            TrayAction::OpenFromNotification {
-                account_id: Some(account_id),
-            } => {
-                self.handle_action(ctx, TrayAction::OpenDashboard);
-                self.detail = self.data.as_ref().and_then(|d| {
-                    d.status
-                        .accounts
-                        .iter()
-                        .position(|e| e.account.id == account_id)
-                });
-            }
-            TrayAction::OpenDashboard => {
-                self.dropdown.close(ctx);
-                if self.dropdown.hidden {
-                    tray::apply_activation_policy(false);
-                    self.dropdown.hidden = false;
-                }
-                self.page = 0;
-                self.detail = None;
-                tray::activate_app();
-                ctx.send_viewport_cmd(ViewportCommand::Visible(true));
-                ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
-                ctx.send_viewport_cmd(ViewportCommand::Focus);
-                ctx.request_repaint();
-            }
-            TrayAction::RefreshFree if self.pending.is_none() => self.reload(ctx),
-            TrayAction::Quit => {
-                self.dropdown.quitting = true;
-                ctx.send_viewport_cmd(ViewportCommand::Close);
-            }
-            #[cfg(target_os = "macos")]
-            TrayAction::DismissHud => self.dropdown.dismiss(ctx),
-            _ => {}
-        }
-    }
-    pub fn tray_events(&mut self, ctx: &Context) {
-        if self.dropdown.installed() && !self.dropdown.menu_patched {
-            self.dropdown.menu_patched = tray::configure_macos_cmd_q_hides_to_tray();
-        }
-        while let Some(action) = self
-            .dropdown
-            .events
-            .as_ref()
-            .and_then(|rx| rx.try_recv().ok())
-        {
-            self.handle_action(ctx, action);
-        }
-        if !self.dropdown.quitting
-            && self.dropdown.handle.is_some()
-            && ctx.input_mut(|i| {
-                i.viewport().close_requested()
-                    || i.consume_key(Modifiers::COMMAND, Key::Q)
-                    || i.consume_key(Modifiers::COMMAND, Key::W)
-            })
-        {
-            if ctx.input(|i| i.viewport().close_requested()) {
-                ctx.send_viewport_cmd(ViewportCommand::CancelClose);
-            }
-            self.dropdown.close(ctx);
-            ctx.send_viewport_cmd(ViewportCommand::Visible(false));
-            self.dropdown.hidden = true;
-            tray::apply_activation_policy(true);
-        }
-        if self.dropdown.open || self.dropdown.close_pass {
-            ctx.send_viewport_cmd(ViewportCommand::RequestPaintWhileHidden);
-        }
-    }
-    pub fn show_dropdown(&mut self, ctx: &Context) {
-        self.dropdown.close_pass = false;
-        if !self.dropdown.open {
-            return;
-        }
-        if ctx.input(|i| i.pointer.any_pressed() || i.key_pressed(Key::Escape)) {
-            self.dropdown.close(ctx);
-            return;
-        }
-        let mut builder = ViewportBuilder::default()
-            .with_title("Burnrate HUD")
-            .with_inner_size([WIDTH, self.dropdown.height])
-            .with_decorations(false)
-            .with_transparent(true)
-            .with_always_on_top()
-            .with_active(false)
-            .with_resizable(false)
-            .with_taskbar(false);
-        if let Some(pos) = self.dropdown.position {
-            builder = builder.with_position(pos);
-        }
-        let mut action = None;
-        let mut close = false;
-        ctx.show_viewport_immediate(
-            ViewportId::from_hash_of("preview-dropdown"),
-            builder,
-            |ui, _| {
-                close = ui.input(|i| i.viewport().close_requested() || i.key_pressed(Key::Escape));
-                let focus = ui.input(|i| i.viewport().focused);
-                if focus == Some(true) {
-                    self.dropdown.focused = true;
-                }
-                if focus == Some(false) && self.dropdown.focused {
-                    let on_icon = self
-                        .dropdown
-                        .handle
-                        .as_ref()
-                        .is_some_and(TrayHandle::pointer_over_icon);
-                    close |= !on_icon;
-                }
-                action = self.dropdown.contents(
-                    ui,
-                    self.data.as_ref(),
-                    self.pending.is_some(),
-                    self.failed,
-                );
-            },
-        );
-        if let Some(page) = self.dropdown.destination.take() {
-            self.open_page(ctx, page);
-            return;
-        }
-        if !self.dropdown.configured {
-            self.dropdown.configured = tray::configure_macos_hud_window();
-        }
-        if close {
-            self.dropdown.dismiss(ctx);
-        }
-        if let Some(action) = action {
-            self.handle_action(ctx, action);
-        }
-        ctx.request_repaint_after(Duration::from_secs(20));
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn automatic_dismissal_then_icon_release_stays_closed() {
-        let ctx = Context::default();
-        let mut d = Dropdown::default();
-        let anchor = Some(tray::TrayClickAnchor {
-            icon_center_x_px: 200.,
-            icon_bottom_y_px: 32.,
-        });
-        d.toggle(&ctx, anchor);
-        d.dismiss(&ctx);
-        d.toggle(&ctx, anchor);
-        assert!(!d.open);
-        d.toggle(&ctx, anchor);
-        assert!(d.open);
-        d.close(&ctx);
-    }
-    #[test]
-    fn repeated_icon_clicks_alternate_between_open_and_closed() {
-        let ctx = Context::default();
-        let mut preview = Preview::default();
-        for expected in [true, false, true, false] {
-            preview.handle_action(&ctx, TrayAction::ToggleHud { anchor: None });
-            assert_eq!(preview.dropdown.open, expected);
-        }
     }
 }

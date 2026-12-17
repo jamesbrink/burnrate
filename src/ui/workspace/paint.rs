@@ -58,27 +58,6 @@ pub fn use_dark(dark: bool) {
     COLORS.set(if dark { DARK } else { LIGHT });
 }
 
-pub fn fonts(ctx: &Context) {
-    let mut defs = FontDefinitions::default();
-    let mut bold = defs.families[&FontFamily::Proportional].clone();
-    if let Ok(bytes) = std::fs::read("/System/Library/Fonts/HelveticaNeue.ttc") {
-        let mut medium = FontData::from_owned(bytes);
-        medium.index = 1;
-        defs.font_data.insert("headline".into(), medium.into());
-        bold.insert(0, "headline".into());
-    }
-    if let Ok(bytes) = std::fs::read("/System/Library/Fonts/SFNS.ttf") {
-        defs.font_data
-            .insert("system".into(), FontData::from_owned(bytes).into());
-        defs.families
-            .get_mut(&FontFamily::Proportional)
-            .unwrap()
-            .insert(0, "system".into());
-    }
-    defs.families
-        .insert(FontFamily::Name("strong".into()), bold);
-    ctx.set_fonts(defs);
-}
 pub fn area(x: f32, y: f32, w: f32, h: f32) -> Rect {
     Rect::from_min_size(pos2(x, y), vec2(w, h))
 }

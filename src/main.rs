@@ -84,8 +84,8 @@ fn main() {
 
     let mut viewport = ViewportBuilder::default()
         .with_title("Burnrate")
-        .with_inner_size([1040.0, 720.0])
-        .with_min_inner_size([820.0, 520.0])
+        .with_inner_size([1260.0, 830.0])
+        .with_min_inner_size([980.0, 650.0])
         .with_transparent(true)
         .with_visible(!start_hidden)
         .with_active(!start_hidden);

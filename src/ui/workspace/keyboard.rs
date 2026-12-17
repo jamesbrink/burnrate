@@ -19,9 +19,9 @@ fn page_shortcut(input: &mut InputState, page: usize) -> Option<usize> {
         .position(|&key| input.consume_key(Modifiers::COMMAND, key))
 }
 
-impl Preview {
+impl Workspace {
     pub fn shortcuts(&mut self, ui: &Ui) {
-        if self.detail.is_some() || self.manage.editing() {
+        if self.detail.is_some() || self.manage.picker {
             return;
         }
         if self.help && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
@@ -37,14 +37,11 @@ impl Preview {
             return;
         }
         if let Some(page) = ui.input_mut(|i| page_shortcut(i, self.page)) {
-            self.page = page;
+            self.select(page);
             ui.memory_mut(|m| m.request_focus(ui.make_persistent_id(("page", page))));
         }
-        if self.page != 0 && ui.input(|i| i.modifiers.command && i.key_pressed(Key::F)) {
-            self.page = 3;
-        }
-        if self.pending.is_none() && ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::R)) {
-            self.reload(ui.ctx());
+        if ui.input(|i| i.modifiers.command && i.key_pressed(Key::F)) {
+            self.select(if self.page == 0 { 0 } else { 3 });
         }
         // Give the first directional press an anchor even on a fresh launch.
         if ui.memory(|m| m.focused().is_none())
@@ -107,7 +104,7 @@ impl Preview {
                     ("Find accounts", "⌘F"),
                     ("Add account", "⌘N"),
                     ("Settings", "⌘,"),
-                    ("Reload snapshot and local history", "⌘R"),
+                    ("Refresh usage and local history", "⌘R"),
                     ("Close dashboard to menu bar", "⌘W  /  ⌘Q"),
                     ("Show or hide shortcuts", "⌘/  /  F1"),
                 ] {
@@ -137,8 +134,8 @@ mod tests {
     #[test]
     fn keyboard_traversal_and_activation() {
         let ctx = Context::default();
-        fonts(&ctx);
-        let mut app = Preview::default();
+        theme::install_system_fonts(&ctx);
+        let mut app = Workspace::default();
         let mut frame = |key: Key, modifiers: Modifiers| {
             let mut out = ctx.run_ui(
                 RawInput {

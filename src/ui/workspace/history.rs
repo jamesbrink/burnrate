@@ -195,8 +195,7 @@ pub(super) fn read_coverage(
 }
 
 pub fn load() -> anyhow::Result<History> {
-    let mut client = scriber::api::Scriber::new()?;
-    client.ensure_fresh()?;
+    // The live insights collector already synchronized Scriber before this read.
     let db = Connection::open_with_flags(
         scriber::scriber_dir()?.join("index.db"),
         OpenFlags::SQLITE_OPEN_READ_ONLY,

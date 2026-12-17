@@ -1320,12 +1320,19 @@ mod tests {
         assert!(cfg.settings.auto_check_updates);
         assert!(cfg.settings.auto_install_updates);
 
+        cfg.settings.update_channel = crate::models::UpdateChannel::Nightly;
+        cfg.settings.auto_check_updates = false;
         cfg.settings.auto_install_updates = false;
         store.save_config(&cfg).unwrap();
         drop(store);
 
         let reopened = ConfigStore::open_at(db_path, legacy).unwrap();
         let reloaded = reopened.load_config().unwrap();
+        assert_eq!(
+            reloaded.settings.update_channel,
+            crate::models::UpdateChannel::Nightly
+        );
+        assert!(!reloaded.settings.auto_check_updates);
         assert!(!reloaded.settings.auto_install_updates);
     }
 }

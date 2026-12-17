@@ -26,7 +26,7 @@ impl Provider {
     }
 }
 
-impl Preview {
+impl Workspace {
     pub(super) fn chart(&mut self, ui: &Ui, r: Rect, h: Option<&History>, source: Option<usize>) {
         let p = ui.painter();
         box_fill(p, r, 16, palette().panel);
@@ -778,7 +778,7 @@ mod tests {
             providers,
             combined,
         };
-        let mut preview = Preview::default();
+        let mut preview = Workspace::default();
         for w in [551., 764., 1178.] {
             for period in [Period::Week, Period::All, Period::Custom(first, first)] {
                 preview.brush.period = period;

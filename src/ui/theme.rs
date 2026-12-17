@@ -226,9 +226,9 @@ pub(crate) fn install_system_fonts(ctx: &egui::Context) {
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     const CANDIDATES: &[&str] = &[];
 
+    let mut fonts = egui::FontDefinitions::default();
     for path in CANDIDATES {
         if let Ok(bytes) = std::fs::read(path) {
-            let mut fonts = egui::FontDefinitions::default();
             fonts.font_data.insert(
                 "system_ui".to_owned(),
                 std::sync::Arc::new(egui::FontData::from_owned(bytes)),
@@ -238,10 +238,20 @@ pub(crate) fn install_system_fonts(ctx: &egui::Context) {
                 .entry(egui::FontFamily::Proportional)
                 .or_default()
                 .insert(0, "system_ui".to_owned());
-            ctx.set_fonts(fonts);
-            return;
+            break;
         }
     }
+    let mut bold = fonts.families[&egui::FontFamily::Proportional].clone();
+    if let Ok(bytes) = std::fs::read("/System/Library/Fonts/HelveticaNeue.ttc") {
+        let mut medium = egui::FontData::from_owned(bytes);
+        medium.index = 1;
+        fonts.font_data.insert("headline".into(), medium.into());
+        bold.insert(0, "headline".into());
+    }
+    fonts
+        .families
+        .insert(egui::FontFamily::Name("strong".into()), bold);
+    ctx.set_fonts(fonts);
 }
 
 pub(crate) fn apply_theme(ctx: &egui::Context, palette: Palette) {

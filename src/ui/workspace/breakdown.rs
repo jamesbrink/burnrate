@@ -341,84 +341,6 @@ fn activity(p: &Painter, r: Rect, values: &[(&str, String); 8]) {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn cache_counts_distinguish_absent_legacy_partial_and_explicit_zero() {
-        use scriber::types::CacheWriteCoverage;
-        let fmt = |n, reported, unreported, unknown| {
-            writes(
-                n,
-                CacheWriteCoverage {
-                    reported,
-                    unreported,
-                    unknown,
-                },
-            )
-        };
-        assert_eq!(fmt(0, 1, 0, 0), "0");
-        assert_eq!(fmt(0, 0, 1, 0), "Not reported");
-        assert_eq!(fmt(0, 0, 0, 1), "Unknown");
-        assert_eq!(fmt(0, 1, 1, 0), "0 (partial)");
-        assert_eq!(fmt(0, 0, 0, 0), "—");
-        assert_eq!(fmt(2500, 2, 0, 0), "2.50K");
-        assert_eq!(fmt(2500, 2, 0, 1), "≥2.50K");
-        assert_eq!(fmt(2500, 2, 1, 0), "≥2.50K");
-    }
-    #[test]
-    fn stale_results_are_discarded_before_the_next_request() {
-        let (tx, rx) = std::sync::mpsc::channel();
-        let mut details = Details {
-            key: Some((Period::All, None, 0)),
-            pending: Some(rx),
-            ..Default::default()
-        };
-        let requested = (Period::Week, Some(2), 1);
-        assert!(details.waiting(requested));
-        assert!(details.waiting((Period::Week, None, 3)));
-        tx.send(Ok(Content::Rows(vec![]))).unwrap();
-        assert!(!details.waiting(requested));
-        assert!(details.content.is_none());
-        assert!(details.pending.is_none());
-    }
-    #[test]
-    fn invalidating_history_rejects_a_late_result_for_the_same_range() {
-        let (tx, rx) = std::sync::mpsc::channel();
-        let selection = (Period::Week, None, 0);
-        let mut details = Details {
-            key: Some(selection),
-            pending: Some(rx),
-            ..Default::default()
-        };
-        details.invalidate();
-        assert!(details.waiting(selection));
-        tx.send(Ok(Content::Rows(vec![]))).unwrap();
-        assert!(!details.waiting(selection));
-        assert!(details.content.is_none());
-        assert!(details.key.is_none());
-    }
-    #[test]
-    fn keep_qualified_model_names_without_showing_paths() {
-        assert_eq!(model_name("provider/model"), "provider/model");
-        assert_eq!(model_name("/private/models/weights"), "Custom model");
-        assert_eq!(
-            model_name("https://example.org/endpoint?secret"),
-            "Custom model"
-        );
-    }
-    #[test]
-    fn only_display_project_basename() {
-        assert_eq!(project_name("/private/dev/thing/"), "thing");
-        assert_eq!(
-            project_name("https://user:token@example.com/team/project?auth=x"),
-            "project"
-        );
-        assert_eq!(project_name(r"C:\work\project"), "project");
-        assert_eq!(project_name(""), "Unnamed project");
-    }
-}
-
 // Fetch only ranked metadata from the same local index that produced the report.
 // Do not retain transcript text, raw paths, or session identifiers in UI state.
 struct Session {
@@ -592,4 +514,108 @@ fn sessions(ui: &mut Ui, list: Rect, rows: &[Session], expanded: &mut Option<usi
             }
         },
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn cache_counts_distinguish_absent_legacy_partial_and_explicit_zero() {
+        use scriber::types::CacheWriteCoverage;
+        let fmt = |n, reported, unreported, unknown| {
+            writes(
+                n,
+                CacheWriteCoverage {
+                    reported,
+                    unreported,
+                    unknown,
+                },
+            )
+        };
+        assert_eq!(fmt(0, 1, 0, 0), "0");
+        assert_eq!(fmt(0, 0, 1, 0), "Not reported");
+        assert_eq!(fmt(0, 0, 0, 1), "Unknown");
+        assert_eq!(fmt(0, 1, 1, 0), "0 (partial)");
+        assert_eq!(fmt(0, 0, 0, 0), "—");
+        assert_eq!(fmt(2500, 2, 0, 0), "2.50K");
+        assert_eq!(fmt(2500, 2, 0, 1), "≥2.50K");
+        assert_eq!(fmt(2500, 2, 1, 0), "≥2.50K");
+    }
+    #[test]
+    fn stale_results_are_discarded_before_the_next_request() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut details = Details {
+            key: Some((Period::All, None, 0)),
+            pending: Some(rx),
+            ..Default::default()
+        };
+        let requested = (Period::Week, Some(2), 1);
+        assert!(details.waiting(requested));
+        assert!(details.waiting((Period::Week, None, 3)));
+        tx.send(Ok(Content::Rows(vec![]))).unwrap();
+        assert!(!details.waiting(requested));
+        assert!(details.content.is_none());
+        assert!(details.pending.is_none());
+    }
+    #[test]
+    fn invalidating_history_rejects_a_late_result_for_the_same_range() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let selection = (Period::Week, None, 0);
+        let mut details = Details {
+            key: Some(selection),
+            pending: Some(rx),
+            ..Default::default()
+        };
+        details.invalidate();
+        assert!(details.waiting(selection));
+        tx.send(Ok(Content::Rows(vec![]))).unwrap();
+        assert!(!details.waiting(selection));
+        assert!(details.content.is_none());
+        assert!(details.key.is_none());
+    }
+    #[test]
+    fn keep_qualified_model_names_without_showing_paths() {
+        assert_eq!(model_name("provider/model"), "provider/model");
+        assert_eq!(model_name("/private/models/weights"), "Custom model");
+        assert_eq!(
+            model_name("https://example.org/endpoint?secret"),
+            "Custom model"
+        );
+    }
+    #[test]
+    fn only_display_project_basename() {
+        assert_eq!(project_name("/private/dev/thing/"), "thing");
+        assert_eq!(
+            project_name("https://user:token@example.com/team/project?auth=x"),
+            "project"
+        );
+        assert_eq!(project_name(r"C:\work\project"), "project");
+        assert_eq!(project_name(""), "Unnamed project");
+    }
+
+    #[test]
+    fn replacing_history_drops_stale_provider_details() {
+        use super::super::Workspace;
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut workspace = Workspace {
+            source: Some(1),
+            details: Details {
+                key: Some((Period::Week, Some(1), 0)),
+                content: Some(Content::Rows(vec![])),
+                ..Default::default()
+            },
+            pending: Some(rx),
+            ..Default::default()
+        };
+        tx.send(Some(History {
+            providers: vec![],
+            first: Local::now().date_naive(),
+            combined: Default::default(),
+        }))
+        .unwrap();
+        workspace.poll_history(&Context::default(), true);
+        assert!(workspace.details.key.is_none());
+        assert!(workspace.details.content.is_none());
+        assert!(workspace.source.is_none());
+    }
 }

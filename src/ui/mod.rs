@@ -1,5 +1,5 @@
 //! Main egui application shell (`BurnrateApp`), multi-viewport HUD popover,
-//! sidebar navigation, tray event loop, and Tokio async bridge.
+//! workspace navigation, tray event loop, and Tokio async bridge.
 
 mod account_detail_view;
 mod accounts_view;
@@ -13,6 +13,7 @@ mod provider_icons;
 mod settings_view;
 mod theme;
 mod widgets;
+mod workspace;
 
 use std::{
     collections::HashSet,
@@ -66,6 +67,7 @@ type HudLayoutKey = (
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum NavTab {
     Dashboard,
+    Resets,
     Insights,
     Accounts,
     Settings,
@@ -74,7 +76,8 @@ enum NavTab {
 impl NavTab {
     fn label(self) -> &'static str {
         match self {
-            Self::Dashboard => "Dashboard",
+            Self::Dashboard => "Overview",
+            Self::Resets => "Resets",
             Self::Insights => "Local Insights",
             Self::Accounts => "Accounts",
             Self::Settings => "Settings",
@@ -111,6 +114,7 @@ pub(crate) struct BurnrateApp {
 
     // Navigation & window state
     active_tab: NavTab,
+    workspace: workspace::Workspace,
     main_visible: bool,
     main_focus_frames: u8,
     hud_open: bool,
@@ -131,7 +135,7 @@ pub(crate) struct BurnrateApp {
     detail_return_tab: NavTab,
     dashboard_filter: DashboardFilter,
     dashboard_search: String,
-    focus_dashboard_search: bool,
+
     account_editor: Option<AccountEditorState>,
     editor_focus_frames: u8,
     editor_activate_app: bool,
@@ -208,7 +212,7 @@ impl BurnrateApp {
 
         // Only stay hidden at launch if the system tray icon actually installed.
         let start_hidden = requested_start_hidden && tray_handle.is_some();
-        let hide_dock = initial.settings.hide_from_dock && tray_handle.is_some();
+        let hide_dock = (start_hidden || initial.settings.hide_from_dock) && tray_handle.is_some();
         tray::apply_activation_policy(hide_dock);
         if !hide_dock {
             tray::set_dock_icon_if_unbundled();
@@ -278,6 +282,7 @@ impl BurnrateApp {
             busy_insights: false,
             fetching_accounts: HashSet::new(),
             active_tab: NavTab::Dashboard,
+            workspace: Default::default(),
             main_visible: !start_hidden,
             main_focus_frames: 0,
             hud_open: false,
@@ -296,7 +301,7 @@ impl BurnrateApp {
             detail_return_tab: NavTab::Dashboard,
             dashboard_filter: DashboardFilter::All,
             dashboard_search: String::new(),
-            focus_dashboard_search: false,
+
             account_editor: None,
             editor_focus_frames: 0,
             editor_activate_app: false,
@@ -387,6 +392,13 @@ impl BurnrateApp {
         });
     }
 
+    fn refresh_workspace(&mut self) {
+        self.trigger_dashboard_refresh(FetchMode::ManualAll);
+        if self.settings.local_insights {
+            self.trigger_insights_refresh();
+        }
+    }
+
     fn trigger_insights_refresh(&mut self) {
         if self.busy_insights {
             return;
@@ -403,13 +415,27 @@ impl BurnrateApp {
     }
 
     #[cfg(feature = "updater")]
-    fn trigger_update_check(&mut self, manual: bool) {
-        self.trigger_update_check_inner(manual, false);
+    fn update_channel_changed(&mut self) {
+        // Invalidate the previous channel's in-flight response, including IPC edits
+        // and switches while automatic checks are disabled.
+        self.update_check_seq = self.update_check_seq.wrapping_add(1);
+        self.update_state.checking = false;
+        if self.update_state.installing.is_some() || self.update_state.pending_relaunch.is_some() {
+            return;
+        }
+        self.update_state.available = None;
+        self.update_state.up_to_date_note = None;
+        self.update_state.error = None;
+        self.auto_install_failed_release_id = None;
+        if self.settings.auto_check_updates
+            && std::env::var_os("BURNRATE_NO_UPDATE_CHECK").is_none()
+        {
+            self.trigger_update_check(false);
+        }
     }
-
     #[cfg(feature = "updater")]
-    fn trigger_update_check_inner(&mut self, manual: bool, supersede: bool) {
-        if (!supersede && self.update_state.checking)
+    fn trigger_update_check(&mut self, manual: bool) {
+        if self.update_state.checking
             || self.update_state.installing.is_some()
             || self.update_state.pending_relaunch.is_some()
         {
@@ -592,7 +618,8 @@ impl BurnrateApp {
                     );
                     tray.update_summary(&summary);
                 }
-                let hide_dock = self.settings.hide_from_dock && self.tray_handle.is_some();
+                let hide_dock = (!self.main_visible || self.settings.hide_from_dock)
+                    && self.tray_handle.is_some();
                 tray::apply_activation_policy(hide_dock);
                 if !hide_dock {
                     tray::set_dock_icon_if_unbundled();
@@ -603,17 +630,8 @@ impl BurnrateApp {
                     self.trigger_insights_refresh();
                 }
                 #[cfg(feature = "updater")]
-                if channel_changed
-                    && self.update_state.installing.is_none()
-                    && self.update_state.pending_relaunch.is_none()
-                {
-                    self.update_state.available = None;
-                    self.update_state.up_to_date_note = None;
-                    self.update_state.error = None;
-                    self.auto_install_failed_release_id = None;
-                    if std::env::var_os("BURNRATE_NO_UPDATE_CHECK").is_none() {
-                        self.trigger_update_check_inner(false, true);
-                    }
+                if channel_changed {
+                    self.update_channel_changed();
                 } else if auto_install_turned_on
                     && self.settings.auto_check_updates
                     && let Some(info) = self.update_state.available.clone()
@@ -972,9 +990,11 @@ impl BurnrateApp {
             self.active_tab = t;
             self.selected_account_id = None;
         }
+        self.workspace.reset_navigation();
         self.main_visible = true;
         self.main_focus_frames = 3;
-        let hide_dock = self.settings.hide_from_dock && self.tray_handle.is_some();
+        let hide_dock =
+            (!self.main_visible || self.settings.hide_from_dock) && self.tray_handle.is_some();
         tray::apply_activation_policy(hide_dock);
         if !hide_dock {
             tray::set_dock_icon_if_unbundled();
@@ -989,6 +1009,7 @@ impl BurnrateApp {
 
     fn hide_main_window(&mut self, ctx: &egui::Context) {
         self.main_visible = false;
+        tray::apply_activation_policy(true);
         self.main_focus_frames = 0;
         ctx.send_viewport_cmd(ViewportCommand::Visible(false));
     }
@@ -998,9 +1019,11 @@ impl BurnrateApp {
             self.close_hud(ctx);
             return;
         }
-        if self
-            .hud_last_closed_at
-            .is_some_and(|t| t.elapsed() < HUD_REOPEN_GUARD)
+        if anchor.is_some()
+            && self
+                .hud_last_closed_at
+                .take()
+                .is_some_and(|t| t.elapsed() < HUD_REOPEN_GUARD)
         {
             return;
         }
@@ -1012,6 +1035,7 @@ impl BurnrateApp {
             ctx.pixels_per_point(),
             ctx.zoom_factor(),
         );
+        self.workspace.reset_dropdown();
         self.hud_anchor = pos;
         self.hud_max_height = max_h;
         self.hud_last_height = 0.0;
@@ -1156,7 +1180,8 @@ impl BurnrateApp {
                     }
 
                     if dock_changed {
-                        let hide_dock = self.settings.hide_from_dock && self.tray_handle.is_some();
+                        let hide_dock = (!self.main_visible || self.settings.hide_from_dock)
+                            && self.tray_handle.is_some();
                         tray::apply_activation_policy(hide_dock);
                         if !hide_dock {
                             tray::set_dock_icon_if_unbundled();
@@ -1169,9 +1194,7 @@ impl BurnrateApp {
                     }
                     #[cfg(feature = "updater")]
                     if channel_changed {
-                        self.update_state.available = None;
-                        self.update_state.up_to_date_note = None;
-                        self.update_state.error = None;
+                        self.update_channel_changed();
                     }
                     if let Some(ref tray) = self.tray_handle {
                         tray.update_summary(&dashboard.tray_summary);
@@ -1220,6 +1243,7 @@ impl BurnrateApp {
                 BackendEvent::LocalUsageUpdated(report) => {
                     self.busy_insights = false;
                     if self.settings.local_insights {
+                        self.workspace.request_history(ctx);
                         self.local_usage = Some(report);
                     } else {
                         self.local_usage = None;
@@ -1447,6 +1471,11 @@ impl BurnrateApp {
             .hud_measured_height
             .map(|h| h.clamp(140.0, self.hud_max_height.max(240.0)))
             .unwrap_or(estimated_height);
+        let desired_height = if self.workspace.compact() {
+            desired_height
+        } else {
+            self.hud_max_height.min(703.)
+        };
         let hud_id = ViewportId::from_hash_of("burnrate_tray_hud");
         let mut builder = ViewportBuilder::default()
             .with_title("Burnrate HUD")
@@ -1495,6 +1524,15 @@ impl BurnrateApp {
             }
             if ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::R)) {
                 pending_hud_action = Some(HudAction::RefreshAllFree);
+            }
+            if ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Comma)) {
+                pending_hud_action = Some(HudAction::OpenSettings);
+            }
+            if !self.workspace.compact() {
+                if let Some(act) = self.workspace.dropdown(ui, &self.accounts, &self.snapshots) {
+                    pending_hud_action = Some(act);
+                }
+                return;
             }
             let (act, frame_h) = hud::render_hud_with_height(
                 ui,
@@ -1619,6 +1657,8 @@ impl eframe::App for BurnrateApp {
 
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.drain_events(ctx);
+        self.workspace
+            .poll_history(ctx, self.settings.local_insights);
 
         // Always request a paint pass while any child viewport (HUD or native
         // Account/Login dialog) is open OR closing — even when `main_visible == true` —
@@ -1677,6 +1717,9 @@ impl eframe::App for BurnrateApp {
             self.hide_main_window(&ctx);
         }
 
+        self.workspace.set_theme(palette.is_dark);
+        self.workspace.busy = self.busy_dashboard || !self.fetching_accounts.is_empty();
+        self.workspace.update_available = self.update_state.available.is_some();
         // Always render child viewports (HUD popover + native Account/Login dialogs).
         self.render_hud_viewport(&ctx, palette);
         self.render_dialog_viewports(&ctx, palette);
@@ -1723,186 +1766,30 @@ impl eframe::App for BurnrateApp {
                 {
                     self.trigger_single_account_refresh(detail_id);
                 }
-            } else if self.active_tab == NavTab::Insights {
-                if self.settings.local_insights {
-                    self.trigger_insights_refresh();
-                }
             } else {
-                self.trigger_dashboard_refresh(FetchMode::ManualAll);
+                self.refresh_workspace();
             }
         }
-        if ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Comma)) {
-            self.active_tab = NavTab::Settings;
+
+        self.workspace.page = self.active_tab as usize;
+        if self.workspace.navigation(ui) {
             self.selected_account_id = None;
+            self.active_tab = [
+                NavTab::Dashboard,
+                NavTab::Resets,
+                NavTab::Insights,
+                NavTab::Accounts,
+                NavTab::Settings,
+            ][self.workspace.page];
         }
-        if ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Num1)) {
-            self.active_tab = NavTab::Dashboard;
-            self.selected_account_id = None;
+        if self.active_tab == NavTab::Settings && self.scroll_settings_to_updates_frames > 0 {
+            self.workspace.secondary = true;
         }
-        if ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Num2)) {
-            self.active_tab = NavTab::Insights;
-            self.selected_account_id = None;
-        }
-        if ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Num3)) {
-            self.active_tab = NavTab::Accounts;
-            self.selected_account_id = None;
-        }
-        if ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Num4)) {
-            self.active_tab = NavTab::Settings;
-            self.selected_account_id = None;
-        }
-        if ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::N)) {
-            self.open_new_account_editor();
-        }
-        if ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::F)) {
-            self.active_tab = NavTab::Dashboard;
-            self.selected_account_id = None;
-            self.focus_dashboard_search = true;
-        }
-
-        // Left navigation sidebar (modern macOS sidebar aesthetic)
-        let critical_count = self
-            .snapshots
-            .iter()
-            .filter(|s| matches!(s.status, SnapshotStatus::Exhausted | SnapshotStatus::Error))
-            .count();
-
-        let sidebar_resp = egui::Panel::left("burnrate_sidebar")
-            .resizable(false)
-            .exact_size(214.0)
-            .frame(
-                Frame::NONE
-                    .fill(palette.bg_sidebar)
-                    .inner_margin(Margin::symmetric(14, 16)),
-            )
-            .show(ui, |ui| {
-                // Brand header with real Burnrate app logo
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 10.0;
-                    if let Some(tex) = &self.logo_texture {
-                        ui.add(
-                            egui::Image::new((tex.id(), Vec2::splat(32.0)))
-                                .corner_radius(CornerRadius::same(7)),
-                        );
-                    } else {
-                        let (badge_rect, _) =
-                            ui.allocate_exact_size(Vec2::splat(32.0), egui::Sense::hover());
-                        ui.painter()
-                            .rect_filled(badge_rect, CornerRadius::same(8), palette.ember);
-                    }
-                    ui.vertical(|ui| {
-                        ui.spacing_mut().item_spacing.y = 0.0;
-                        ui.label(
-                            RichText::new("Burnrate")
-                                .size(15.5)
-                                .strong()
-                                .color(palette.fg),
-                        );
-                        ui.label(
-                            RichText::new(format!("v{}", env!("CARGO_PKG_VERSION")))
-                                .size(10.5)
-                                .color(palette.fg_faint),
-                        );
-                    });
-                });
-
-                ui.add_space(18.0);
-
-                for tab in [
-                    NavTab::Dashboard,
-                    NavTab::Insights,
-                    NavTab::Accounts,
-                    NavTab::Settings,
-                ] {
-                    let selected = self.active_tab == tab && self.selected_account_id.is_none();
-                    let badge = match tab {
-                        NavTab::Dashboard | NavTab::Accounts if critical_count > 0 => {
-                            Some(critical_count)
-                        }
-                        _ => None,
-                    };
-                    if render_sidebar_nav_item(ui, palette, tab, selected, badge).clicked() {
-                        self.active_tab = tab;
-                        self.selected_account_id = None;
-                    }
-                    ui.add_space(3.0);
-                }
-
-                ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
-                    ui.spacing_mut().item_spacing.y = 8.0;
-
-                    if let Some(upd) = &self.update_state.available {
-                        #[cfg(feature = "updater")]
-                        let sidebar_update_label = if self.update_state.pending_relaunch.is_some() {
-                            format!("Restart to apply {}", upd.display_version())
-                        } else if self.update_state.installing.is_some() {
-                            format!("Updating to {}…", upd.display_version())
-                        } else {
-                            format!("Update {} available", upd.display_version())
-                        };
-                        #[cfg(not(feature = "updater"))]
-                        let sidebar_update_label =
-                            format!("Update {} available", upd.display_version());
-
-                        if ui
-                            .add(
-                                egui::Button::new(
-                                    RichText::new(sidebar_update_label)
-                                        .size(11.5)
-                                        .color(palette.warn),
-                                )
-                                .fill(palette.warn_bg)
-                                .stroke(Stroke::NONE)
-                                .corner_radius(CornerRadius::same(7))
-                                .min_size(Vec2::new(ui.available_width(), 28.0)),
-                            )
-                            .clicked()
-                        {
-                            self.active_tab = NavTab::Settings;
-                            self.selected_account_id = None;
-                            self.scroll_settings_to_updates_frames = 3;
-                        }
-                    }
-
-                    let enabled_count = self.accounts.iter().filter(|a| a.enabled).count();
-                    let summary_txt = if critical_count > 0 {
-                        format!(
-                            "{critical_count} critical alert{}",
-                            if critical_count == 1 { "" } else { "s" }
-                        )
-                    } else {
-                        format!(
-                            "{enabled_count} enabled account{}",
-                            if enabled_count == 1 { "" } else { "s" }
-                        )
-                    };
-                    ui.label(
-                        RichText::new(summary_txt)
-                            .size(11.0)
-                            .color(if critical_count > 0 {
-                                palette.crit
-                            } else {
-                                palette.fg_faint
-                            }),
-                    );
-                });
-            });
-
-        // Clean single right-edge divider (Apple sidebar style instead of 4-sided box stroke).
-        let srect = sidebar_resp.response.rect;
-        ui.painter().line_segment(
-            [
-                Pos2::new(srect.right() - 0.5, srect.top()),
-                Pos2::new(srect.right() - 0.5, srect.bottom()),
-            ],
-            Stroke::new(1.0, palette.border),
-        );
-
         // Main content area
         egui::CentralPanel::default()
             .frame(
                 Frame::NONE
-                    .fill(palette.bg_root)
+                    .fill(self.workspace.background())
                     .inner_margin(Margin::same(18)),
             )
             .show(ui, |ui| {
@@ -2033,10 +1920,12 @@ impl eframe::App for BurnrateApp {
                             }
                         }
                     }
+                } else if !self.workspace.secondary {
+                    self.workspace.body(ui,&self.accounts,&self.snapshots,&self.settings);
                 } else {
                     match self.active_tab {
-                        NavTab::Dashboard => {
-                            let focus_search = std::mem::take(&mut self.focus_dashboard_search);
+                        NavTab::Dashboard|NavTab::Resets => {
+                            let focus_search = false;
                             if let Some(action) = dashboard::render_dashboard(
                                 ui,
                                 palette,
@@ -2336,154 +2225,46 @@ impl eframe::App for BurnrateApp {
                     }
                 }
             });
-    }
-}
 
-fn render_sidebar_nav_item(
-    ui: &mut egui::Ui,
-    palette: Palette,
-    tab: NavTab,
-    selected: bool,
-    badge_count: Option<usize>,
-) -> egui::Response {
-    let desired = Vec2::new(ui.available_width(), 32.0);
-    let (rect, resp) = ui.allocate_exact_size(desired, egui::Sense::click());
-    resp.widget_info(|| {
-        egui::WidgetInfo::selected(egui::Role::Button, true, selected, tab.label())
-    });
-    if ui.is_rect_visible(rect) {
-        let fill = if selected {
-            palette.accent_soft
-        } else if resp.hovered() {
-            palette.bg_card_hover
-        } else {
-            egui::Color32::TRANSPARENT
-        };
-        if fill != egui::Color32::TRANSPARENT {
-            ui.painter().rect_filled(rect, CornerRadius::same(8), fill);
-        }
-        if resp.has_focus() {
-            ui.painter().rect_stroke(
-                rect,
-                CornerRadius::same(8),
-                Stroke::new(1.5, palette.accent),
-                egui::StrokeKind::Inside,
-            );
-        }
-        let fg = if selected {
-            palette.accent
-        } else if resp.hovered() {
-            palette.fg
-        } else {
-            palette.fg_soft
-        };
-
-        // Crisp 14x14 monochrome vector icon on the left
-        let icon_rect = egui::Rect::from_center_size(
-            Pos2::new(rect.left() + 18.0, rect.center().y),
-            Vec2::splat(14.0),
-        );
-        paint_nav_icon(ui.painter(), icon_rect, tab, fg);
-
-        // Label
-        let font = egui::FontId::proportional(13.0);
-        ui.painter().text(
-            Pos2::new(rect.left() + 33.0, rect.center().y),
-            egui::Align2::LEFT_CENTER,
-            tab.label(),
-            font,
-            fg,
-        );
-
-        // Optional critical alert count badge on the right
-        if let Some(count) = badge_count {
-            let txt = if count > 99 {
-                "99+".to_string()
-            } else {
-                count.to_string()
-            };
-            let badge_w = (txt.len() as f32 * 6.5 + 10.0).max(20.0);
-            let badge_rect = egui::Rect::from_center_size(
-                Pos2::new(rect.right() - 10.0 - badge_w * 0.5, rect.center().y),
-                Vec2::new(badge_w, 17.0),
-            );
-            ui.painter()
-                .rect_filled(badge_rect, CornerRadius::same(9), palette.crit_bg);
-            ui.painter().text(
-                badge_rect.center(),
-                egui::Align2::CENTER_CENTER,
-                txt,
-                egui::FontId::proportional(10.5),
-                palette.crit,
-            );
-        }
-    }
-    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
-}
-
-fn paint_nav_icon(painter: &egui::Painter, rect: egui::Rect, tab: NavTab, color: egui::Color32) {
-    let stroke = Stroke::new(1.4, color);
-    match tab {
-        NavTab::Dashboard => {
-            // 2x2 rounded grid
-            let gap = 2.0;
-            let cell = (rect.width() - gap) * 0.5;
-            for (cx, cy) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
-                let r = egui::Rect::from_min_size(
-                    Pos2::new(
-                        rect.left() + cx as f32 * (cell + gap),
-                        rect.top() + cy as f32 * (cell + gap),
-                    ),
-                    Vec2::splat(cell),
-                );
-                painter.rect_stroke(r, CornerRadius::same(2), stroke, egui::StrokeKind::Inside);
+        self.workspace.guide(ui);
+        if let Some(action) = self.workspace.action() {
+            use workspace::Action;
+            match action {
+                Action::Refresh => self.refresh_workspace(),
+                Action::Fetch(id) => {
+                    if self
+                        .accounts
+                        .iter()
+                        .any(|a| a.id == id && a.enabled && !a.provider.is_billable())
+                    {
+                        self.trigger_single_account_refresh(id);
+                    }
+                }
+                Action::Full(id) => {
+                    self.detail_return_tab = self.active_tab;
+                    self.selected_account_id = Some(id);
+                }
+                Action::Edit(id) => self.open_account_editor(&id, false),
+                Action::Detect => self.handle_detect_accounts(),
+                Action::Add(kind) => {
+                    if self.account_editor.is_none() {
+                        self.account_editor = Some(AccountEditorState::new_for_provider(
+                            self.settings.default_notification_threshold_pct,
+                            kind,
+                        ));
+                    }
+                    self.editor_focus_frames = 3;
+                    self.editor_activate_app = false;
+                }
+                Action::Settings(next) => self.handle_save_settings(*next),
+                Action::Updates => {
+                    self.selected_account_id = None;
+                    self.active_tab = NavTab::Settings;
+                    self.workspace.secondary = true;
+                    self.scroll_settings_to_updates_frames = 3;
+                }
             }
-        }
-        NavTab::Insights => {
-            // 3 ascending bar chart columns
-            let w = 2.6;
-            let base = rect.bottom() - 1.0;
-            let heights = [
-                rect.height() * 0.40,
-                rect.height() * 0.68,
-                rect.height() * 0.92,
-            ];
-            for (i, h) in heights.iter().enumerate() {
-                let x = rect.left() + 1.0 + i as f32 * 4.7;
-                let r = egui::Rect::from_min_max(Pos2::new(x, base - h), Pos2::new(x + w, base));
-                painter.rect_filled(r, CornerRadius::same(1), color);
-            }
-        }
-        NavTab::Accounts => {
-            // Head + shoulders silhouette
-            let cx = rect.center().x;
-            painter.circle_stroke(Pos2::new(cx, rect.top() + 4.3), 2.7, stroke);
-            let pts: Vec<Pos2> = (0..=8)
-                .map(|i| {
-                    let t = i as f32 / 8.0;
-                    let angle = std::f32::consts::PI * (1.0 + t);
-                    Pos2::new(
-                        cx + angle.cos() * 5.2,
-                        rect.bottom() - 0.8 + angle.sin() * 4.2,
-                    )
-                })
-                .collect();
-            painter.add(egui::Shape::line(pts, stroke));
-        }
-        NavTab::Settings => {
-            // Two horizontal slider lines with knobs
-            let y1 = rect.top() + 4.0;
-            let y2 = rect.bottom() - 4.0;
-            painter.line_segment(
-                [Pos2::new(rect.left(), y1), Pos2::new(rect.right(), y1)],
-                stroke,
-            );
-            painter.line_segment(
-                [Pos2::new(rect.left(), y2), Pos2::new(rect.right(), y2)],
-                stroke,
-            );
-            painter.circle_filled(Pos2::new(rect.left() + 4.5, y1), 2.1, color);
-            painter.circle_filled(Pos2::new(rect.right() - 4.5, y2), 2.1, color);
+            ctx.request_repaint();
         }
     }
 }
