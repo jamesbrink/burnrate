@@ -308,11 +308,32 @@ pub(crate) fn parse_codex_rate_limits(
     value: &serde_json::Value,
 ) -> UsageSnapshot {
     let snapshots = extract_app_server_snapshots(value);
-    if !snapshots.is_empty() {
-        return parse_codex_app_server_snapshots(account, snapshots);
+    let mut result = if snapshots.is_empty() {
+        parse_codex_legacy_rate_limits(account, value)
+    } else {
+        parse_codex_app_server_snapshots(account, snapshots)
+    };
+    // Detail rows can be capped. Keep only the authoritative summary, never
+    // the redemption IDs or descriptions. Older servers omit this field.
+    if let Some(count) = value
+        .get("result")
+        .unwrap_or(value)
+        .pointer("/rateLimitResetCredits/availableCount")
+        .and_then(Value::as_u64)
+    {
+        let plan = result
+            .subscription
+            .get_or_insert_with(|| SubscriptionSnapshot {
+                plan: crate::models::SubscriptionPlan::Unknown,
+                plan_label: "Unknown plan".to_owned(),
+                source: "codex-app-server".to_owned(),
+                extra_usage_enabled: None,
+                rate_limit_tier: None,
+                banked_resets: None,
+            });
+        plan.banked_resets = Some(count);
     }
-
-    parse_codex_legacy_rate_limits(account, value)
+    result
 }
 
 fn parse_codex_app_server_snapshots(
@@ -786,6 +807,30 @@ mod tests {
         assert_eq!(snapshot.status, SnapshotStatus::Exhausted);
         assert_eq!(snapshot.quota.unwrap().used, 96.0);
         assert_eq!(snapshot.usage_buckets[0].label, "Requests");
+    }
+
+    #[test]
+    fn banked_resets_are_distinct_from_credits_and_missing_inventory() {
+        for count in [None, Some(0), Some(3)] {
+            let value = json!({"result":{"rateLimits":{"planType":"pro","primary":{"usedPercent":19}},
+              "rateLimitResetCredits":{"availableCount":count,"credits":[{"id":"opaque-id"}]}}});
+            let snapshot = parse_codex_rate_limits(&account(), &value);
+            assert_eq!(snapshot.subscription.as_ref().unwrap().banked_resets, count);
+            assert!(
+                !serde_json::to_string(&snapshot)
+                    .unwrap()
+                    .contains("opaque-id")
+            );
+            assert_eq!(snapshot.usage_buckets.len(), 1);
+        }
+        let value = json!({"rateLimits":{"primary":{"usedPercent":12}},"rateLimitResetCredits":{"availableCount":1}});
+        assert_eq!(
+            parse_codex_rate_limits(&account(), &value)
+                .subscription
+                .unwrap()
+                .banked_resets,
+            Some(1)
+        );
     }
 
     #[test]

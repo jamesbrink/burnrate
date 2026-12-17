@@ -252,6 +252,7 @@ fn subscription(account: &AccountConfig, source: &UsageSource) -> Option<Subscri
         CopilotPlan::Custom => SubscriptionPlan::Unknown,
     };
     Some(SubscriptionSnapshot {
+        banked_resets: None,
         plan: mapped,
         plan_label: plan.label().to_string(),
         rate_limit_tier: None,

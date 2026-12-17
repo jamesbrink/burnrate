@@ -919,6 +919,7 @@ fn subscription_from_json(
     );
 
     Some(SubscriptionSnapshot {
+        banked_resets: None,
         plan,
         plan_label: plan_label(plan, rate_limit_tier.as_deref().or(raw_plan.as_deref())),
         rate_limit_tier,

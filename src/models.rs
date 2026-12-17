@@ -904,6 +904,9 @@ pub enum SubscriptionPlan {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SubscriptionSnapshot {
+    /// Provider-reported reset inventory. Missing is different from zero.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub banked_resets: Option<u64>,
     pub plan: SubscriptionPlan,
     pub plan_label: String,
     pub rate_limit_tier: Option<String>,
