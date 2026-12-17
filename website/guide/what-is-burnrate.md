@@ -2,9 +2,9 @@
 
 Burnrate puts AI quotas, reset times, API credits and cloud spend in your macOS menu bar or Linux system tray. It runs as a native Rust app and supports [18 providers](/#providers).
 
-<AppScreen name="release" alt="Released dashboard with sample account limits and reset times." />
+<AppScreen name="overview" alt="Dashboard with sample account limits and reset times." />
 
-This is the released dashboard with sample data. [Compare it with the design preview](/#product-tour).
+[Explore the dashboard with sample data](/#product-tour).
 
 ## Check your limits
 

@@ -10,7 +10,6 @@ const installers = [
   ['Cargo', 'cargo install burnrate'],
   ['Nix', 'nix run github:jamesbrink/burnrate'],
 ]
-const tour = ref<InstanceType<typeof ProductShowcase>>()
 const selected = ref(0)
 const result = ref('')
 async function copyCommand() {
@@ -56,13 +55,12 @@ async function copyCommand() {
             <a class="secondary" href="#product-tour">Explore the app</a>
           </div>
           <div class="platforms">macOS and Linux <span>·</span> Free and open source</div>
-          <div class="preview-note">The menu shown is a design preview. <a href="#product-tour" @click="tour?.showRelease()">See the current release</a></div>
         </div>
         <HeroHudShowcase />
       </div>
     </section>
 
-    <ProductShowcase ref="tour" />
+    <ProductShowcase />
 
     <section id="providers" class="directory">
       <div class="wrap">

@@ -4,13 +4,13 @@
 
 Burnrate opens the dashboard and looks for supported tools and credentials on your machine. On later launches, look for the flame in your menu bar or system tray. Click it to check your limits, then click it again to dismiss the menu. You can change startup behavior in **Settings**.
 
-<AppScreen name="tray" alt="Design preview of the menu with sample accounts, alerts and reset times." />
+<AppScreen name="tray" alt="Menu with sample accounts, alerts and reset times." />
 
 ## Adding accounts
 
 Open **Accounts** and choose **Add account** or **Detect local**. Press `⌘N` on macOS or `Ctrl+N` on Linux to add an account directly.
 
-<AppScreen name="picker" alt="Design preview of the provider picker with sample accounts." />
+<AppScreen name="picker" alt="Provider picker with sample accounts." />
 
 - **Sign in with browser** (Claude Code, Codex) — launches the official CLI in an isolated per-account config directory and reads back your email and live quota windows.
 - **Antigravity (`agy login`)** — monitors your active `agy` CLI login directly (no separate isolated directory) and refreshes via `agy login` when needed.
@@ -31,15 +31,22 @@ Extra Claude Code and Codex accounts are isolated in their own CLI config dirs u
 
 ## Keyboard shortcuts
 
-Use Command on macOS and Ctrl on Linux. In the release, drag the grip on a dashboard card or account row to change the order across views.
+Use Command on macOS and Ctrl on Linux. Press **F1** to see all shortcuts.
 
-| Keys on macOS | Release | Design preview |
-| --- | --- | --- |
-| `⌘1` – `⌘4` | Dashboard, Insights, Accounts, Settings | Overview, Resets, Insights, Accounts |
-| `⌘,` | Settings | Settings (also `⌘5`) |
-| `⌘N` | Add account | Add account |
-| `⌘F` | Search the dashboard | Find accounts |
-| `⌘R` | Refresh providers or local insights | Reload the snapshot and local history |
-| `⌘W` or `⌘Q` | Hide the dashboard | Hide the dashboard |
+| Keys on macOS | Action |
+| --- | --- |
+| `⌘1` – `⌘5` | Open Overview, Resets, Insights, Accounts or Settings |
+| `⌘,` | Open Settings |
+| `⌘N` | Add an account |
+| `⌘F` | Find accounts |
+| `⌘R` | Refresh usage and local history, skipping billable AWS requests |
+| `⌘W` or `⌘Q` | Hide the dashboard when the tray is available |
+| Tab, Shift+Tab, arrows | Move between controls |
+| Esc | Close a dialog or go back in Insights |
 
-In the preview, press **F1** for the full shortcut list. Use **Tab** to move between controls, the arrow keys to navigate lists and **Esc** to step back in Insights.
+## More controls
+
+- Choose **Overview → Cards** or **Accounts → Organize** to drag accounts into a new order.
+- Open an account and choose **Full details** to inspect its connection or fetch AWS usage.
+- Choose **Compact** in the menu bar for quick access to account actions.
+- Open **Settings → All settings** for login, notifications, AWS limits and agent integrations. **Updates & version** takes you straight to the updater in supported builds.

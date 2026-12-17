@@ -1,6 +1,6 @@
 # Copilot review instructions
 
-Burnrate is a native **pure-Rust egui** (`eframe 0.38` + `egui 0.38` + `wgpu`) desktop and menu-bar monitor for 18 AI coding harnesses, direct APIs, cloud billing, and `scriber 0.18.2` local session insights across 21 harnesses. The released app lives in `src/`, the native preview in `examples/preview/` and the independent VitePress site in `website/`. See `AGENTS.md` for the full architecture map.
+Burnrate is a native **pure-Rust egui** (`eframe 0.38` + `egui 0.38` + `wgpu`) desktop and menu-bar monitor for 18 AI coding harnesses, direct APIs, cloud billing, and `scriber 0.18.2` local session insights across 21 harnesses. The app lives in `src/`, the live dashboard in `src/ui/workspace/` and the independent VitePress site in `website/`. See `AGENTS.md` for the full architecture map.
 
 When reviewing a pull request, prioritize the following.
 

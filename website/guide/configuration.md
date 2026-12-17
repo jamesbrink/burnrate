@@ -1,8 +1,8 @@
 # Configuration
 
-Open **Settings** with `⌘,` on macOS or `Ctrl+,` on Linux. Choose your theme, startup behavior and notification preferences.
+Open **Settings** with `⌘,` on macOS or `Ctrl+,` on Linux. Choose your theme, startup behavior and notification preferences. Open **All settings** for advanced controls. Choose **Updates & version** to manage automatic checks, installation and your release channel in builds with the updater.
 
-<AppScreen name="settings" alt="Design preview with sample data showing theme, startup and notification controls." />
+<AppScreen name="settings" alt="Settings showing theme, startup and notification controls." />
 
 ## Where settings live
 
