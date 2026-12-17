@@ -33,12 +33,31 @@ fn display(u: Usage, m: usize) -> String {
         _ => money(u.cost_usd),
     }
 }
-fn accent(h: &History, item: &Item) -> Color32 {
-    item.providers
-        .first()
-        .and_then(|(id, _)| h.providers.iter().find(|p| p.ids.contains(id)))
-        .map_or(palette().peach, |p| p.color())
+fn fitted(
+    p: &Painter,
+    text: &str,
+    size: f32,
+    width: f32,
+    color: Color32,
+) -> std::sync::Arc<Galley> {
+    let mut job = egui::text::LayoutJob::simple_singleline(text.to_owned(), strong(size), color);
+    job.wrap = egui::text::TextWrapping::truncate_at_width(width);
+    p.layout_job(job)
 }
+
+fn axis(value: f64, metric: usize) -> String {
+    if metric != 0 {
+        return tokens(value.round() as i64);
+    }
+    if value >= 1000. {
+        format!("${}", tokens(value.round() as i64))
+    } else if value.fract() == 0. {
+        format!("${value:.0}")
+    } else {
+        money(value)
+    }
+}
+
 fn symbol(p: &Painter, r: Rect, model: bool, color: Color32) {
     p.rect_filled(r, 7, color.gamma_multiply(0.12));
     let a = r.center();
@@ -82,7 +101,7 @@ fn header(p: &Painter, r: Rect, name: &str) {
     for (f, t) in [
         (0.46, "Output tokens"),
         (0.60, "Sessions"),
-        (0.82, "Share"),
+        (0.82, "Cost share"),
         (1., "Est. API equivalent"),
     ] {
         right(
@@ -206,15 +225,7 @@ impl Browser {
         self.trail.push((model, i));
         self.section = 0;
     }
-    pub fn list(
-        &mut self,
-        ui: &mut Ui,
-        list: Rect,
-        c: &Catalog,
-        model: bool,
-        h: &History,
-        period: Period,
-    ) {
+    pub fn list(&mut self, ui: &mut Ui, list: Rect, c: &Catalog, model: bool, period: Period) {
         let rows = items(c, model);
         if rows.is_empty() {
             centered(
@@ -241,7 +252,7 @@ impl Browser {
                     model,
                     usage: item.total,
                     cost: sum,
-                    color: accent(h, item),
+                    color: palette().mint,
                     link: true,
                 })
                 .draw(ui, height)
@@ -265,16 +276,18 @@ impl Browser {
             return false;
         };
         let item = &items(c, model)[i];
-        let tint = accent(h, item);
+        let tint = palette().mint;
         let p = ui.painter();
         let y = r.top() + 20.;
-        let back = area(r.left(), r.top() + 2., 106., 36.);
-        let resp = click(ui, back, "back-to-list");
-        let previous = if self.trail.len() > 1 {
-            "Back"
-        } else {
-            title(model)
-        };
+        let depth = self.trail.len();
+        let root = title(self.trail[0].0);
+        let parent = depth.checked_sub(2).map(|j| {
+            let (kind, idx) = self.trail[j];
+            items(c, kind)[idx].name.as_str()
+        });
+        let previous = parent.unwrap_or(root);
+        let back = area(r.left(), y - 18., 36., 36.);
+        let resp = click(ui, back, "back-one");
         resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, format!("Back to {previous}")));
         box_fill(
             p,
@@ -286,30 +299,65 @@ impl Browser {
                 palette().panel
             },
         );
-        for d in [-4., 4.] {
-            line(
-                p,
-                back.left_center() + vec2(14., 0.),
-                back.left_center() + vec2(18., d),
+        let a = back.center();
+        for d in [-5., 5.] {
+            line(p, a + vec2(-6., 0.), a + vec2(-1., d), palette().text);
+        }
+        line(p, a - vec2(6., 0.), a + vec2(7., 0.), palette().text);
+        let mut destination = (resp
+            .on_hover_text(format!("Back to {previous}  ·  Esc"))
+            .clicked()
+            || ui.input_mut(|s| {
+                s.consume_key(Modifiers::NONE, Key::Escape)
+                    || s.consume_key(Modifiers::COMMAND, Key::OpenBracket)
+            }))
+        .then_some(depth - 1);
+        let mut x = back.right() + 10.;
+        let end = r.right() - 317.;
+        for (name, level) in [(Some(root), 0), (parent, depth - 1)] {
+            let Some(name) = name else {
+                continue;
+            };
+            if level > 1 {
+                label(p, x, y, "…", 16., palette().soft);
+                glyph(p, pos2(x + 26., y), 4, palette().soft);
+                x += 38.;
+            }
+            let text = fitted(p, name, 14., ((end - x) * 0.42).min(225.), palette().peach);
+            let rect = area(x, y - 17., text.size().x + 16., 34.);
+            let resp = click(ui, rect, ("ancestor", level));
+            resp.widget_info(|| {
+                WidgetInfo::labeled(Role::Button, true, format!("Return to {name}"))
+            });
+            if resp.hovered() {
+                p.rect_filled(rect, 8, palette().selected);
+            }
+            p.galley(
+                rect.left_center() + vec2(8., -text.size().y / 2.),
+                text,
                 palette().peach,
             );
+            if resp.on_hover_text(format!("Return to {name}")).clicked() {
+                destination = Some(level);
+            }
+            glyph(p, pos2(rect.right() + 9., y), 4, palette().soft);
+            x = rect.right() + 21.;
         }
-        bold(p, back.left() + 28., y, previous, 14., palette().peach);
-        if resp.clicked() || ui.input_mut(|s| s.consume_key(Modifiers::NONE, Key::Escape)) {
-            self.trail.pop();
+        if let Some(level) = destination {
+            self.trail.truncate(level);
             self.section = 0;
             ui.ctx().request_repaint();
             return true;
         }
-        symbol(p, area(r.left() + 123., y - 18., 36., 36.), model, tint);
-        bold(
-            &p.with_clip_rect(area(r.left() + 171., r.top(), r.width() - 518., 42.)),
-            r.left() + 172.,
-            y,
-            &item.name,
-            22.,
-            palette().text,
-        );
+        symbol(p, area(x, y - 17., 34., 34.), model, tint);
+        x += 45.;
+        let name = fitted(p, &item.name, 21., end - x, palette().text);
+        let rect = Rect::from_min_size(pos2(x, y - name.size().y / 2.), name.size());
+        if name.elided {
+            ui.interact(rect, ui.make_persistent_id("detail-name"), Sense::hover())
+                .on_hover_text(&item.name);
+        }
+        p.galley(rect.min, name, palette().text);
         right(
             p,
             r.right(),
@@ -337,6 +385,18 @@ impl Browser {
             30.,
             palette().text,
         );
+        label(
+            p,
+            x,
+            y + 64.,
+            if model {
+                "Across all projects"
+            } else {
+                "Across all models"
+            },
+            13.,
+            palette().soft,
+        );
         let stats = [
             ("Sessions", item.total.sessions.to_string()),
             ("Active days", item.daily.len().to_string()),
@@ -357,7 +417,7 @@ impl Browser {
             pos2(gx - 12., card.bottom() - 20.),
             palette().rule,
         );
-        bold(p, gx + 10., y, "Daily usage", 15., palette().text);
+
         self.metric = segment(
             ui,
             area(card.right() - 258., y - 14., 236., 30.),
@@ -365,7 +425,7 @@ impl Browser {
             &["Cost", "Sessions", "Output"],
             self.metric,
         );
-        let graph = Rect::from_min_max(pos2(gx + 11., y + 33.), card.max - vec2(24., 34.));
+        let graph = Rect::from_min_max(pos2(gx + 78., y + 33.), card.max - vec2(24., 34.));
         let span = h.span(period);
         let days: Vec<_> = (span.start..=span.end)
             .map(|j| item.daily.get(&h.date(j)).copied().unwrap_or_default())
@@ -373,7 +433,31 @@ impl Browser {
         let max = days
             .iter()
             .map(|u| usage_value(*u, self.metric))
-            .fold(0.01, f64::max);
+            .fold(0., f64::max);
+        let max = if max == 0. { 1. } else { max };
+        for fraction in [0., 0.5, 1.] {
+            let tick = max * fraction;
+            if fraction == 0.5 && ((self.metric != 0 && tick.fract() != 0.) || max < 0.02) {
+                continue;
+            }
+            let yy = graph.bottom() - graph.height() * fraction as f32;
+            right(
+                p,
+                graph.left() - 10.,
+                yy,
+                axis(tick, self.metric),
+                12.,
+                palette().soft,
+            );
+            if fraction > 0. {
+                p.extend(Shape::dashed_line(
+                    &[pos2(graph.left(), yy), pos2(graph.right(), yy)],
+                    Stroke::new(1., palette().rule),
+                    3.,
+                    4.,
+                ));
+            }
+        }
         let stride = graph.width() / days.len() as f32;
         let width = (stride * 0.72).clamp(1., 36.);
         let hover = ui
@@ -424,19 +508,27 @@ impl Browser {
                 palette().soft,
             );
         }
+        let heading = [
+            "Daily API equivalent",
+            "Daily sessions",
+            "Daily output tokens",
+        ][self.metric];
         if let Some(j) = hover {
-            label(
+            let unit = ["", " sessions", " output tokens"][self.metric];
+            bold(
                 p,
-                gx + 116.,
+                gx + 10.,
                 y,
                 format!(
-                    "{}   {}",
-                    h.date(span.start + j).format("%b %-d"),
+                    "{}   ·   {}{unit}",
+                    h.date(span.start + j).format("%b %-d, %Y"),
                     display(days[j], self.metric)
                 ),
-                12.,
+                14.,
                 tint,
             );
+        } else {
+            bold(p, gx + 10., y, heading, 15., palette().text);
         }
         let strip = area(r.left(), card.bottom() + 12., r.width(), 66.);
         box_fill(p, strip, 12, palette().panel);
@@ -471,18 +563,6 @@ impl Browser {
         let body = Rect::from_min_max(pos2(r.left(), strip.bottom() + 14.), r.max);
         box_fill(p, body, 15, palette().panel);
         let y = body.top() + 27.;
-        bold(
-            p,
-            body.left() + 21.,
-            y,
-            if model {
-                "Where this model is used"
-            } else {
-                "Project breakdown"
-            },
-            17.,
-            palette().text,
-        );
         let tabs = if model {
             &["Projects", "Providers"][..]
         } else {
@@ -496,12 +576,29 @@ impl Browser {
             tabs,
             self.section,
         );
+        let heading = match (model, self.section) {
+            (true, 0) => format!("Projects using {}", item.name),
+            (true, _) => format!("Providers serving {}", item.name),
+            (false, _) => format!("{} in {}", tabs[self.section], item.name),
+        };
+        let text = fitted(p, &heading, 17., body.width() - w - 58., palette().text);
+        p.galley(
+            pos2(body.left() + 21., y - text.size().y / 2.),
+            text,
+            palette().text,
+        );
         let list = Rect::from_min_max(body.min + vec2(15., 53.), body.max - vec2(15., 10.));
         line(p, list.left_top(), list.right_top(), palette().rule);
         header(p, list, tabs[self.section]);
         let rows = Rect::from_min_max(list.min + vec2(0., 31.), list.max);
         let related = items(c, !model);
         let section = self.section;
+        let count = [
+            item.related.len(),
+            item.providers.len(),
+            item.worktrees.len(),
+        ][section];
+        let height = ((rows.height() - 1.) / count.max(1) as f32).clamp(36., 48.);
         accounts::scroll(ui, rows, &format!("related-{model}-{i}-{section}"), |ui| {
             if section == 0 {
                 for &(idx, u) in &item.related {
@@ -511,10 +608,10 @@ impl Browser {
                         model: !model,
                         usage: u,
                         cost: item.total.cost_usd,
-                        color: if model { tint } else { accent(h, target) },
+                        color: tint,
                         link: true,
                     })
-                    .draw(ui, 44.)
+                    .draw(ui, height)
                     {
                         self.open(!model, idx);
                         ui.ctx().request_repaint();
@@ -541,7 +638,7 @@ impl Browser {
                         color: provider.map_or(tint, |p| p.color()),
                         link: false,
                     }
-                    .draw(ui, 44.);
+                    .draw(ui, height);
                 }
                 if list.is_empty() {
                     ui.label("No worktrees recorded for this project.");

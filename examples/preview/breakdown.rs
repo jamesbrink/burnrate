@@ -235,7 +235,7 @@ pub(super) fn show(
     }
     let rows = match &details.content {
         Some(Content::Catalog(c)) => {
-            return details.browser.list(ui, list, c, *tab == 1, report, period);
+            return details.browser.list(ui, list, c, *tab == 1, period);
         }
         Some(Content::Rows(rows)) => rows,
         Some(Content::Activity(values)) => return activity(p, list, values),
