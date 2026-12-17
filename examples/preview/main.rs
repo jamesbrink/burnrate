@@ -1,5 +1,6 @@
 //! Read-only Burnrate design preview. Run with scripts/preview.
 mod accounts;
+mod breakdown;
 mod chart;
 mod dropdown;
 #[allow(dead_code)]
@@ -46,12 +47,16 @@ struct Data {
 }
 
 fn read<T: serde::de::DeserializeOwned>(args: &[&str]) -> anyhow::Result<T> {
-    let cli = std::env::current_exe()?
-        .parent()
-        .and_then(|p| p.parent())
-        .map(PathBuf::from)
-        .ok_or_else(|| anyhow::anyhow!("Missing build directory"))?
-        .join("burnrate");
+    let path = std::env::current_exe()?;
+    let cli = if path.parent().is_some_and(|p| p.ends_with("Contents/MacOS")) {
+        path.with_file_name("burnrate")
+    } else {
+        path.parent()
+            .and_then(|p| p.parent())
+            .map(PathBuf::from)
+            .ok_or_else(|| anyhow::anyhow!("Missing build directory"))?
+            .join("burnrate")
+    };
     let output = Command::new(cli).args(args).arg("--json").output()?;
     anyhow::ensure!(output.status.success(), "Cannot read Burnrate snapshot");
     Ok(serde_json::from_slice(&output.stdout)?)
@@ -67,6 +72,8 @@ struct Preview {
     dropdown: dropdown::Dropdown,
     sort: Option<(usize, bool)>,
     page: usize,
+    breakdown_tab: usize,
+    costs: breakdown::Costs,
     filter: usize,
     query: String,
     detail: Option<usize>,
@@ -193,6 +200,7 @@ impl eframe::App for Preview {
                     if let Some(data) = self.data.as_mut() {
                         data.history = history.map(|h| *h);
                     }
+                    self.costs = Default::default();
                     self.source = None;
                     self.failed = false;
                     self.pending = None;
@@ -298,6 +306,9 @@ fn main() -> eframe::Result {
             let mut app = Preview::default();
             tray::set_dock_icon_if_unbundled();
             app.dropdown.install(&cc.egui_ctx);
+            if std::env::args().any(|a| a == "--quick") {
+                app.dropdown.toggle(&cc.egui_ctx, None);
+            }
             app.reload(&cc.egui_ctx);
             Ok(Box::new(app))
         }),

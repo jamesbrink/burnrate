@@ -186,74 +186,82 @@ impl Preview {
     }
 
     pub(super) fn insights(&mut self, ui: &mut Ui, r: Rect, h: Option<&LocalUsageReport>) {
-        let height = r.height() * 0.51;
-        self.chart(
-            ui,
-            area(r.left(), r.top(), r.width(), height),
-            h,
-            self.source,
-        );
-        let Some(history) = h else { return };
-        let y = r.top() + height + 36.;
-        let x = r.left();
-        bold(ui.painter(), x, y, "Local usage by provider", 19., TEXT);
-        label(
-            ui.painter(),
-            x + 254.,
-            y,
-            "Select a provider to isolate its history",
-            14.,
-            SOFT,
-        );
-        let list = Rect::from_min_max(pos2(x, y + 30.), r.max);
-        box_fill(ui.painter(), list, 14, PANEL);
-        let mut child = ui.new_child(UiBuilder::new().max_rect(list.shrink(8.)));
-        child.spacing_mut().item_spacing.y = 0.;
-        ScrollArea::vertical()
-            .id_salt("providers")
-            .show(&mut child, |ui| {
-                for (i, source) in history.providers.iter().enumerate() {
-                    let (row, resp) =
-                        ui.allocate_exact_size(vec2(ui.available_width(), 62.), Sense::click());
+        let height = (r.height() * 0.46).clamp(254., 366.);
+        let side = (r.width() * 0.35).clamp(335., 476.);
+        let x = r.right() - side;
+        let panel = area(x, r.top(), side, height);
+        box_fill(ui.painter(), panel, 16, PANEL);
+        let y = r.top() + 30.;
+        bold(ui.painter(), x + 20., y, "Providers", 17., TEXT);
+        right(ui.painter(), r.right() - 22., y, "Month to date", 13., SOFT);
+        if let Some(history) = h {
+            let list = Rect::from_min_max(panel.min + vec2(9., 53.), panel.max - vec2(9., 9.));
+            accounts::scroll(ui, list, "providers", |ui| {
+                for i in 0..=history.providers.len() {
+                    let index = i.checked_sub(1);
+                    let source = index.map(|i| &history.providers[i]);
+                    let (r, resp) = ui.allocate_exact_size(
+                        vec2(ui.available_width(), (list.height() / 5.).clamp(43., 58.)),
+                        Sense::click(),
+                    );
                     let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
                     if resp.clicked() {
-                        self.source = (self.source != Some(i)).then_some(i);
+                        self.source = index;
                     }
-                    let p = ui.painter();
-                    let y = row.center().y;
-                    let selected = self.source == Some(i);
+                    let y = r.center().y;
+                    let selected = self.source == index;
                     if selected || resp.hovered() {
-                        p.rect_filled(row, 9, HOVER);
+                        ui.painter().rect_filled(
+                            r,
+                            9,
+                            if selected { rgb(61, 43, 36) } else { HOVER },
+                        );
                     }
-                    if let Some(provider) = source.provider {
+                    if let Some(provider) = source.and_then(|s| s.provider) {
                         provider_icons::paint_provider_badge(
                             ui,
                             provider,
-                            area(x + 24., y - 17., 34., 34.),
-                            9.into(),
+                            area(x + 21., y - 13., 26., 26.),
+                            7.into(),
                         );
+                    } else {
+                        glyph(ui.painter(), pos2(x + 34., y), 0, SOFT);
                     }
-                    let p = ui.painter();
+                    let c = if selected { PEACH } else { TEXT };
                     bold(
-                        p,
-                        x + 72.,
+                        ui.painter(),
+                        x + 58.,
                         y,
-                        &source.display_name,
-                        15.,
-                        if selected { PEACH } else { TEXT },
+                        source.map_or("All providers", |s| &s.display_name),
+                        14.,
+                        c,
                     );
-                    for (frac, name, number) in [
-                        (0.32, "Today", money(source.today_cost_usd)),
-                        (0.49, "Last 7 days", money(source.week_cost_usd)),
-                        (0.66, "Month to date", money(source.month_cost_usd)),
-                        (0.83, "Sessions today", source.today_sessions.to_string()),
-                    ] {
-                        let left = x + list.width() * frac;
-                        label(p, left, y - 10., name, 12., SOFT);
-                        bold(p, left, y + 10., number, 15., TEXT);
-                    }
+                    right(
+                        ui.painter(),
+                        r.right() - 13.,
+                        y,
+                        money(source.map_or(history.total_month_cost_usd, |s| s.month_cost_usd)),
+                        14.,
+                        c,
+                    );
                 }
             });
+            let bottom = Rect::from_min_max(pos2(r.left(), panel.bottom() + 18.), r.max);
+            breakdown::show(
+                ui,
+                bottom,
+                history,
+                self.source.and_then(|i| history.providers.get(i)),
+                &mut self.breakdown_tab,
+                &mut self.costs,
+            );
+        }
+        self.chart(
+            ui,
+            area(r.left(), r.top(), r.width() - side - 18., height),
+            h,
+            self.source,
+        );
     }
 }
 
