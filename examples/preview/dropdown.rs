@@ -20,6 +20,9 @@ pub(super) struct Dropdown {
 }
 
 impl Dropdown {
+    pub fn installed(&self) -> bool {
+        self.handle.is_some()
+    }
     pub fn install(&mut self, ctx: &Context) {
         let (tx, rx) = mpsc::channel();
         let menu = muda::Menu::new();
@@ -379,16 +382,12 @@ impl Preview {
             ctx.send_viewport_cmd(ViewportCommand::RequestPaintWhileHidden);
         }
     }
-    pub fn show_dropdown(&mut self, ctx: &Context, quick: Rect) {
+    pub fn show_dropdown(&mut self, ctx: &Context) {
         self.dropdown.close_pass = false;
         if !self.dropdown.open {
             return;
         }
-        if ctx.input(|i| {
-            (i.pointer.any_pressed()
-                && !i.pointer.interact_pos().is_some_and(|v| quick.contains(v)))
-                || i.key_pressed(Key::Escape)
-        }) {
+        if ctx.input(|i| i.pointer.any_pressed() || i.key_pressed(Key::Escape)) {
             self.dropdown.close(ctx);
             return;
         }

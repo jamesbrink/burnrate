@@ -152,7 +152,7 @@ impl Preview {
         });
     }
 
-    fn header(&mut self, ui: &mut Ui, r: Rect, quick: Rect) {
+    fn header(&mut self, ui: &mut Ui, r: Rect) {
         let p = ui.painter();
         let y = r.center().y;
         p.rect_filled(r, 0, BAR);
@@ -178,13 +178,6 @@ impl Preview {
             x += width + 5.;
         }
 
-        let resp = click(ui, quick, "quick");
-        resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, "Quick view"));
-        box_fill(p, quick, 9, if resp.hovered() { HOVER } else { PANEL });
-        centered(p, quick.center(), "Quick view  ⌄", 14., TEXT);
-        if resp.clicked() {
-            self.dropdown.toggle(ui.ctx(), None);
-        }
         let stamp = if self.pending.is_some() {
             "Reading cache…".into()
         } else if self.failed {
@@ -253,8 +246,7 @@ impl eframe::App for Preview {
         if !self.opaque {
             self.opaque = tray::configure_macos_window_opaque(TITLE);
         }
-        let quick = area(ui.max_rect().right() - 356., 18., 110., 34.);
-        self.show_dropdown(&ctx, quick);
+        self.show_dropdown(&ctx);
         if self.dropdown.hidden {
             return;
         }
@@ -267,7 +259,7 @@ impl eframe::App for Preview {
             return;
         }
         ui.painter().rect_filled(r, 0, BG);
-        self.header(ui, area(0., 0., r.width(), 70.), quick);
+        self.header(ui, area(0., 0., r.width(), 70.));
         let Some(data) = self.data.take() else {
             centered(
                 ui.painter(),
@@ -332,11 +324,14 @@ impl eframe::App for Preview {
 }
 
 fn main() -> eframe::Result {
+    let show_dashboard = std::env::args().any(|arg| arg == "--show");
     let options = eframe::NativeOptions {
         viewport: ViewportBuilder::default()
             // eframe sets the Dock image at runtime, overriding the bundle icon.
             .with_icon(tray::load_window_icon().unwrap_or_default())
             .with_title(TITLE)
+            .with_visible(show_dashboard)
+            .with_active(show_dashboard)
             .with_transparent(true)
             .with_inner_size([1260., 830.])
             .with_min_inner_size([960., 650.]),
@@ -346,12 +341,15 @@ fn main() -> eframe::Result {
     eframe::run_native(
         "Burnrate Preview",
         options,
-        Box::new(|cc| {
+        Box::new(move |cc| {
             cc.egui_ctx.set_theme(ThemePreference::Dark);
             fonts(&cc.egui_ctx);
             let mut app = Preview::default();
             tray::set_dock_icon_if_unbundled();
             app.dropdown.install(&cc.egui_ctx);
+            app.dropdown.hidden = !show_dashboard && app.dropdown.installed();
+            cc.egui_ctx
+                .send_viewport_cmd(ViewportCommand::Visible(!app.dropdown.hidden));
             if std::env::args().any(|a| a == "--quick") {
                 app.dropdown.toggle(&cc.egui_ctx, None);
             }
