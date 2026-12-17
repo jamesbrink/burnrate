@@ -1,0 +1,5 @@
+#!/usr/bin/env sh
+set -eu
+cd "$(dirname "$0")/.."
+cargo build --locked --bin burnrate --example preview
+exec "${CARGO_TARGET_DIR:-target}/debug/examples/preview"

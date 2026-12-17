@@ -1,0 +1,585 @@
+use super::*;
+use SnapshotStatus::*;
+use models::ProviderCategory;
+
+impl Entry {
+    pub(super) fn status(&self) -> Option<SnapshotStatus> {
+        self.snapshot
+            .as_ref()
+            .map(|s| s.status)
+            .filter(|_| self.account.enabled)
+    }
+    pub(super) fn buckets(&self) -> &[Bucket] {
+        self.snapshot.as_ref().map_or(&[], |s| &s.usage_buckets)
+    }
+    pub(super) fn priority(&self) -> usize {
+        match self.status() {
+            Some(Error | Exhausted) => 0,
+            Some(Warning | Stale) => 1,
+            _ if !self.account.enabled => 3,
+            _ => 2,
+        }
+    }
+    pub(super) fn category(&self) -> usize {
+        match self.account.provider.category() {
+            ProviderCategory::QuotaHarness => 1,
+            ProviderCategory::CloudAndApi => 2,
+            ProviderCategory::LocalHarness => 3,
+        }
+    }
+    pub(super) fn primary(&self) -> Option<&Bucket> {
+        let buckets = self.buckets();
+        if self.category() != 1 {
+            return buckets
+                .iter()
+                .find(|b| matches!(b.status, Warning | Exhausted))
+                .or(buckets.first());
+        }
+        buckets
+            .iter()
+            .max_by(|a, b| fraction(a).total_cmp(&fraction(b)))
+    }
+    pub(super) fn badge(&self, ui: &mut Ui, x: f32, y: f32) {
+        provider_icons::paint_provider_badge(
+            ui,
+            self.account.provider,
+            area(x, y - 17., 34., 34.),
+            9.into(),
+        );
+    }
+}
+
+pub(super) fn tint(s: Option<SnapshotStatus>) -> Color32 {
+    match s {
+        Some(Healthy) => MINT,
+        Some(Warning | Stale) => GOLD,
+        Some(Exhausted | Error) => RED,
+        _ => SOFT,
+    }
+}
+fn fraction_or_missing(e: &Entry) -> f64 {
+    e.primary()
+        .and_then(notifications::bucket_used_pct)
+        .unwrap_or(-1.)
+}
+fn fraction(b: &Bucket) -> f64 {
+    notifications::bucket_used_pct(b).unwrap_or_default() / 100.
+}
+pub(super) fn reading(b: &Bucket) -> String {
+    match b.unit.as_str() {
+        "%" => format!("{:.0}%", b.used),
+        "USD"
+            if b.id == "balance"
+                || b.id == "credits"
+                || b.used <= 0. && b.remaining.is_some() && b.id.starts_with("nous") =>
+        {
+            format!("{} left", money(b.remaining.unwrap_or_default()))
+        }
+        "USD" => money(b.used),
+        "USD/hr" => format!("{}/hr", money(b.used)),
+        _ => format!("{} {}", b.used, b.unit),
+    }
+}
+pub(super) fn until(t: DateTime<Utc>) -> String {
+    let mins = (t - Utc::now()).num_minutes();
+    if mins < 0 {
+        "Passed".into()
+    } else if mins < 60 {
+        format!("{}m", mins.max(1))
+    } else if mins < 1440 {
+        format!("{}h {}m", mins / 60, mins % 60)
+    } else {
+        format!("{}d {}h", mins / 1440, mins % 1440 / 60)
+    }
+}
+pub(super) fn meter(p: &Painter, x: f32, y: f32, width: f32, b: &Bucket) {
+    let f = fraction(b).clamp(0., 1.) as f32;
+    let step = width / 42.;
+    for i in 0..42 {
+        let rect = area(x + i as f32 * step, y - 5., step - 1.5, 10.);
+        p.rect_filled(rect, 1, rgb(58, 63, 73));
+        let filled = (42. * f - i as f32).clamp(0., 1.);
+        if filled > 0. {
+            p.rect_filled(
+                area(rect.left(), rect.top(), rect.width() * filled, 10.),
+                1,
+                tint(Some(b.status)),
+            );
+        }
+    }
+}
+pub(super) fn reason(e: &Entry) -> String {
+    if let Some(b) = e.primary() {
+        if b.id == "aws-projected"
+            && let Some(limit) = b.limit
+            && b.used > limit
+        {
+            return format!("Projected {} over budget", money(b.used - limit));
+        }
+        if b.id == "credits" && b.remaining == Some(0.) {
+            return "No credits remaining".into();
+        }
+        if b.unit == "%"
+            && let Some(left) = b.remaining
+        {
+            return format!("{} · {:.0}% left", b.label, left);
+        }
+    }
+    e.status().map_or("No snapshot", |s| s.long_label()).into()
+}
+fn row(ui: &mut Ui, h: f32) -> (Rect, bool) {
+    let (r, response) = ui.allocate_exact_size(vec2(ui.available_width(), h), Sense::click());
+    let response = response.on_hover_cursor(CursorIcon::PointingHand);
+    if response.hovered() || response.has_focus() {
+        ui.painter().rect_filled(r, 7, HOVER);
+    }
+    glyph(ui.painter(), r.right_center() - vec2(16., 0.), 4, SOFT);
+    (r, response.clicked())
+}
+pub(super) fn scroll(ui: &mut Ui, r: Rect, id: &str, f: impl FnOnce(&mut Ui)) {
+    let mut child = ui.new_child(UiBuilder::new().max_rect(r));
+    child.spacing_mut().item_spacing.y = 0.;
+    ScrollArea::vertical()
+        .id_salt(id)
+        .auto_shrink([false, false])
+        .show(&mut child, f);
+}
+impl Preview {
+    pub(super) fn alerts(&mut self, ui: &mut Ui, r: Rect, entries: &[Entry]) {
+        let mut alerts: Vec<_> = entries
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| e.priority() < 2)
+            .collect();
+        alerts.sort_by_key(|(_, e)| e.priority());
+        let p = ui.painter();
+        box_fill(p, r, 16, PANEL);
+        let x = r.left() + 22.;
+        let y = r.top() + 34.;
+        let end = bold(p, x, y, "Needs attention", 16., TEXT).right();
+        p.circle_filled(pos2(end + 22., y), 11., GOLD.gamma_multiply(0.14));
+        centered(p, pos2(end + 22., y), alerts.len(), 13., GOLD);
+        if alerts.is_empty() {
+            centered(p, r.center(), "No active alerts", 15., SOFT);
+            return;
+        }
+        let list = Rect::from_min_max(pos2(x - 10., r.top() + 57.), r.max - vec2(12., 12.));
+        scroll(ui, list, "alerts", |ui| {
+            for (idx, (i, e)) in alerts.iter().enumerate() {
+                let (rect, clicked) = row(ui, list.height() / 3.);
+                if clicked {
+                    self.detail = Some(*i);
+                }
+                let y = rect.center().y;
+                e.badge(ui, x, y);
+                let p = ui.painter().with_clip_rect(
+                    rect.intersect(Rect::from_min_max(rect.min, rect.max - vec2(32., 0.))),
+                );
+                if idx > 0 {
+                    line(&p, pos2(x, rect.top()), rect.right_top(), RULE);
+                }
+                bold(&p, x + 48., y - 10., &e.account.label, 15., TEXT);
+                label(&p, x + 48., y + 11., reason(e), 13.5, tint(e.status()));
+            }
+        });
+    }
+
+    pub(super) fn accounts(&mut self, ui: &mut Ui, r: Rect, entries: &[Entry]) {
+        let x = r.left();
+        let y = r.top() + 28.;
+        let p = ui.painter().clone();
+        bold(&p, x, y, "Accounts", 20., TEXT);
+        let filters = ["All", "Quotas", "Cloud & APIs", "Local"];
+        let counts: Vec<_> = filters
+            .iter()
+            .enumerate()
+            .map(|(i, name)| {
+                let count = entries
+                    .iter()
+                    .filter(|e| i == 0 || e.category() == i)
+                    .count();
+                format!("{name}  {count}")
+            })
+            .collect();
+        let tabs = area(x + 120., y - 18., 452., 36.);
+        self.filter = segment(
+            ui,
+            tabs,
+            "filter",
+            &counts.iter().map(String::as_str).collect::<Vec<_>>(),
+            self.filter,
+        );
+        let search = area(r.right() - 229., y - 17., 229., 34.);
+        box_fill(&p, search, 9, PANEL);
+        glyph(&p, search.left_center() + vec2(18., 0.), 5, SOFT);
+        let resp = ui.put(
+            search.shrink2(vec2(33., 6.)),
+            TextEdit::singleline(&mut self.query)
+                .frame(Frame::NONE)
+                .font(FontId::proportional(14.))
+                .hint_text(RichText::new("Search accounts").color(SOFT)),
+        );
+        if self.detail.is_none() && ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::F)) {
+            resp.request_focus();
+        }
+        let end = search.right_center() - vec2(19., 0.);
+        if self.query.is_empty() {
+            centered(&p, end, "⌘F", 12., SOFT);
+        } else {
+            glyph(&p, end, 6, SOFT);
+            if click(ui, Rect::from_center_size(end, Vec2::splat(24.)), "clear").clicked()
+                || ui.input(|i| i.key_pressed(Key::Escape)) && self.detail.is_none()
+            {
+                self.query.clear();
+            }
+        }
+        let table = Rect::from_min_max(pos2(x, y + 35.), r.max);
+        box_fill(&p, table, 14, PANEL);
+        let col = |f: f32| x + table.width() * f;
+        let hy = table.top() + 21.;
+        let columns = [
+            (x + 22., "Account"),
+            (col(0.24), "Window"),
+            (col(0.44), "Usage"),
+            (col(0.72), "Resets in"),
+            (col(0.85), "Status"),
+        ];
+        for (i, (left, title)) in columns.into_iter().enumerate() {
+            let resp = click(ui, area(left - 4., hy - 16., 98., 32.), ("sort", i));
+            if resp.clicked() {
+                self.sort = match self.sort {
+                    Some((k, false)) if k == i => Some((i, true)),
+                    Some((k, true)) if k == i => None,
+                    _ => Some((i, false)),
+                };
+            }
+            let active = self.sort.is_some_and(|(k, _)| k == i);
+            let color = if active {
+                PEACH
+            } else if resp.hovered() {
+                TEXT
+            } else {
+                SOFT
+            };
+            let end = p
+                .text(
+                    pos2(left, hy),
+                    Align2::LEFT_CENTER,
+                    title,
+                    FontId::proportional(13.),
+                    color,
+                )
+                .right()
+                + 12.;
+            let dir = if active && self.sort == Some((i, i != 2)) {
+                1.
+            } else {
+                -1.
+            };
+            for side in [-1., 1.] {
+                if !active || dir == side {
+                    let offset = if active { 0. } else { side * 3. };
+                    let mid = pos2(end, hy + offset + 1.5 * side);
+                    for dx in [-3., 3.] {
+                        line(&p, mid, mid + vec2(dx, -3. * side), color);
+                    }
+                }
+            }
+        }
+        line(
+            &p,
+            pos2(x + 1., hy + 21.),
+            pos2(r.right() - 1., hy + 21.),
+            RULE,
+        );
+        let list = Rect::from_min_max(pos2(x + 7., hy + 22.), table.max - vec2(7., 7.));
+        let query = self.query.trim().to_lowercase();
+        let mut rows: Vec<_> = entries
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| {
+                (self.filter == 0 || self.filter == e.category())
+                    && (e.account.label.to_lowercase().contains(&query)
+                        || e.account
+                            .provider
+                            .display_name()
+                            .to_lowercase()
+                            .contains(&query))
+            })
+            .collect();
+        if let Some((i, reverse)) = self.sort {
+            rows.sort_by(|(_, a), (_, b)| {
+                let cmp = match i {
+                    0 => a
+                        .account
+                        .label
+                        .to_lowercase()
+                        .cmp(&b.account.label.to_lowercase()),
+                    1 => a
+                        .primary()
+                        .map(|v| &v.label)
+                        .cmp(&b.primary().map(|v| &v.label)),
+                    2 => fraction_or_missing(b).total_cmp(&fraction_or_missing(a)),
+                    3 => a
+                        .primary()
+                        .and_then(|v| v.reset_at)
+                        .unwrap_or(DateTime::<Utc>::MAX_UTC)
+                        .cmp(
+                            &b.primary()
+                                .and_then(|v| v.reset_at)
+                                .unwrap_or(DateTime::<Utc>::MAX_UTC),
+                        ),
+                    _ => a.priority().cmp(&b.priority()),
+                };
+                if reverse { cmp.reverse() } else { cmp }
+            });
+        }
+        rows.sort_by_key(|(_, e)| !e.account.enabled);
+        if rows.is_empty() {
+            centered(&p, list.center(), "No matching accounts", 15., SOFT);
+        }
+        scroll(ui, list, "accounts", |ui| {
+            for (idx, (i, e)) in rows.iter().enumerate() {
+                let (rect, clicked) = row(
+                    ui,
+                    (list.height() / (list.height() / 60.).round().max(1.)).clamp(52., 68.),
+                );
+                if !ui.is_rect_visible(rect) {
+                    continue;
+                }
+                if clicked {
+                    self.detail = Some(*i);
+                }
+                let y = rect.center().y;
+                e.badge(ui, x + 15., y);
+                let p = ui.painter();
+                if idx > 0 {
+                    line(
+                        p,
+                        rect.left_top() + vec2(12., 0.),
+                        rect.right_top() - vec2(12., 0.),
+                        RULE,
+                    );
+                }
+                let clip = |left: f32, right: f32| {
+                    p.with_clip_rect(area(left, rect.top(), right - left - 9., rect.height()))
+                };
+                let c = if e.account.enabled { TEXT } else { SOFT };
+                bold(&clip(x, col(0.24)), x + 61., y, &e.account.label, 15., c);
+                if let Some(b) = e.primary().filter(|_| e.account.enabled) {
+                    let name = match b.id.as_str() {
+                        "aws-mtd" => "Month to date",
+                        "aws-projected" => "Projected month",
+                        "local-mtd" => "Local month to date",
+                        _ => &b.label,
+                    };
+                    label(&clip(col(0.24), col(0.44)), col(0.24), y, name, 14., SOFT);
+                    if b.limit.is_some_and(|l| l > 0.) {
+                        meter(p, col(0.44), y, col(0.60) - col(0.44), b);
+                        bold(
+                            &clip(col(0.60), col(0.72)),
+                            col(0.60) + 12.,
+                            y,
+                            reading(b),
+                            14.,
+                            tint(Some(b.status)),
+                        );
+                    } else {
+                        label(p, col(0.44), y, reading(b), 14., TEXT);
+                    }
+                    label(
+                        p,
+                        col(0.72),
+                        y,
+                        b.reset_at.map(until).unwrap_or_else(|| "—".into()),
+                        14.,
+                        TEXT,
+                    );
+                }
+                let status = e.status().map_or(
+                    if e.account.enabled {
+                        "No data"
+                    } else {
+                        "Disabled"
+                    },
+                    |s| s.long_label(),
+                );
+                let color = tint(e.status());
+                p.circle_filled(pos2(col(0.85) + 3., y), 3.5, color);
+                label(p, col(0.85) + 15., y, status, 13.5, color);
+            }
+        });
+    }
+
+    pub(super) fn resets(&mut self, ui: &mut Ui, r: Rect, entries: &[Entry]) {
+        let p = ui.painter();
+        bold(p, r.left(), r.top() + 20., "Upcoming resets", 23., TEXT);
+        right(p, r.right(), r.top() + 20., "Local time", 14., SOFT);
+        let now = Utc::now();
+        let mut events: Vec<_> = entries
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| e.account.enabled)
+            .flat_map(|(i, e)| {
+                e.buckets()
+                    .iter()
+                    .filter_map(move |b| Some((b.reset_at?, i, e, b)))
+            })
+            .filter(|(time, ..)| *time > now)
+            .collect();
+        events.sort_by_key(|v| v.0);
+        let list = Rect::from_min_max(r.min + vec2(0., 56.), r.max);
+        box_fill(p, list, 16, PANEL);
+        if events.is_empty() {
+            centered(
+                p,
+                r.center(),
+                "No upcoming resets in this snapshot",
+                15.,
+                SOFT,
+            );
+        }
+        scroll(ui, list.shrink(12.), "resets", |ui| {
+            let mut prev = None;
+            for (time, index, e, b) in events {
+                let local = time.with_timezone(&Local);
+                let date = local.date_naive();
+                if prev != Some(date) {
+                    let (rect, _) =
+                        ui.allocate_exact_size(vec2(ui.available_width(), 42.), Sense::hover());
+                    bold(
+                        ui.painter(),
+                        rect.left() + 12.,
+                        rect.center().y,
+                        date.format("%A, %B %-d"),
+                        15.,
+                        PEACH,
+                    );
+                    prev = Some(date);
+                }
+                let (rect, clicked) = row(ui, 57.);
+                if clicked {
+                    self.detail = Some(index)
+                }
+                let y = rect.center().y;
+                let x = |f: f32| rect.left() + rect.width() * f;
+                e.badge(ui, x(0.15), y);
+                let p = ui.painter();
+                line(p, rect.left_bottom(), rect.right_bottom(), RULE);
+                label(p, x(0.) + 12., y, local.format("%-I:%M %p"), 15., TEXT);
+                bold(
+                    &p.with_clip_rect(area(x(0.15), y - 20., rect.width() * 0.24, 40.)),
+                    x(0.15) + 48.,
+                    y,
+                    &e.account.label,
+                    15.,
+                    TEXT,
+                );
+                label(p, x(0.40), y, &b.label, 14., SOFT);
+                bold(p, x(0.66), y, reading(b), 14., tint(Some(b.status)));
+                right(
+                    p,
+                    rect.right() - 46.,
+                    y,
+                    format!("in {}", until(time)),
+                    14.,
+                    TEXT,
+                );
+            }
+        });
+    }
+
+    pub(super) fn details(&mut self, ui: &Ui, e: &Entry) {
+        let result = Modal::new(Id::unique("detail"))
+            .frame(
+                Frame::NONE
+                    .fill(PANEL)
+                    .corner_radius(18)
+                    .inner_margin(24)
+                    .stroke(Stroke::new(1., RULE)),
+            )
+            .backdrop_color(Color32::from_black_alpha(155))
+            .show(ui.ctx(), |ui| {
+                ui.set_width(520.);
+                let (head, _) = ui.allocate_exact_size(vec2(520., 60.), Sense::hover());
+                let x = head.left();
+                let y = head.center().y;
+                e.badge(ui, x, y);
+                let p = ui.painter();
+                bold(
+                    &p.with_clip_rect(head.shrink2(vec2(40., 0.))),
+                    x + 48.,
+                    y - 11.,
+                    &e.account.label,
+                    20.,
+                    TEXT,
+                );
+                let fetched = e
+                    .snapshot
+                    .as_ref()
+                    .map(|s| {
+                        format!(
+                            "Fetched {}",
+                            s.fetched_at
+                                .with_timezone(&Local)
+                                .format("%b %-d at %-I:%M %p")
+                        )
+                    })
+                    .unwrap_or_else(|| "No cached reading".into());
+                label(
+                    p,
+                    x + 48.,
+                    y + 13.,
+                    format!("{}   ·   {}", e.account.provider.display_name(), fetched),
+                    13.,
+                    SOFT,
+                );
+                let close = area(head.right() - 32., y - 16., 32., 32.);
+                let resp = click(ui, close, "close");
+                p.rect_filled(close, 8, if resp.hovered() { RULE } else { HOVER });
+                glyph(p, close.center(), 6, TEXT);
+                ui.add_space(10.);
+                if !e.account.enabled {
+                    ui.label("This account is disabled.");
+                }
+                ScrollArea::vertical().max_height(395.).show(ui, |ui| {
+                    for b in e.buckets() {
+                        let (r, _) =
+                            ui.allocate_exact_size(vec2(ui.available_width(), 82.), Sense::hover());
+                        let y = r.top() + 25.;
+                        let p = ui.painter();
+                        line(p, r.left_top(), r.right_top(), RULE);
+                        bold(p, x, y, &b.label, 15., TEXT);
+                        let value = if let Some(l) = b.limit.filter(|v| *v > 0.)
+                            && b.unit == "USD"
+                            && b.id != "credits"
+                        {
+                            format!("{} / {}", reading(b), money(l))
+                        } else if b.unit == "%" {
+                            format!("{} used", reading(b))
+                        } else {
+                            reading(b)
+                        };
+                        right(p, r.right() - 8., y, value, 15., tint(Some(b.status)));
+                        if b.limit.is_some_and(|l| l > 0.) {
+                            meter(p, x, y + 29., 211., b);
+                        }
+                        if let Some(t) = b.reset_at {
+                            right(
+                                p,
+                                r.right() - 8.,
+                                y + 29.,
+                                t.with_timezone(&Local).format("Reset  %b %-d, %-I:%M %p"),
+                                13.,
+                                SOFT,
+                            );
+                        }
+                    }
+                });
+                resp.clicked()
+            });
+        if result.inner || result.should_close() {
+            self.detail = None;
+        }
+    }
+}
