@@ -634,11 +634,36 @@ impl Manage {
                     } else {
                         c.soft
                     };
-                    p.circle_filled(pos2(x(0.72) + 24., y), 3.5, color);
+                    let warning = a.enabled && e.priority() < 2;
+                    let status_y = if warning { y - 9. } else { y };
+                    if warning {
+                        let reason = accounts::reason(e);
+                        let text = ui.painter().layout_no_wrap(
+                            reason.clone(),
+                            FontId::proportional(12.),
+                            c.soft,
+                        );
+                        let start = x(0.72) + 36.;
+                        let available = r.right() - start - 76.;
+                        let mut job = egui::text::LayoutJob::simple_singleline(
+                            reason.clone(),
+                            FontId::proportional(12.),
+                            c.soft,
+                        );
+                        job.wrap = egui::text::TextWrapping::truncate_at_width(available);
+                        let text = if text.size().x > available {
+                            p.layout_job(job)
+                        } else {
+                            text
+                        };
+                        p.galley(pos2(start, y + 11. - text.size().y / 2.), text, c.soft);
+                        resp.clone().on_hover_text(reason);
+                    }
+                    p.circle_filled(pos2(x(0.72) + 24., status_y), 3.5, color);
                     label(
                         p,
                         x(0.72) + 36.,
-                        y,
+                        status_y,
                         if a.enabled {
                             e.status().map_or("Enabled", |s| s.long_label())
                         } else {

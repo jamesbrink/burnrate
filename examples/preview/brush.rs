@@ -101,7 +101,7 @@ impl Brush {
             )
             .on_hover_cursor(CursorIcon::Crosshair);
         let rail = ui.interact(
-            nav.expand2(vec2(18., 5.)),
+            nav.expand2(vec2(23., 5.)),
             ui.make_persistent_id("rail"),
             Sense::click_and_drag(),
         );
@@ -359,7 +359,7 @@ pub fn x_at(r: Rect, span: Span, day: usize) -> f32 {
 fn handles(nav: Rect, full: Span, selected: Span) -> (f32, f32) {
     let left = x_at(nav, full, selected.start);
     let right = x_at(nav, full, selected.end);
-    let pad = (12. - (right - left)).max(0.) * 0.5;
+    let pad = (22. - (right - left)).max(0.) * 0.5;
     (left - pad, right + pad)
 }
 

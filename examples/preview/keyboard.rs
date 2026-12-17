@@ -24,6 +24,10 @@ impl Preview {
         if self.detail.is_some() || self.manage.editing() {
             return;
         }
+        if self.help && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+            self.help = false;
+            return;
+        }
         if ui.input_mut(|i| {
             i.consume_key(Modifiers::COMMAND, Key::Slash) || i.consume_key(Modifiers::NONE, Key::F1)
         }) {
@@ -164,5 +168,6 @@ mod tests {
         assert_eq!(frame(Key::Tab, Modifiers::CTRL | Modifiers::SHIFT).0, 4);
         assert!(frame(Key::Slash, Modifiers::COMMAND).1);
         assert_eq!(frame(Key::Num1, Modifiers::COMMAND).0, 4);
+        assert!(!frame(Key::Escape, Modifiers::NONE).1);
     }
 }

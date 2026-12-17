@@ -505,8 +505,9 @@ fn main() -> eframe::Result {
             app.dropdown.hidden = !show_dashboard && app.dropdown.installed();
             cc.egui_ctx
                 .send_viewport_cmd(ViewportCommand::Visible(!app.dropdown.hidden));
-            if app.dropdown.hidden {
-                tray::apply_activation_policy(true);
+            tray::apply_activation_policy(app.dropdown.hidden);
+            if !app.dropdown.hidden {
+                tray::activate_app();
             }
             if quick {
                 app.dropdown.toggle(&cc.egui_ctx, None);

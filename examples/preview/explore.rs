@@ -352,13 +352,20 @@ impl Browser {
         }
         symbol(p, area(x, y - 17., 34., 34.), model, tint);
         x += 45.;
-        let name = fitted(p, &item.name, 21., end - x, palette().text);
+        let scope = if model { "All projects" } else { "All models" };
+        let scope_width = if parent.is_some() { 109. } else { 0. };
+        let name = fitted(p, &item.name, 21., end - x - scope_width, palette().text);
         let rect = Rect::from_min_size(pos2(x, y - name.size().y / 2.), name.size());
         if name.elided {
             ui.interact(rect, ui.make_persistent_id("detail-name"), Sense::hover())
                 .on_hover_text(&item.name);
         }
         p.galley(rect.min, name, palette().text);
+        if parent.is_some() {
+            let chip = area(rect.right() + 12., y - 13., 94., 26.);
+            p.rect_filled(chip, 7, tint.gamma_multiply(0.12));
+            centered(p, chip.center(), scope, 13., tint);
+        }
         right(
             p,
             r.right(),
@@ -372,7 +379,12 @@ impl Browser {
             palette().soft,
         );
 
-        let height = (r.height() * 0.31).clamp(166., 244.);
+        let mut height = (r.height() * 0.31).clamp(166., 244.);
+        // Fit a short breakdown by borrowing space from the graph before scrolling.
+        let fit = r.height() - 244. - 36. * item.related.len() as f32;
+        if fit >= 170. {
+            height = height.min(fit);
+        }
         let card = area(r.left(), r.top() + 57., r.width(), height);
         box_fill(p, card, 15, palette().panel);
         let x = card.left() + 22.;
@@ -386,18 +398,33 @@ impl Browser {
             30.,
             palette().text,
         );
-        label(
-            p,
-            x,
-            y + 64.,
-            if model {
-                "Across all projects"
+        if let Some(previous) = parent
+            && let Some((_, pair)) = item
+                .related
+                .iter()
+                .find(|(idx, _)| *idx == self.trail[depth - 2].1)
+        {
+            let caption = if model {
+                format!("{} in {previous}", money(pair.cost_usd))
             } else {
-                "Across all models"
-            },
-            13.,
-            palette().soft,
-        );
+                format!("{} with {previous}", money(pair.cost_usd))
+            };
+            let text = fitted(p, &caption, 13., 277., palette().soft);
+            p.galley(pos2(x, y + 64. - text.size().y / 2.), text, palette().soft);
+        } else {
+            label(
+                p,
+                x,
+                y + 64.,
+                if model {
+                    "Across all projects"
+                } else {
+                    "Across all models"
+                },
+                13.,
+                palette().soft,
+            );
+        }
         let stats = [
             ("Sessions", item.total.sessions.to_string()),
             ("Active days", item.daily.len().to_string()),
