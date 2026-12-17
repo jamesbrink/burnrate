@@ -54,6 +54,7 @@ fn render_settled(
     mut draw: impl FnMut(&mut egui::Ui, Palette),
 ) -> FullOutput {
     let ctx = egui::Context::default();
+    theme::install_system_fonts(&ctx);
     let palette = if dark {
         Palette::dark()
     } else {
@@ -1406,7 +1407,7 @@ fn insights_and_settings_views_have_no_overlaps_or_overflow() {
                 false,
                 false,
                 None,
-                false,
+                &mut settings_view::Section::Alerts,
             );
         });
         assert_no_overlapping_text(&settings_out, &tag);
@@ -1415,7 +1416,6 @@ fn insights_and_settings_views_have_no_overlaps_or_overflow() {
         assert!(
             settings_txt.contains("Alerts & Desktop Notifications")
                 && settings_txt.contains("Send Test")
-                && settings_txt.contains("Menu bar indicator")
                 && !settings_txt.contains(".0% used"),
             "[{tag}] Settings must render unified Alerts card and clean integer slider labels, got:\n{settings_txt}"
         );
@@ -1454,7 +1454,7 @@ fn insights_and_settings_views_have_no_overlaps_or_overflow() {
             false,
             false,
             None,
-            false,
+            &mut settings_view::Section::General,
         );
     });
 
@@ -1476,13 +1476,38 @@ fn insights_and_settings_views_have_no_overlaps_or_overflow() {
         sx("Light"),
         sx("Dark")
     );
-    #[cfg(feature = "updater")]
-    assert!(
-        sx("Stable") < sx("Nightly"),
-        "Settings Update Channel options must read left-to-right: Stable ({:.1}) < Nightly ({:.1})",
-        sx("Stable"),
-        sx("Nightly")
-    );
+    assert!(all_visible_text_joined(&settings_out).contains("Menu bar indicator"));
+    for section in [
+        settings_view::Section::General,
+        settings_view::Section::Refresh,
+        settings_view::Section::Alerts,
+        settings_view::Section::Agents,
+        #[cfg(feature = "updater")]
+        settings_view::Section::Updates,
+    ] {
+        for dark in [true, false] {
+            let tag = format!("{section:?} dark={dark}");
+            let mut active = section;
+            let out = render_settled(980., 650., dark, |ui, palette| {
+                ui.add_space(70.);
+                let _ = settings_view::render_settings(
+                    ui,
+                    palette,
+                    &accounts,
+                    &settings,
+                    &aws_usage,
+                    &update_state,
+                    &mut agent_state,
+                    false,
+                    false,
+                    None,
+                    &mut active,
+                );
+            });
+            assert_no_overlapping_text(&out, &tag);
+            assert_no_horizontal_overflow(&out, 980., &tag);
+        }
+    }
 }
 
 #[test]
@@ -1911,12 +1936,22 @@ fn settings_updater_card_renders_self_update_states_cleanly() {
                 false,
                 false,
                 None,
-                false,
+                &mut settings_view::Section::Updates,
             );
         });
         assert_no_overlapping_text(&out, &tag);
         assert_no_horizontal_overflow(&out, 1040.0, &tag);
         let txt = all_visible_text_joined(&out);
+        let controls = collect_visible_text(&out);
+        let x = |name: &str| {
+            controls
+                .iter()
+                .find(|t| t.text == name)
+                .unwrap()
+                .rect
+                .left()
+        };
+        assert!(x("Stable") < x("Nightly"));
         assert!(
             txt.contains("Update & Restart")
                 && txt.contains("Automatically download, install, and relaunch updates")
@@ -1945,7 +1980,7 @@ fn settings_updater_card_renders_self_update_states_cleanly() {
             false,
             false,
             None,
-            false,
+            &mut settings_view::Section::Updates,
         );
     });
     assert_no_overlapping_text(&dl_out, "settings-updater-downloading");
@@ -1980,7 +2015,7 @@ fn settings_updater_card_renders_self_update_states_cleanly() {
             false,
             false,
             None,
-            false,
+            &mut settings_view::Section::Updates,
         );
     });
     assert_no_overlapping_text(&rel_out, "settings-updater-relaunch");
@@ -2080,7 +2115,7 @@ fn settings_agent_integration_card_renders_cleanly_across_themes_and_widths() {
                 false,
                 false,
                 None,
-                false,
+                &mut settings_view::Section::Agents,
             );
         });
         assert_no_overlapping_text(&out, &tag);
@@ -2097,8 +2132,7 @@ fn settings_agent_integration_card_renders_cleanly_across_themes_and_widths() {
         );
     }
 
-    // Verify `scroll_to_updates` brings the Updates card into view inside a standard 720px window
-    // where Updates starts off-screen below the scroll fold.
+    // Tray shortcuts must open Updates without scrolling past other sections.
     #[cfg(feature = "updater")]
     {
         let scrolled_out = render_settled(840.0, 720.0, true, |ui, palette| {
@@ -2113,14 +2147,14 @@ fn settings_agent_integration_card_renders_cleanly_across_themes_and_widths() {
                 false,
                 false,
                 None,
-                true,
+                &mut settings_view::Section::Updates,
             );
         });
         assert_no_overlapping_text(&scrolled_out, "settings-scroll-to-updates");
         let scrolled_txt = all_visible_text_joined(&scrolled_out);
         assert!(
             scrolled_txt.contains("Updates") && scrolled_txt.contains("Check for Updates"),
-            "expected scroll_to_updates=true to scroll Updates card into a 720px viewport, got:\n{scrolled_txt}"
+            "expected Updates to fit a 720px viewport, got:\n{scrolled_txt}"
         );
     }
 }

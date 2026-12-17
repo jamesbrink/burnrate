@@ -24,33 +24,31 @@
 
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: light)" srcset="website/public/screens/release-light.webp" />
-    <img src="website/public/screens/release-dark.webp" alt="Released Burnrate dashboard with sample quota cards, credit balances and reset countdowns" width="1050" />
+    <source media="(prefers-color-scheme: light)" srcset="website/public/screens/dashboard/overview-light.webp" />
+    <img src="website/public/screens/dashboard/overview-dark.webp" alt="Burnrate dashboard with sample provider trends, credit balances and reset countdowns" width="1050" />
   </picture>
 </p>
 
-**Design preview** · The [current release](https://github.com/jamesbrink/burnrate/releases/latest) is shown above. Explore the new interface below. All screenshots use sample data. [Try the preview from source](#development).
+[Explore the dashboard](https://jamesbrink.online/burnrate/#product-tour) in light or dark mode. All screenshots use sample data.
 
 | Upcoming resets | Local insights |
 | --- | --- |
-| ![Upcoming quota resets by account and time](website/public/screens/resets-dark.webp) | ![Provider trends, project usage and token counts](website/public/screens/insights-light.webp) |
+| ![Upcoming quota resets by account and time](website/public/screens/dashboard/resets-dark.webp) | ![Provider trends, project usage and token counts](website/public/screens/dashboard/insights-light.webp) |
 
 <details>
-<summary>Explore the overview, menu bar, account management and project details</summary>
-
-![Preview overview with provider trends and quota warnings](website/public/screens/overview-dark.webp)
+<summary>Explore the menu bar, account management and project details</summary>
 
 <p align="center">
-  <img src="website/public/screens/tray-dark.webp" width="340" alt="Burnrate menu bar dropdown with quota meters and credits" />
+  <img src="website/public/screens/dashboard/tray-dark.webp" width="340" alt="Burnrate menu bar dropdown with quota meters and credits" />
 </p>
 
 | Project breakdown | Model usage across projects |
 | --- | --- |
-| ![A project and its models](website/public/screens/project-light.webp) | ![A model and the projects using it](website/public/screens/model-dark.webp) |
+| ![A project and its models](website/public/screens/dashboard/project-light.webp) | ![A model and the projects using it](website/public/screens/dashboard/model-dark.webp) |
 | **Accounts** | **Add account** |
-| ![Connection, refresh and account status](website/public/screens/accounts-dark.webp) | ![Provider picker grouped by account type](website/public/screens/picker-light.webp) |
+| ![Connection, refresh and account status](website/public/screens/dashboard/accounts-dark.webp) | ![Provider picker grouped by account type](website/public/screens/dashboard/picker-light.webp) |
 | **Account limits** | **Settings** |
-| ![Codex quota windows and banked resets](website/public/screens/quota-light.webp) | ![Appearance, startup and notifications](website/public/screens/settings-dark.webp) |
+| ![Codex quota windows and banked resets](website/public/screens/dashboard/quota-light.webp) | ![Appearance, startup and local history](website/public/screens/dashboard/settings-dark.webp) |
 
 </details>
 
@@ -60,9 +58,9 @@
 
 1. Launch Burnrate. It looks for supported tools and accounts on your machine.
 2. Click the flame to check quotas, reset times and balances. Click again to close the menu.
-3. Open **Accounts** to add a login or API key. Use **Settings** to choose a theme, change refresh schedules and set alerts.
+3. Open **Accounts** to add a login or API key. Use **Settings** to choose a theme, change refresh schedules and set alerts. **Settings → Updates** opens the release channel and automatic update controls on supported builds.
 
-Use `⌘N` to add an account and `⌘,` for Settings. Use Ctrl on Linux. In the preview, press **F1** for all shortcuts.
+Use `⌘N` to add an account and `⌘,` for Settings. Use Ctrl on Linux. Press **F1** for all shortcuts.
 
 ## What Burnrate tracks
 
@@ -97,10 +95,8 @@ The desktop app uses Rust 1.95+ and egui. Use `nix develop` for the optional dev
 ```sh
 ./scripts/dev                         # Build and launch the desktop app
 ./scripts/check                       # Check formatting and run Clippy
-cargo test --locked --all-targets     # Include the design preview
+cargo test --locked --all-targets     # Run the full test suite
 ```
-
-**Try the preview** with `./scripts/preview --show` after running the desktop app once. The preview opens separately and reads cached usage. Edits to accounts and settings affect your installation.
 
 **Run the website** with `cd website && npm ci && npm run dev`. The [repository guide](AGENTS.md) covers the source layout, tests and packaging.
 

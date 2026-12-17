@@ -77,17 +77,15 @@ pub(crate) struct AccountEditorState {
 
 impl AccountEditorState {
     pub(crate) fn new_blank(default_notification_pct: f64) -> Self {
+        Self::new_for_provider(default_notification_pct, ProviderKind::ClaudeCode)
+    }
+    pub(crate) fn new_for_provider(default_notification_pct: f64, kind: ProviderKind) -> Self {
         let mut notifications = AccountNotificationConfig::default();
-        seed_notification_buckets(
-            &mut notifications,
-            ProviderKind::ClaudeCode,
-            None,
-            default_notification_pct,
-        );
+        seed_notification_buckets(&mut notifications, kind, None, default_notification_pct);
         Self {
             editing_id: None,
-            provider: ProviderKind::ClaudeCode,
-            label: "Claude Code".to_string(),
+            provider: kind,
+            label: kind.display_name().to_owned(),
             enabled: true,
             endpoint_override: String::new(),
             secret_storage: SecretStorageMode::Keyring,
@@ -2088,7 +2086,11 @@ pub(crate) fn aws_refresh_policy_editor(
                         .clamp_existing_to_range(true),
                 );
                 ComboBox::from_id_salt((id_salt, "unit"))
-                    .selected_text(unit.label())
+                    .selected_text(if amount == 1 {
+                        unit.label().trim_end_matches('s')
+                    } else {
+                        unit.label()
+                    })
                     .width(96.0)
                     .show_ui(ui, |ui| {
                         for &u in &[

@@ -9,7 +9,7 @@ Burnrate includes an optional, opt-in interface for AI coding agents and termina
 
 ## 1-Click Setup in Burnrate Settings
 
-Open **Settings (`⌘,` / `Ctrl+,`) → Agent Integration**:
+Open **Settings (`⌘,` / `Ctrl+,`) → Agents**:
 
 1. **CLI command (`~/.local/bin/burnrate`)** — click **Install CLI Link** to symlink the active Burnrate binary (including signed macOS `Burnrate.app` installs, sharing the same Keychain ACL) into `~/.local/bin/burnrate`.
 2. **Agent Skill (`SKILL.md`)** — Burnrate auto-detects installed coding agents, writes a single canonical copy to `~/.agents/skills/burnrate/SKILL.md`, and creates per-skill symlinks into each selected harness directory (skipping harnesses whose `skills/` folder already resolves to `~/.agents/skills`). Click **Install Skill** (or **Update Skill** after a Burnrate upgrade) or **Uninstall** at any time.

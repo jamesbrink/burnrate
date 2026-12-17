@@ -3,7 +3,13 @@
 
 use std::collections::BTreeSet;
 
-use egui::{ComboBox, Frame, Margin, RichText, ScrollArea, Ui, containers::Sides};
+use super::workspace::paint::{
+    self, area, bold, box_fill, centered, click, glyph, label, line, rgb, segment,
+};
+use egui::{
+    Color32, ComboBox, Frame, Pos2, Rect, RichText, Role, ScrollArea, Sense, Stroke, StrokeKind,
+    Ui, WidgetInfo, containers::Sides, pos2, vec2,
+};
 
 use crate::agent_skill::{AgentIntegrationStatus, TargetInstallState};
 #[cfg(feature = "updater")]
@@ -78,10 +84,380 @@ pub(crate) struct UpdateUiState {
     pub error: Option<String>,
 }
 
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) enum Section {
+    #[default]
+    General,
+    Refresh,
+    Alerts,
+    Agents,
+    Updates,
+}
+
+fn navigation(ui: &mut Ui, section: &mut Section) {
+    let c = paint::palette();
+    let (header, _) = ui.allocate_exact_size(vec2(ui.available_width(), 42.), Sense::hover());
+    let narrow = header.width() < 720.;
+    if !narrow {
+        bold(
+            ui.painter(),
+            header.left(),
+            header.center().y,
+            "Settings",
+            24.,
+            c.text,
+        );
+    }
+    #[cfg(not(feature = "updater"))]
+    if header.width() > 800. {
+        label(
+            ui.painter(),
+            header.left() + 120.,
+            header.center().y,
+            concat!("v", env!("CARGO_PKG_VERSION")),
+            13.,
+            c.soft,
+        );
+    }
+    let tabs = &[
+        (Section::General, "General"),
+        (Section::Refresh, "Refresh & AWS"),
+        (Section::Alerts, "Alerts"),
+        (Section::Agents, "Agents"),
+        #[cfg(feature = "updater")]
+        (Section::Updates, "Updates"),
+    ];
+    let titles: Vec<_> = tabs.iter().map(|(_, name)| *name).collect();
+    let active = tabs
+        .iter()
+        .position(|(id, _)| id == section)
+        .unwrap_or_default();
+    let width = (titles.len() as f32 * 129.).min(header.width() - if narrow { 0. } else { 145. });
+    let tab_rect = area(header.right() - width, header.top() + 1., width, 40.);
+    box_fill(ui.painter(), tab_rect.expand(1.), 11, c.panel);
+    *section = tabs[segment(ui, tab_rect, "settings-tabs", &titles, active)].0;
+}
+
+fn card(p: Palette) -> Frame {
+    Frame::NONE
+        .fill(p.bg_card)
+        .stroke(Stroke::new(1., p.border))
+        .corner_radius(15)
+        .inner_margin(21)
+}
+fn switch(ui: &Ui, at: Pos2, name: &str, on: bool) -> bool {
+    let c = paint::palette();
+    let r = Rect::from_center_size(at, vec2(40., 23.));
+    let resp = click(ui, r, name);
+    resp.widget_info(|| WidgetInfo::selected(Role::CheckBox, ui.is_enabled(), on, name));
+    ui.painter().rect_filled(
+        r,
+        12,
+        if on && ui.is_enabled() {
+            c.mint
+        } else {
+            c.control
+        },
+    );
+    ui.painter().circle_filled(
+        at + vec2(if on { 8.5 } else { -8.5 }, 0.),
+        9.,
+        Color32::WHITE,
+    );
+    resp.clicked()
+}
+
+fn toggle(ui: &mut Ui, name: &str, hint: &str, on: &mut bool) -> bool {
+    let c = paint::palette();
+    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 52.), Sense::hover());
+    let y = r.center().y;
+    bold(
+        ui.painter(),
+        r.left(),
+        y - 10.,
+        name,
+        14.5,
+        if ui.is_enabled() { c.text } else { c.soft },
+    );
+    label(ui.painter(), r.left(), y + 11., hint, 13., c.soft);
+    if switch(ui, pos2(r.right() - 21., y), name, *on) {
+        *on = !*on;
+        return true;
+    }
+    false
+}
+
+fn general(
+    ui: &mut Ui,
+    draft: &mut AppSettings,
+    open_at_login: bool,
+    actions: &mut Vec<SettingsAction>,
+) -> bool {
+    let c = paint::palette();
+    let mut changed = false;
+    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 151.), Sense::hover());
+    let x = r.left();
+    let y = r.top() - 55.;
+    let p = ui.painter();
+    let card = area(x, y + 55., r.width(), 151.);
+    box_fill(p, card, 15, c.panel);
+    bold(p, x + 22., y + 94., "Appearance", 17., c.text);
+    label(p, x + 22., y + 122., "Dashboard and menu bar", 13., c.soft);
+
+    for (i, choice) in [
+        ThemePreference::System,
+        ThemePreference::Light,
+        ThemePreference::Dark,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let width = ((r.width() - 275.) / 3.).min(265.);
+        let rect = area(
+            r.right() - 20. - width * (3 - i) as f32,
+            y + 72.,
+            width - 10.,
+            117.,
+        );
+        let resp = click(ui, rect, choice.label());
+        let active = choice == draft.theme;
+        resp.widget_info(|| WidgetInfo::selected(Role::Button, true, active, choice.label()));
+        p.rect_filled(
+            rect,
+            10,
+            if active {
+                c.selected
+            } else if resp.hovered() {
+                c.hover
+            } else {
+                c.bg
+            },
+        );
+        if active {
+            p.rect_stroke(rect, 10, Stroke::new(1.5, c.peach), StrokeKind::Inside);
+        }
+        let sample = area(rect.center().x - 63., rect.top() + 12., 126., 65.);
+        for side in 0..2 {
+            let dark = i == 2 || i == 0 && side == 1;
+            let paint = if dark {
+                rgb(35, 39, 47)
+            } else {
+                rgb(250, 251, 254)
+            };
+            let clip = p.with_clip_rect(area(
+                sample.left() + side as f32 * 63.,
+                sample.top(),
+                63.,
+                65.,
+            ));
+            clip.rect_filled(sample, 6, paint);
+            clip.rect_filled(
+                area(sample.left(), sample.top(), 126., 13.),
+                5,
+                if dark {
+                    rgb(54, 59, 71)
+                } else {
+                    rgb(219, 225, 234)
+                },
+            );
+            for k in 0..3 {
+                clip.circle_filled(
+                    sample.min + vec2(8. + k as f32 * 6., 6.),
+                    1.7,
+                    rgb(149, 155, 167),
+                );
+            }
+            for (j, n) in [63., 90., 46.].iter().enumerate() {
+                clip.rect_filled(
+                    area(
+                        sample.left() + 10.,
+                        sample.top() + 23. + j as f32 * 13.,
+                        *n,
+                        5.,
+                    ),
+                    3,
+                    if j == 0 {
+                        rgb(239, 136, 80)
+                    } else if dark {
+                        rgb(104, 113, 129)
+                    } else {
+                        rgb(184, 194, 211)
+                    },
+                );
+            }
+        }
+        centered(
+            p,
+            rect.center_bottom() - vec2(0., 20.),
+            choice.label(),
+            14.,
+            if active { c.peach } else { c.text },
+        );
+        if resp.clicked() {
+            draft.theme = choice;
+            changed = true;
+        }
+    }
+
+    ui.add_space(8.);
+    let gap = 16.;
+    let w = (ui.available_width() - gap) / 2.;
+    let (bounds, _) = ui.allocate_exact_size(vec2(ui.available_width(), 306.), Sense::hover());
+    for i in 0..2 {
+        let b = area(
+            bounds.left() + i as f32 * (w + gap),
+            bounds.top(),
+            w,
+            bounds.height(),
+        );
+        let p = ui.painter();
+        box_fill(p, b, 15, c.panel);
+        let x = b.left() + 22.;
+        let y = b.top() + 31.;
+        glyph(p, pos2(x + 9., y), if i == 0 { 8 } else { 2 }, c.peach);
+        bold(
+            p,
+            x + 30.,
+            y,
+            if i == 0 { "Startup" } else { "Local insights" },
+            17.,
+            c.text,
+        );
+        line(p, pos2(x, y + 26.), pos2(b.right() - 22., y + 26.), c.rule);
+        let mut child = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(Rect::from_min_max(pos2(x, y + 39.), b.max - vec2(22., 12.))),
+        );
+        child.spacing_mut().item_spacing.y = 20.;
+        if i == 0 {
+            let mut login = open_at_login;
+            if toggle(
+                &mut child,
+                "Open at login",
+                "Start Burnrate when you sign in",
+                &mut login,
+            ) {
+                actions.push(SettingsAction::ToggleOpenAtLogin(login));
+            }
+            changed |= toggle(
+                &mut child,
+                "Start in menu bar",
+                "Open the dashboard on demand",
+                &mut draft.start_in_tray,
+            );
+            if cfg!(target_os = "macos") {
+                changed |= toggle(
+                    &mut child,
+                    "Hide Dock icon",
+                    "Keep Burnrate out of the Dock and app switcher",
+                    &mut draft.hide_from_dock,
+                );
+            }
+        } else {
+            changed |= toggle(
+                &mut child,
+                "Sync local history",
+                "Read session usage with Scriber on this device",
+                &mut draft.local_insights,
+            );
+            let y = y + 116.;
+            bold(child.painter(), x, y, "Sync interval", 14.5, c.text);
+            let intervals = [300, 600, 1800, 3600];
+            let active = intervals
+                .iter()
+                .position(|v| *v == draft.insights_refresh_secs)
+                .unwrap_or(intervals.len());
+            if active == intervals.len() {
+                paint::right(
+                    child.painter(),
+                    b.right() - 22.,
+                    y,
+                    format!(
+                        "Custom · {}",
+                        format_duration_short(draft.insights_refresh_secs)
+                    ),
+                    13.,
+                    c.soft,
+                );
+            }
+            let track = area(x, y + 20., w - 44., 36.);
+            let mut field = child.new_child(egui::UiBuilder::new().max_rect(track));
+            if !draft.local_insights {
+                field.disable();
+            }
+            let idx = segment(
+                &field,
+                track,
+                "local-sync",
+                &["5 min", "10 min", "30 min", "1 hour"],
+                active,
+            );
+            if draft.local_insights && idx != active {
+                draft.insights_refresh_secs = intervals[idx];
+                changed = true;
+            }
+            label(
+                child.painter(),
+                x,
+                y + 89.,
+                if draft.local_insights {
+                    "History is grouped by provider across accounts."
+                } else {
+                    "Sync is paused. Your history stays on this device."
+                },
+                13.,
+                c.soft,
+            );
+        }
+    }
+    ui.add_space(8.);
+    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 82.), Sense::hover());
+    let y = r.center().y;
+    box_fill(ui.painter(), r, 15, c.panel);
+    bold(
+        ui.painter(),
+        x + 22.,
+        y - 11.,
+        "Menu bar indicator",
+        16.,
+        c.text,
+    );
+    label(
+        ui.painter(),
+        x + 22.,
+        y + 12.,
+        "Choose what appears beside the flame",
+        13.,
+        c.soft,
+    );
+    let modes = [
+        MenuBarDisplay::IconOnly,
+        MenuBarDisplay::StatusBadge,
+        MenuBarDisplay::WorstQuota,
+    ];
+    let idx = modes
+        .iter()
+        .position(|v| *v == draft.menubar_display)
+        .unwrap_or(0);
+    let width = 445_f32.min(r.width() - 310.);
+    let selection = segment(
+        ui,
+        area(r.right() - 22. - width, y - 19., width, 38.),
+        "menu-mode",
+        &modes.map(|m| m.label()),
+        idx,
+    );
+    if selection != idx {
+        draft.menubar_display = modes[selection];
+        changed = true;
+    }
+    changed
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn render_settings(
     ui: &mut Ui,
-    palette: Palette,
+    mut palette: Palette,
     accounts: &[AccountView],
     settings: &AppSettings,
     aws_usage: &AwsApiUsageStats,
@@ -90,286 +466,161 @@ pub(crate) fn render_settings(
     open_at_login: bool,
     sending_test_notif: bool,
     test_notif_feedback: Option<&Result<String, String>>,
-    scroll_to_updates: bool,
+    section: &mut Section,
 ) -> Vec<SettingsAction> {
     let mut actions: Vec<SettingsAction> = Vec::new();
     let mut draft = settings.clone();
     let mut changed = false;
 
-    let platform_subtitle = if cfg!(target_os = "macos") {
-        "Configure macOS appearance, menu-bar readout, refresh schedules, AWS cost guardrails, and alerts"
-    } else {
-        "Configure appearance, system tray, refresh schedules, AWS cost guardrails, and alerts"
-    };
-
-    ui.vertical(|ui| {
-        ui.spacing_mut().item_spacing.y = 2.0;
-        ui.label(
-            RichText::new("Settings")
-                .size(23.0)
-                .strong()
-                .color(palette.fg),
-        );
-        ui.label(
-            RichText::new(platform_subtitle)
-                .size(12.5)
-                .color(palette.fg_soft),
-        );
-    });
-
-    ui.add_space(14.0);
-
-    ScrollArea::vertical()
-        .auto_shrink([false, false])
+    paint::use_dark(palette.is_dark);
+    let c = paint::palette();
+    palette.bg_root = c.bg;
+    palette.bg_card = c.panel;
+    palette.bg_elevated = c.hover;
+    palette.border = c.rule;
+    palette.fg = c.text;
+    palette.fg_soft = c.soft;
+    palette.fg_faint = c.soft;
+    palette.accent = c.peach;
+    palette.accent_btn = c.peach;
+    palette.accent_fg = c.bg;
+    palette.bg_segment = c.bg;
+    palette.bg_segment_active = c.control;
+    palette.card_shadow = egui::epaint::Shadow::NONE;
+    ui.spacing_mut().item_spacing.y = 8.;
+    ui.spacing_mut().button_padding = vec2(13., 8.);
+    ui.style_mut()
+        .text_styles
+        .insert(egui::TextStyle::Body, egui::FontId::proportional(14.));
+    ui.style_mut().visuals.selection.bg_fill = c.selected;
+    ui.style_mut().visuals.selection.stroke.color = c.peach;
+    ui.style_mut().visuals.widgets.inactive.weak_bg_fill = c.hover;
+    ui.style_mut().visuals.widgets.hovered.weak_bg_fill = c.control;
+    ui.add_space(4.);
+    Frame::NONE
+        .inner_margin(egui::Margin::symmetric(10, 0))
         .show(ui, |ui| {
-            // Reserve clean breathing room on the right so the scrollbar never crowds card borders.
-            Frame::NONE
-                .inner_margin(Margin {
-                    left: 0,
-                    right: 12,
-                    top: 0,
-                    bottom: 8,
-                })
+            navigation(ui, section);
+            ui.add_space(8.);
+            ScrollArea::vertical()
+                .id_salt(("settings", *section))
+                .auto_shrink([false, false])
                 .show(ui, |ui| {
-            // 1. Appearance, Menu Bar & Startup
-            widgets::card_frame(palette).show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.vertical(|ui| {
-                    ui.spacing_mut().item_spacing.y = 10.0;
-                    ui.label(
-                        RichText::new("Appearance & Menu Bar")
-                            .size(15.0)
-                            .strong()
-                            .color(palette.fg),
-                    );
-
-                    Sides::new().shrink_left().show(
-                        ui,
-                        |ui| {
-                            ui.vertical(|ui| {
-                                ui.spacing_mut().item_spacing.y = 1.0;
-                                ui.label(RichText::new("Appearance").size(13.0).color(palette.fg));
-                                ui.label(
-                                    RichText::new(
-                                        "Follow system appearance or lock Light / Dark mode",
-                                    )
-                                    .size(11.0)
-                                    .color(palette.fg_soft),
-                                );
-                            });
-                        },
-                        |ui| {
-                            if widgets::segmented_control(
+                    ui.set_width(ui.available_width());
+                    match *section {
+                        Section::General => {
+                            changed = general(ui, &mut draft, open_at_login, &mut actions)
+                        }
+                        Section::Refresh => {
+                            changed = refresh(ui, palette, &mut draft, accounts, aws_usage)
+                        }
+                        Section::Alerts => {
+                            changed = alerts(
                                 ui,
                                 palette,
-                                &mut draft.theme,
-                                &[
-                                    (ThemePreference::System, ThemePreference::System.label()),
-                                    (ThemePreference::Light, ThemePreference::Light.label()),
-                                    (ThemePreference::Dark, ThemePreference::Dark.label()),
-                                ],
-                                false,
-                            ) {
-                                changed = true;
-                            }
-                        },
-                    );
-
-                    Sides::new().shrink_left().show(
-                        ui,
-                        |ui| {
-                            ui.vertical(|ui| {
-                                ui.spacing_mut().item_spacing.y = 1.0;
-                                ui.label(
-                                    RichText::new("Menu bar indicator")
-                                        .size(13.0)
-                                        .color(palette.fg),
-                                );
-                                ui.label(
-                                    RichText::new(
-                                        "Show live alert badge or worst remaining quota next to the tray icon",
-                                    )
-                                    .size(11.0)
-                                    .color(palette.fg_soft),
-                                );
-                            });
-                        },
-                        |ui| {
-                            if widgets::segmented_control(
-                                ui,
-                                palette,
-                                &mut draft.menubar_display,
-                                &[
-                                    (MenuBarDisplay::IconOnly, MenuBarDisplay::IconOnly.label()),
-                                    (
-                                        MenuBarDisplay::StatusBadge,
-                                        MenuBarDisplay::StatusBadge.label(),
-                                    ),
-                                    (
-                                        MenuBarDisplay::WorstQuota,
-                                        MenuBarDisplay::WorstQuota.label(),
-                                    ),
-                                ],
-                                false,
-                            ) {
-                                changed = true;
-                            }
-                        },
-                    );
-
-                    let mut login_draft = open_at_login;
-                    if ui
-                        .checkbox(&mut login_draft, "Open Burnrate automatically at login")
-                        .changed()
-                    {
-                        actions.push(SettingsAction::ToggleOpenAtLogin(login_draft));
-                    }
-
-                    if cfg!(target_os = "macos")
-                        && ui
-                            .checkbox(
-                                &mut draft.hide_from_dock,
-                                "Hide Dock icon (run in menu bar only)",
+                                &mut draft,
+                                sending_test_notif,
+                                test_notif_feedback,
+                                &mut actions,
                             )
-                            .on_hover_text(
-                                "Removes Burnrate from the macOS Dock and Cmd+Tab switcher while keeping the menu-bar icon active.",
-                            )
-                            .changed()
-                    {
-                        changed = true;
+                        }
+                        Section::Agents => {
+                            render_agent_integration_card(ui, palette, agent_state, &mut actions)
+                        }
+                        #[cfg(feature = "updater")]
+                        Section::Updates => {
+                            changed = updates(ui, palette, &mut draft, update_state, &mut actions)
+                        }
+                        #[cfg(not(feature = "updater"))]
+                        Section::Updates => {
+                            let _ = update_state;
+                        }
                     }
-                    if ui
-                        .checkbox(
-                            &mut draft.start_in_tray,
-                            "Start silently in menu bar / system tray on subsequent launches",
-                        )
-                        .changed()
-                    {
-                        changed = true;
-                    }
-
-                    ui.separator();
-
-                    if ui
-                        .checkbox(
-                            &mut draft.local_insights,
-                            "Enable Local Insights (index local AI agent session logs for API-equivalent burn)",
-                        )
-                        .changed()
-                    {
-                        changed = true;
-                    }
-
-                    ui.add_enabled_ui(draft.local_insights, |ui| {
-                        Sides::new().shrink_left().show(
-                            ui,
-                            |ui| {
-                                ui.label(
-                                    RichText::new("Local insights sync interval")
-                                        .size(13.0)
-                                        .color(palette.fg),
-                                );
-                            },
-                            |ui| {
-                                ComboBox::from_id_salt("insights_sync_interval")
-                                    .selected_text(format!(
-                                        "Every {}",
-                                        format_duration_short(draft.insights_refresh_secs)
-                                    ))
-                                    .show_ui(ui, |ui| {
-                                        for &secs in &[300u64, 600, 1800, 3600] {
-                                            let label =
-                                                format!("Every {}", format_duration_short(secs));
-                                            if ui
-                                                .selectable_value(
-                                                    &mut draft.insights_refresh_secs,
-                                                    secs,
-                                                    label,
-                                                )
-                                                .changed()
-                                            {
-                                                changed = true;
-                                            }
-                                        }
-                                    });
-                            },
-                        );
-                    });
                 });
-            });
+        });
+    if changed {
+        actions.insert(0, SettingsAction::SaveSettings(draft));
+    }
 
-            ui.add_space(12.0);
+    actions
+}
 
-            // 2. Refresh & AWS Cost Safety
-            let aws_inherited_reqs = total_inherited_aws_requests(accounts);
-            widgets::card_frame(palette).show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.vertical(|ui| {
-                    ui.spacing_mut().item_spacing.y = 10.0;
-                    ui.label(
-                        RichText::new("Refresh Schedules & AWS Cost Safety")
-                            .size(15.0)
-                            .strong()
-                            .color(palette.fg),
-                    );
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(
-                                "Free providers poll on your global interval. AWS Cost Explorer accounts default to Daily (24h) and persist cached snapshots across restarts.",
-                            )
-                            .size(11.5)
-                            .color(palette.fg_soft),
-                        )
-                        .wrap(),
-                    );
-
-                    Sides::new().shrink_left().show(
-                        ui,
-                        |ui| {
-                            ui.label("Default refresh interval (free providers)");
-                        },
-                        |ui| {
-                            ComboBox::from_id_salt("global_refresh_interval")
-                                .selected_text(format!(
-                                    "Every {}",
-                                    format_duration_short(draft.default_refresh_secs)
-                                ))
-                                .show_ui(ui, |ui| {
-                                    for &secs in &[60u64, 180, 300, 600, 900, 1800, 3600] {
-                                        let label =
-                                            format!("Every {}", format_duration_short(secs));
-                                        if ui
-                                            .selectable_value(
-                                                &mut draft.default_refresh_secs,
-                                                secs,
-                                                label,
-                                            )
-                                            .changed()
-                                        {
-                                            changed = true;
-                                        }
-                                    }
-                                });
-                        },
-                    );
-
-                    ui.vertical(|ui| {
-                        ui.spacing_mut().item_spacing.y = 4.0;
-                        ui.label(
-                            RichText::new("AWS Cost Explorer default schedule")
-                                .size(13.0)
-                                .color(palette.fg),
-                        );
+fn refresh(
+    ui: &mut Ui,
+    palette: Palette,
+    draft: &mut AppSettings,
+    accounts: &[AccountView],
+    aws_usage: &AwsApiUsageStats,
+) -> bool {
+    let mut changed = false;
+    let aws_inherited_reqs = total_inherited_aws_requests(accounts);
+    card(palette).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        let c = paint::palette();
+        let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 58.), Sense::hover());
+        let y = r.center().y;
+        bold(
+            ui.painter(),
+            r.left(),
+            y - 12.,
+            "Free providers",
+            17.,
+            c.text,
+        );
+        label(
+            ui.painter(),
+            r.left(),
+            y + 13.,
+            "Global refresh skips billable AWS requests.",
+            13.,
+            c.soft,
+        );
+        let intervals = [60, 180, 300, 600, 900, 1800, 3600];
+        let active = intervals
+            .iter()
+            .position(|v| *v == draft.default_refresh_secs)
+            .unwrap_or(intervals.len());
+        let track = area(r.right() - 452., y - 18., 452., 36.);
+        let pick = segment(
+            ui,
+            track,
+            "free-refresh",
+            &["1m", "3m", "5m", "10m", "15m", "30m", "1h"],
+            active,
+        );
+        if active == intervals.len() {
+            paint::right(
+                ui.painter(),
+                track.left() - 14.,
+                y,
+                format_duration_short(draft.default_refresh_secs),
+                13.,
+                c.soft,
+            );
+        }
+        if pick != active {
+            draft.default_refresh_secs = intervals[pick];
+            changed = true;
+        }
+    });
+    ui.add_space(8.);
+    card(palette).show(ui,|ui|{
+        ui.set_width(ui.available_width());
+        ui.vertical(|ui|{
+            ui.spacing_mut().item_spacing.y=15.;
+            ui.vertical(|ui|{
+                ui.spacing_mut().item_spacing.y=9.;
+                ui.label(RichText::new("AWS Cost Explorer").font(paint::strong(18.)).color(palette.fg));
                         let inherited_note = if aws_inherited_reqs > 1 {
                             format!(
                                 "Estimates below reflect {aws_inherited_reqs} total req/fetch across AWS accounts using this default."
                             )
                         } else {
-                            "AWS billing data updates ~once per day; Manual or Daily keeps API spend minimal.".to_string()
+                            "AWS billing data updates about once a day. Choose Daily or Manual to limit charges.".to_string()
                         };
                         ui.label(
                             RichText::new(inherited_note)
-                                .size(11.0)
+                                .size(12.5)
                                 .color(palette.fg_faint),
                         );
                         ui.add_space(2.0);
@@ -423,7 +674,7 @@ pub(crate) fn render_settings(
                     Sides::new().shrink_left().show(
                         ui,
                         |ui| {
-                            ui.label("AWS monthly Cost Explorer request cap");
+                            ui.label(RichText::new("Monthly request limit").font(paint::strong(15.)));
                         },
                         |ui| {
                             let cap_text = if draft.aws_monthly_request_cap == 0 {
@@ -482,19 +733,28 @@ pub(crate) fn render_settings(
                 });
             });
 
-            ui.add_space(12.0);
-
-            // 3. Unified Alerts & Desktop Notifications (consistent `% used` scale!)
-            widgets::card_frame(palette).show(ui, |ui| {
+    ui.add_space(12.0);
+    changed
+}
+fn alerts(
+    ui: &mut Ui,
+    palette: Palette,
+    draft: &mut AppSettings,
+    sending_test_notif: bool,
+    test_notif_feedback: Option<&Result<String, String>>,
+    actions: &mut Vec<SettingsAction>,
+) -> bool {
+    let mut changed = false;
+    card(palette).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.vertical(|ui| {
-                    ui.spacing_mut().item_spacing.y = 9.0;
+                    ui.spacing_mut().item_spacing.y = 15.0;
                     Sides::new().shrink_left().show(
                         ui,
                         |ui| {
                             ui.label(
                                 RichText::new("Alerts & Desktop Notifications")
-                                    .size(15.0)
+                                    .font(paint::strong(18.))
                                     .strong()
                                     .color(palette.fg),
                             );
@@ -521,24 +781,19 @@ pub(crate) fn render_settings(
                     ui.add(
                         egui::Label::new(
                             RichText::new(
-                                "All alert thresholds use the same % used scale. Customize per-account & per-quota-type rules (e.g. 5-hour vs Weekly) in Accounts → Edit.",
+                                "Thresholds use the percentage consumed. Edit an account to set separate rules for each quota.",
                             )
-                            .size(11.5)
+                            .size(13.)
                             .color(palette.fg_soft),
                         )
                         .wrap(),
                     );
 
-                    if ui
-                        .checkbox(
-                            &mut draft.notifications_enabled,
-                            "Enable desktop notifications globally",
-                        )
-                        .changed()
-                    {
-                        changed = true;
-                    }
 
+                    changed |= toggle(
+                        ui, "Desktop notifications", "Show a notification when usage reaches your threshold",
+                        &mut draft.notifications_enabled,
+                    );
                     if draft.notifications_enabled
                         && let Some(feedback) = test_notif_feedback
                     {
@@ -546,7 +801,7 @@ pub(crate) fn render_settings(
                             Ok(ok) => (ok.as_str(), palette.ok),
                             Err(err) => (err.as_str(), palette.crit),
                         };
-                        ui.add(egui::Label::new(RichText::new(msg).size(11.5).color(col)).wrap());
+                        ui.add(egui::Label::new(RichText::new(msg).size(13.).color(col)).wrap());
                     }
 
                     ui.add_enabled_ui(draft.notifications_enabled, |ui| {
@@ -563,12 +818,12 @@ pub(crate) fn render_settings(
                             |ui| {
                                 ui.vertical(|ui| {
                                     ui.spacing_mut().item_spacing.y = 1.0;
-                                    ui.label("Default push notification threshold");
+                                    ui.label(RichText::new("Notification threshold  ·  50–100%").font(paint::strong(14.)));
                                     ui.label(
                                         RichText::new(format!(
                                             "Notifies at {used_pct}% used ({left_pct}% left)"
                                         ))
-                                        .size(11.0)
+                                        .size(12.5)
                                         .color(palette.fg_faint),
                                     );
                                 });
@@ -599,22 +854,18 @@ pub(crate) fn render_settings(
                                 }
                             },
                         );
-                        if ui
-                            .checkbox(
-                                &mut draft.notify_on_errors,
-                                "Notify when an account session expires or errors",
-                            )
-                            .changed()
-                        {
-                            changed = true;
-                        }
+
+                        changed |= toggle(
+                            ui, "Account errors", "Notify when an account needs attention",
+                            &mut draft.notify_on_errors,
+                        );
                     });
 
                     ui.separator();
 
                     ui.label(
-                        RichText::new("Dashboard Status Colors")
-                            .size(13.0)
+                        RichText::new("Dashboard status colors")
+                            .font(paint::strong(17.))
                             .strong()
                             .color(palette.fg),
                     );
@@ -637,13 +888,13 @@ pub(crate) fn render_settings(
                         |ui| {
                             ui.vertical(|ui| {
                                 ui.spacing_mut().item_spacing.y = 1.0;
-                                ui.label("Warning status color at");
+                                ui.label(RichText::new("Warning  ·  50–95%").font(paint::strong(14.)));
                                 ui.label(
                                     RichText::new(format!(
                                         "Turns amber at {warn_u}% used ({}% left)",
                                         100u32.saturating_sub(warn_u)
                                     ))
-                                    .size(11.0)
+                                    .size(12.5)
                                     .color(palette.fg_faint),
                                 );
                             });
@@ -679,13 +930,13 @@ pub(crate) fn render_settings(
                         |ui| {
                             ui.vertical(|ui| {
                                 ui.spacing_mut().item_spacing.y = 1.0;
-                                ui.label("Critical / exhausted color at");
+                                ui.label(RichText::new("Critical  ·  70–99%").font(paint::strong(14.)));
                                 ui.label(
                                     RichText::new(format!(
                                         "Turns red at {crit_u}% used ({}% left)",
                                         100u32.saturating_sub(crit_u)
                                     ))
-                                    .size(11.0)
+                                    .size(12.5)
                                     .color(palette.fg_faint),
                                 );
                             });
@@ -718,271 +969,254 @@ pub(crate) fn render_settings(
                 });
             });
 
-            ui.add_space(12.0);
+    ui.add_space(12.0);
 
-            // 4. Agent Integration (optional CLI link, standard SKILL.md installer, MCP snippet)
-            render_agent_integration_card(ui, palette, agent_state, &mut actions);
-
-            ui.add_space(12.0);
-
-            // 5. Updates (compiled out when built with `--no-default-features`)
-            #[cfg(feature = "updater")]
-            {
-                let updates_card = widgets::card_frame(palette).show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                ui.vertical(|ui| {
-                    ui.spacing_mut().item_spacing.y = 8.0;
+    changed
+}
+#[cfg(feature = "updater")]
+fn updates(
+    ui: &mut Ui,
+    palette: Palette,
+    draft: &mut AppSettings,
+    update_state: &UpdateUiState,
+    actions: &mut Vec<SettingsAction>,
+) -> bool {
+    let c = paint::palette();
+    let mut changed = false;
+    card(palette).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 66.), Sense::hover());
+        let y = r.center().y;
+        super::workspace::logo(ui, pos2(r.left() + 30., y), 60.);
+        bold(
+            ui.painter(),
+            r.left() + 80.,
+            y - 12.,
+            "Burnrate",
+            22.,
+            c.text,
+        );
+        label(
+            ui.painter(),
+            r.left() + 80.,
+            y + 14.,
+            format!(
+                "Version {}  ·  {}",
+                env!("CARGO_PKG_VERSION"),
+                draft.update_channel.label()
+            ),
+            14.,
+            c.soft,
+        );
+        let busy = update_state.checking
+            || update_state.installing.is_some()
+            || update_state.pending_relaunch.is_some();
+        let check_label = if update_state.checking {
+            "Checking…"
+        } else if update_state.installing.is_some() {
+            "Updating…"
+        } else if update_state.pending_relaunch.is_some() {
+            "Ready"
+        } else {
+            "Check for Updates"
+        };
+        let b = area(r.right() - 177., y - 19., 177., 38.);
+        let check = click(ui, b, "check-updates");
+        check.widget_info(|| WidgetInfo::labeled(Role::Button, !busy, check_label));
+        ui.painter().rect_filled(
+            b,
+            10,
+            if busy {
+                c.control
+            } else if check.hovered() {
+                c.peach.lerp_to_gamma(c.text, 0.15)
+            } else {
+                c.peach
+            },
+        );
+        centered(
+            ui.painter(),
+            b.center(),
+            check_label,
+            14.,
+            if busy { c.text } else { c.bg },
+        );
+        if !busy && check.clicked() {
+            actions.push(SettingsAction::CheckForUpdates);
+        }
+        if let Some(upd) = &update_state.available {
+            let version_display = upd.display_version();
+            widgets::compact_card_frame(palette).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                if let Some(prepared) = &update_state.pending_relaunch {
                     Sides::new().shrink_left().show(
                         ui,
+                        |ui| {
+                            ui.label(
+                                RichText::new(format!(
+                                    "Burnrate {} is installed and ready to relaunch",
+                                    prepared.version_display
+                                ))
+                                .strong()
+                                .color(palette.ok),
+                            );
+                        },
+                        |ui| {
+                            if widgets::primary_button(ui, palette, "Restart Now").clicked() {
+                                actions.push(SettingsAction::RestartToApplyUpdate);
+                            }
+                        },
+                    );
+                } else if let Some(phase) = &update_state.installing {
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 6.0;
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label(
+                                RichText::new(phase.label(&version_display))
+                                    .strong()
+                                    .color(palette.ember),
+                            );
+                        });
+                        let frac = phase.progress_fraction().unwrap_or(0.25);
+                        widgets::full_width_progress_bar(ui, palette, frac, palette.ember, 6.0);
+                    });
+                } else {
+                    Sides::new().shrink_left().show(
+                        ui,
+                        |ui| {
+                            ui.label(
+                                RichText::new(format!(
+                                    "Burnrate {version_display} is available (current v{})",
+                                    upd.current_version
+                                ))
+                                .strong()
+                                .color(palette.ember),
+                            );
+                        },
                         |ui| {
                             ui.horizontal(|ui| {
-                                ui.label(
-                                    RichText::new("Updates")
-                                        .size(15.0)
-                                        .strong()
-                                        .color(palette.fg),
-                                );
-                                ui.label(
-                                    RichText::new(format!("v{}", env!("CARGO_PKG_VERSION")))
-                                        .size(12.0)
-                                        .color(palette.fg_faint),
-                                );
+                                if update_state.self_update_supported && upd.download_url.is_some()
+                                {
+                                    if widgets::primary_button(ui, palette, "Update & Restart")
+                                        .clicked()
+                                    {
+                                        actions.push(SettingsAction::InstallUpdateNow);
+                                    }
+                                } else if let Some(dl) = &upd.download_url
+                                    && widgets::subtle_button(ui, palette, "Download", true)
+                                        .clicked()
+                                {
+                                    let _ = open::that(dl);
+                                }
+                                if widgets::subtle_button(ui, palette, "Release Notes", true)
+                                    .clicked()
+                                {
+                                    let _ = open::that(&upd.release_url);
+                                }
                             });
                         },
-                        |ui| {
-                            let busy_update = update_state.checking
-                                || update_state.installing.is_some()
-                                || update_state.pending_relaunch.is_some();
-                            let check_label = if update_state.checking {
-                                "Checking…"
-                            } else if update_state.installing.is_some() {
-                                "Updating…"
-                            } else if update_state.pending_relaunch.is_some() {
-                                "Ready"
-                            } else {
-                                "Check for Updates"
-                            };
-                            if widgets::subtle_button(
-                                ui,
-                                palette,
-                                check_label,
-                                !busy_update,
-                            )
-                            .clicked()
-                            {
-                                actions.push(SettingsAction::CheckForUpdates);
-                            }
-                        },
-                    );
-
-                    if ui
-                        .checkbox(
-                            &mut draft.auto_check_updates,
-                            "Automatically check for updates",
-                        )
-                        .on_hover_text(
-                            "Checks GitHub Releases on launch and periodically in the background (or set BURNRATE_NO_UPDATE_CHECK=1 to suppress).",
-                        )
-                        .changed()
-                    {
-                        changed = true;
-                    }
-                    let auto_install_tip = if cfg!(target_os = "macos") {
-                        "Verifies SHA-256 & macOS code signature, replaces Burnrate.app in place, and reloads automatically — no DMG download needed."
-                    } else {
-                        "Verifies SHA-256 checksum & binary integrity, replaces Burnrate in place, and reloads automatically."
-                    };
-                    ui.add_enabled_ui(
-                        draft.auto_check_updates && update_state.self_update_supported,
-                        |ui| {
-                            if ui
-                                .checkbox(
-                                    &mut draft.auto_install_updates,
-                                    "Automatically download, install, and relaunch updates",
-                                )
-                                .on_hover_text(auto_install_tip)
-                                .changed()
-                            {
-                                changed = true;
-                            }
-                        },
-                    );
-                    if !update_state.self_update_supported
-                        && let Some(reason) = &update_state.self_update_unsupported_reason
-                    {
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(reason).size(11.0).color(palette.fg_faint),
-                            )
-                            .wrap(),
-                        );
-                    }
-                    if std::env::var_os("BURNRATE_NO_UPDATE_CHECK").is_some() {
-                        ui.label(
-                            RichText::new(
-                                "Automatic checks are currently suppressed by BURNRATE_NO_UPDATE_CHECK.",
-                            )
-                            .size(11.0)
-                            .color(palette.fg_faint),
-                        );
-                    }
-
-                    Sides::new().shrink_left().show(
-                        ui,
-                        |ui| {
-                            ui.label("Release channel");
-                        },
-                        |ui| {
-                            if widgets::segmented_control(
-                                ui,
-                                palette,
-                                &mut draft.update_channel,
-                                &[
-                                    (UpdateChannel::Stable, UpdateChannel::Stable.label()),
-                                    (UpdateChannel::Nightly, UpdateChannel::Nightly.label()),
-                                ],
-                                false,
-                            ) {
-                                changed = true;
-                            }
-                        },
-                    );
-
-                    if let Some(upd) = &update_state.available {
-                        let version_display = upd.display_version();
-                        widgets::compact_card_frame(palette).show(ui, |ui| {
-                            ui.set_width(ui.available_width());
-                            if let Some(prepared) = &update_state.pending_relaunch {
-                                Sides::new().shrink_left().show(
-                                    ui,
-                                    |ui| {
-                                        ui.label(
-                                            RichText::new(format!(
-                                                "Burnrate {} is installed and ready to relaunch",
-                                                prepared.version_display
-                                            ))
-                                            .strong()
-                                            .color(palette.ok),
-                                        );
-                                    },
-                                    |ui| {
-                                        if widgets::primary_button(ui, palette, "Restart Now")
-                                            .clicked()
-                                        {
-                                            actions.push(SettingsAction::RestartToApplyUpdate);
-                                        }
-                                    },
-                                );
-                            } else if let Some(phase) = &update_state.installing {
-                                ui.vertical(|ui| {
-                                    ui.spacing_mut().item_spacing.y = 6.0;
-                                    ui.horizontal(|ui| {
-                                        ui.spinner();
-                                        ui.label(
-                                            RichText::new(phase.label(&version_display))
-                                                .strong()
-                                                .color(palette.ember),
-                                        );
-                                    });
-                                    let frac = phase.progress_fraction().unwrap_or(0.25);
-                                    widgets::full_width_progress_bar(
-                                        ui,
-                                        palette,
-                                        frac,
-                                        palette.ember,
-                                        6.0,
-                                    );
-                                });
-                            } else {
-                                Sides::new().shrink_left().show(
-                                    ui,
-                                    |ui| {
-                                        ui.label(
-                                            RichText::new(format!(
-                                                "Burnrate {version_display} is available (current v{})",
-                                                upd.current_version
-                                            ))
-                                            .strong()
-                                            .color(palette.ember),
-                                        );
-                                    },
-                                    |ui| {
-                                        ui.horizontal(|ui| {
-                                            if update_state.self_update_supported
-                                                && upd.download_url.is_some()
-                                            {
-                                                if widgets::primary_button(
-                                                    ui,
-                                                    palette,
-                                                    "Update & Restart",
-                                                )
-                                                .clicked()
-                                                {
-                                                    actions.push(SettingsAction::InstallUpdateNow);
-                                                }
-                                            } else if let Some(dl) = &upd.download_url
-                                                && widgets::subtle_button(
-                                                    ui, palette, "Download", true,
-                                                )
-                                                .clicked()
-                                            {
-                                                let _ = open::that(dl);
-                                            }
-                                            if widgets::subtle_button(
-                                                ui,
-                                                palette,
-                                                "Release Notes",
-                                                true,
-                                            )
-                                            .clicked()
-                                            {
-                                                let _ = open::that(&upd.release_url);
-                                            }
-                                        });
-                                    },
-                                );
-                            }
-                            if let Some(body) = &upd.body {
-                                ui.add_space(4.0);
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(truncate_at_word(body, 600))
-                                            .size(11.5)
-                                            .color(palette.fg_soft),
-                                    )
-                                    .wrap(),
-                                );
-                            }
-                        });
-                    } else if let Some(note) = &update_state.up_to_date_note {
-                        ui.label(RichText::new(note).size(12.0).color(palette.ok));
-                    }
-                    if let Some(err) = &update_state.error {
-                        ui.add(
-                            egui::Label::new(RichText::new(err).size(12.0).color(palette.crit))
-                                .wrap(),
-                        );
-                    }
-                });
-                });
-                if scroll_to_updates {
-                    ui.scroll_to_rect_animation(
-                        updates_card.response.rect,
-                        Some(egui::Align::BOTTOM),
-                        egui::style::ScrollAnimation::none(),
                     );
                 }
-            }
-            #[cfg(not(feature = "updater"))]
-            let _ = (update_state, scroll_to_updates);
-                });
+                if let Some(body) = &upd.body {
+                    ui.add_space(4.0);
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(truncate_at_word(body, 600))
+                                .size(13.)
+                                .color(palette.fg_soft),
+                        )
+                        .wrap(),
+                    );
+                }
+            });
+        } else if let Some(note) = &update_state.up_to_date_note {
+            ui.label(RichText::new(note).size(12.0).color(palette.ok));
+        }
+        if let Some(err) = &update_state.error {
+            ui.add(egui::Label::new(RichText::new(err).size(12.0).color(palette.crit)).wrap());
+        }
+    });
+    ui.add_space(8.);
+    card(palette).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.spacing_mut().item_spacing.y = 14.;
+        ui.label(
+            RichText::new("Updates")
+                .font(paint::strong(18.))
+                .color(c.text),
+        );
+        ui.separator();
+        let locked = update_state.installing.is_some() || update_state.pending_relaunch.is_some();
+        let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 56.), Sense::hover());
+        let y = r.center().y;
+        bold(
+            ui.painter(),
+            r.left(),
+            y - 10.,
+            "Release channel",
+            14.5,
+            c.text,
+        );
+        label(
+            ui.painter(),
+            r.left(),
+            y + 11.,
+            if draft.update_channel == UpdateChannel::Stable {
+                "Published releases only"
+            } else {
+                "Includes pre-release builds"
+            },
+            13.,
+            c.soft,
+        );
+        let index = usize::from(draft.update_channel == UpdateChannel::Nightly);
+        let pos = area(r.right() - 240., y - 19., 240., 38.);
+        let mut field = ui.new_child(egui::UiBuilder::new().max_rect(pos));
+        if locked {
+            field.disable();
+        }
+        let next = segment(&field, pos, "update-channel", &["Stable", "Nightly"], index);
+        if !locked && next != index {
+            draft.update_channel = [UpdateChannel::Stable, UpdateChannel::Nightly][next];
+            changed = true;
+        }
+        ui.separator();
+        changed |= toggle(
+            ui,
+            "Automatically check for updates",
+            "Check at launch and every four hours",
+            &mut draft.auto_check_updates,
+        );
+        ui.separator();
+        let enabled = draft.auto_check_updates && update_state.self_update_supported;
+        ui.add_enabled_ui(enabled, |ui| {
+            changed |= toggle(
+                ui,
+                "Automatic installation",
+                "Automatically download, install, and relaunch updates",
+                &mut draft.auto_install_updates,
+            );
         });
+        if !update_state.self_update_supported
+            && let Some(reason) = &update_state.self_update_unsupported_reason
+        {
+            ui.add(
+                egui::Label::new(RichText::new(reason).size(12.5).color(palette.fg_faint)).wrap(),
+            );
+        }
+        if std::env::var_os("BURNRATE_NO_UPDATE_CHECK").is_some() {
+            ui.label(
+                RichText::new(
+                    "Automatic checks are currently suppressed by BURNRATE_NO_UPDATE_CHECK.",
+                )
+                .size(12.5)
+                .color(palette.fg_faint),
+            );
+        }
+    });
 
-    if changed {
-        actions.insert(0, SettingsAction::SaveSettings(draft));
-    }
-
-    actions
+    changed
 }
 
 fn render_agent_integration_card(
@@ -991,7 +1225,7 @@ fn render_agent_integration_card(
     agent_state: &mut AgentIntegrationUiState,
     actions: &mut Vec<SettingsAction>,
 ) {
-    widgets::card_frame(palette).show(ui, |ui| {
+    card(palette).show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.vertical(|ui| {
             ui.spacing_mut().item_spacing.y = 8.0;
@@ -1014,7 +1248,7 @@ fn render_agent_integration_card(
                     ui.horizontal(|ui| {
                         ui.label(
                             RichText::new("Agent Integration")
-                                .size(15.0)
+                                .font(paint::strong(18.))
                                 .strong()
                                 .color(palette.fg),
                         );
@@ -1033,9 +1267,9 @@ fn render_agent_integration_card(
             ui.add(
                 egui::Label::new(
                     RichText::new(
-                        "Expose live quotas, spend, budgets, and alerts to AI coding agents via the open Agent Skills standard (SKILL.md), the local CLI, or optional MCP.",
+                        "Let coding agents read quotas, spending and alerts using the CLI, an agent skill or MCP.",
                     )
-                    .size(11.5)
+                    .size(13.)
                     .color(palette.fg_soft),
                 )
                 .wrap(),
@@ -1066,7 +1300,7 @@ fn render_agent_integration_card(
                             };
                             ui.label(
                                 RichText::new(cli_sub)
-                                    .size(11.0)
+                                    .size(12.5)
                                     .color(if status.cli_link.linked_to_current {
                                         palette.ok
                                     } else {
@@ -1105,7 +1339,7 @@ fn render_agent_integration_card(
                                 RichText::new(
                                     "Writes ~/.agents/skills/burnrate/SKILL.md and links selected agents",
                                 )
-                                .size(11.0)
+                                .size(12.5)
                                 .color(palette.fg_soft),
                             );
                         });
@@ -1208,7 +1442,7 @@ fn render_agent_integration_card(
                                                 ("Not installed", palette.fg_faint)
                                             }
                                         };
-                                        ui.label(RichText::new(label).size(11.0).color(color));
+                                        ui.label(RichText::new(label).size(12.5).color(color));
                                     },
                                 );
                             }
@@ -1233,7 +1467,7 @@ fn render_agent_integration_card(
                                 RichText::new(
                                     "Optional stdio server for Claude Desktop or sandboxed agents without shell access",
                                 )
-                                .size(11.0)
+                                .size(12.5)
                                 .color(palette.fg_soft),
                             );
                         });
@@ -1251,9 +1485,9 @@ fn render_agent_integration_card(
                 );
             } else {
                 ui.label(
-                    RichText::new("Unable to inspect local agent skill directories.")
-                        .size(11.5)
-                        .color(palette.fg_faint),
+                    RichText::new("Couldn’t read the agent directories. Check access, then choose Rescan.")
+                        .size(13.)
+                        .color(palette.warn),
                 );
             }
 
@@ -1262,7 +1496,7 @@ fn render_agent_integration_card(
                     Ok(ok) => (ok.as_str(), palette.ok),
                     Err(err) => (err.as_str(), palette.crit),
                 };
-                ui.add(egui::Label::new(RichText::new(msg).size(11.5).color(color)).wrap());
+                ui.add(egui::Label::new(RichText::new(msg).size(13.).color(color)).wrap());
             }
         });
     });

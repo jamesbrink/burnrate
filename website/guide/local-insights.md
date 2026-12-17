@@ -4,17 +4,17 @@ Use **Insights** to see which projects and models account for your usage. Burnra
 
 Local history is grouped by provider. If you use two accounts with the same provider, they share one history.
 
-## Explore the design preview
+## Explore usage
 
 1. Choose **7 days**, **14 days** or **All time**. Drag across the chart to zoom in on a date range.
 2. Select a provider to narrow the results. Open a **project** to see its models and worktrees, or a **model** to find the projects that used it.
 3. Follow the path at the top to go back. When you open a model within a project, choose **All projects** to broaden the comparison.
 
-<AppScreen name="insights" alt="Preview showing sample provider trends, a range selector and project rankings." />
+<AppScreen name="insights" alt="Sample provider trends, a range selector and project rankings." />
 
-<AppScreen name="project" alt="Preview showing sample daily project usage and the share attributed to each model." />
+<AppScreen name="project" alt="Sample daily project usage and the share attributed to each model." />
 
-**Input**, **output**, **cache reads** and **cache writes** come from local session records. The preview uses Scriber’s coverage data to distinguish cache writes.
+**Input**, **output**, **cache reads** and **cache writes** come from local session records. Burnrate uses Scriber’s coverage data to distinguish cache writes.
 
 | Display | Meaning |
 | --- | --- |

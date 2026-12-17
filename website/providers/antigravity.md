@@ -6,4 +6,4 @@ Burnrate reads Gemini and third-party model quotas from the active Antigravity C
 2. Run `agy login --status` to confirm the active account.
 3. In Burnrate, open **Accounts → Detect Local** and select Antigravity.
 
-If a quota is missing, check which windows `agy usage --json` reports. The preview checks the active account’s plan on an explicit quota refresh. If the CLI cannot confirm the identity or tier, the plan stays unavailable.
+If a quota is missing, check which windows `agy usage --json` reports. Burnrate checks the active account’s plan on an explicit quota refresh. If the CLI cannot confirm the identity or tier, the plan stays unavailable.
