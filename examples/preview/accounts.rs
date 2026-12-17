@@ -237,25 +237,12 @@ impl Preview {
         let p = ui.painter().clone();
         bold(&p, x, y, "Accounts", 20., TEXT);
         let filters = ["All", "Quotas", "Cloud & APIs", "Local"];
-        let counts: Vec<_> = filters
-            .iter()
-            .enumerate()
-            .map(|(i, name)| {
-                let count = entries
-                    .iter()
-                    .filter(|e| i == 0 || e.category() == i)
-                    .count();
-                format!("{name}  {count}")
-            })
-            .collect();
-        let tabs = area(x + 120., y - 18., 452., 36.);
-        self.filter = segment(
-            ui,
-            tabs,
-            "filter",
-            &counts.iter().map(String::as_str).collect::<Vec<_>>(),
-            self.filter,
-        );
+        let mut counts = [(0, entries.len()), (1, 0), (2, 0), (3, 0)];
+        for entry in entries {
+            counts[entry.category()].1 += 1;
+        }
+        let tabs = area(x + 116., y - 18., 506., 36.);
+        self.filter = segment_with_badges(ui, tabs, "filter", &filters, self.filter, &counts);
         let search = area(r.right() - 229., y - 17., 229., 34.);
         box_fill(&p, search, 9, PANEL);
         glyph(&p, search.left_center() + vec2(18., 0.), 5, SOFT);

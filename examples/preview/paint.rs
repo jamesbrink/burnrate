@@ -83,7 +83,7 @@ pub fn click(ui: &Ui, r: Rect, id: impl std::hash::Hash + std::fmt::Debug) -> Re
     resp
 }
 pub fn segment(ui: &Ui, r: Rect, id: &str, labels: &[&str], active: usize) -> usize {
-    segment_with_badge(ui, r, id, labels, active, None)
+    segment_with_badges(ui, r, id, labels, active, &[])
 }
 
 fn badge_text(count: usize) -> Option<String> {
@@ -94,13 +94,13 @@ fn badge_text(count: usize) -> Option<String> {
     }
 }
 
-pub fn segment_with_badge(
+pub fn segment_with_badges(
     ui: &Ui,
     r: Rect,
     id: &str,
     labels: &[&str],
     active: usize,
-    badge: Option<(usize, usize)>,
+    badges: &[(usize, usize)],
 ) -> usize {
     let p = ui.painter();
     p.rect_filled(r, 9, BG);
@@ -114,7 +114,10 @@ pub fn segment_with_badge(
             r.height() - 6.,
         );
         let resp = click(ui, a, (id, i));
-        let count = badge.filter(|(index, _)| *index == i).map(|(_, n)| n);
+        let count = badges
+            .iter()
+            .find(|(index, _)| *index == i)
+            .map(|&(_, n)| n);
         resp.widget_info(|| {
             let accessible = count.map_or_else(|| name.to_string(), |n| format!("{name}, {n}"));
             WidgetInfo::selected(Role::Button, true, active == i, accessible)
@@ -146,15 +149,15 @@ pub fn segment_with_badge(
                 color,
             );
             let pill = Rect::from_center_size(center, vec2(width, 17.));
-            p.rect_filled(pill.expand(1.5), 10, GOLD.gamma_multiply(0.12));
-            p.rect_filled(pill, 9, rgb(255, 181, 86));
-            p.text(
-                center,
-                Align2::CENTER_CENTER,
-                digits,
-                strong(11.5),
-                rgb(51, 30, 8),
-            );
+            let ink = if badges.len() == 1 || active == i {
+                p.rect_filled(pill.expand(1.5), 10, GOLD.gamma_multiply(0.12));
+                p.rect_filled(pill, 9, rgb(255, 181, 86));
+                rgb(51, 30, 8)
+            } else {
+                p.rect_filled(pill, 9, rgb(48, 53, 63));
+                TEXT
+            };
+            p.text(center, Align2::CENTER_CENTER, digits, strong(11.5), ink);
         } else {
             centered(p, a.center(), name, 13., color);
         }
