@@ -52,6 +52,10 @@ impl Preview {
         bold(p, x, y, title, 16., TEXT);
         let n = if self.fortnight { 14 } else { 7 };
         let days = &daily[daily.len().saturating_sub(n)..];
+        if days.is_empty() {
+            centered(p, r.center(), "No local sessions in this period", 15., SOFT);
+            return;
+        }
         let value = |d: &LocalDailyUsage| {
             if self.sessions {
                 d.sessions as f64
@@ -75,7 +79,17 @@ impl Preview {
             let color = if delta < 0. { MINT } else { PEACH };
             let badge = area(end + 16., y + 33., 76., 24.);
             p.rect_filled(badge, 6, color.gamma_multiply(0.10));
-            centered(p, badge.center(), format!("{delta:+.1}%"), 13., color);
+            centered(
+                p,
+                badge.center(),
+                if delta > 9999. {
+                    ">9999%".into()
+                } else {
+                    format!("{delta:+.1}%")
+                },
+                13.,
+                color,
+            );
             label(p, badge.right() + 9., y + 45., "vs prior 7 days", 13., SOFT);
         } else {
             label(
@@ -162,7 +176,7 @@ impl Preview {
                 SOFT,
             );
             let tip = area(
-                (focus.x - 84.).clamp(x, r.right() - 190.),
+                (focus.x - 84.).clamp(x, (r.right() - 190.).max(x)),
                 if focus.y < graph.center().y {
                     graph.bottom() - 34.
                 } else {
@@ -175,7 +189,7 @@ impl Preview {
             centered(
                 p,
                 tip.center(),
-                format!("{}    {}", date(index), display(values[index])),
+                format!("{} UTC    {}", date(index), display(values[index])),
                 13.,
                 TEXT,
             );
@@ -210,6 +224,14 @@ impl Preview {
                     }
                     let y = r.center().y;
                     let selected = self.source == index;
+                    resp.widget_info(|| {
+                        WidgetInfo::selected(
+                            Role::Button,
+                            true,
+                            selected,
+                            source.map_or("All providers", |s| &s.display_name),
+                        )
+                    });
                     if selected || resp.hovered() {
                         ui.painter().rect_filled(
                             r,
@@ -316,4 +338,28 @@ pub(super) fn area_curve(p: &Painter, points: &[Pos2], bottom: f32, color: Color
         Stroke::new(8., color.gamma_multiply(0.06)),
     ));
     p.add(Shape::line(path, Stroke::new(2.75, color)));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn spend_curve_preserves_daily_values_and_extrema() {
+        let pts = [
+            pos2(0., 12.),
+            pos2(1., 3.),
+            pos2(2., 3.),
+            pos2(3., 5.),
+            pos2(4., 21.),
+        ];
+        let path = curve(&pts);
+        for point in pts {
+            assert!(path.contains(&point));
+        }
+        for p in path {
+            let i = (p.x.floor() as usize).min(pts.len() - 2);
+            let (a, b) = (pts[i].y, pts[i + 1].y);
+            assert!((a.min(b)..=a.max(b)).contains(&p.y));
+        }
+    }
 }

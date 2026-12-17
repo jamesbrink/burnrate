@@ -3,6 +3,19 @@ use SnapshotStatus::*;
 use models::ProviderCategory;
 
 impl Entry {
+    pub(super) fn accessible_name(&self) -> String {
+        let mut text = self.account.label.clone();
+        if !self.account.enabled {
+            return format!("{text}, disabled");
+        }
+        if let Some(s) = self.status() {
+            text.push_str(&format!(", {}", s.long_label()));
+        }
+        if let Some(b) = self.primary() {
+            text.push_str(&format!(", {} {}", b.label, reading(b)));
+        }
+        text
+    }
     pub(super) fn status(&self) -> Option<SnapshotStatus> {
         self.snapshot
             .as_ref()
@@ -29,6 +42,12 @@ impl Entry {
     }
     pub(super) fn primary(&self) -> Option<&Bucket> {
         let buckets = self.buckets();
+        if self.account.provider == models::ProviderKind::Nous {
+            return buckets
+                .iter()
+                .find(|b| b.id == "total-credits")
+                .or_else(|| buckets.iter().find(|b| b.id != "subscription-rollover"));
+        }
         if self.category() != 1 {
             return buckets
                 .iter()
@@ -38,6 +57,23 @@ impl Entry {
         buckets
             .iter()
             .max_by(|a, b| fraction(a).total_cmp(&fraction(b)))
+    }
+    pub(super) fn notice(&self) -> Option<&'static str> {
+        let s = self.snapshot.as_ref()?;
+        if s.provider == models::ProviderKind::Aws
+            && s.message
+                .as_deref()
+                .is_some_and(|m| m.contains("partial results"))
+        {
+            return Some("Partial costs. AWS reached its request cap.");
+        }
+        match s.status {
+            Error => Some("Fetch failed. Check the connection in Burnrate."),
+            Stale => Some("This cached reading may be out of date."),
+            NotConfigured => Some("Complete setup in Burnrate."),
+            _ if s.usage_buckets.is_empty() => Some("No usage figures in this snapshot."),
+            _ => None,
+        }
     }
     pub(super) fn badge(&self, ui: &mut Ui, x: f32, y: f32) {
         provider_icons::paint_provider_badge(
@@ -66,15 +102,22 @@ fn fraction(b: &Bucket) -> f64 {
     notifications::bucket_used_pct(b).unwrap_or_default() / 100.
 }
 pub(super) fn reading(b: &Bucket) -> String {
+    if matches!(
+        b.id.as_str(),
+        "balance" | "credits" | "subscription-rollover"
+    ) || b.id.ends_with("-credits")
+        || b.id.starts_with("balance-")
+        || b.id.starts_with("granted-")
+        || b.id.starts_with("topped-up-")
+    {
+        return match b.remaining {
+            Some(left) if b.unit == "USD" => format!("{} left", money(left)),
+            Some(left) => format!("{left:.2} {} left", b.unit),
+            None => "Unknown".to_string(),
+        };
+    }
     match b.unit.as_str() {
-        "%" => format!("{:.0}%", b.used),
-        "USD"
-            if b.id == "balance"
-                || b.id == "credits"
-                || b.used <= 0. && b.remaining.is_some() && b.id.starts_with("nous") =>
-        {
-            format!("{} left", money(b.remaining.unwrap_or_default()))
-        }
+        "%" => format!("{:.0}%", fraction(b) * 100.),
         "USD" => money(b.used),
         "USD/hr" => format!("{}/hr", money(b.used)),
         _ => format!("{} {}", b.used, b.unit),
@@ -109,6 +152,9 @@ pub(super) fn meter(p: &Painter, x: f32, y: f32, width: f32, b: &Bucket) {
     }
 }
 pub(super) fn reason(e: &Entry) -> String {
+    if let Some(note) = e.notice() {
+        return note.into();
+    }
     if let Some(b) = e.primary() {
         if b.id == "aws-projected"
             && let Some(limit) = b.limit
@@ -127,8 +173,9 @@ pub(super) fn reason(e: &Entry) -> String {
     }
     e.status().map_or("No snapshot", |s| s.long_label()).into()
 }
-fn row(ui: &mut Ui, h: f32) -> (Rect, bool) {
+fn row(ui: &mut Ui, e: &Entry, h: f32) -> (Rect, bool) {
     let (r, response) = ui.allocate_exact_size(vec2(ui.available_width(), h), Sense::click());
+    response.widget_info(|| WidgetInfo::labeled(Role::Button, true, e.accessible_name()));
     let response = response.on_hover_cursor(CursorIcon::PointingHand);
     if response.hovered() || response.has_focus() {
         ui.painter().rect_filled(r, 7, HOVER);
@@ -166,7 +213,7 @@ impl Preview {
         let list = Rect::from_min_max(pos2(x - 10., r.top() + 57.), r.max - vec2(12., 12.));
         scroll(ui, list, "alerts", |ui| {
             for (idx, (i, e)) in alerts.iter().enumerate() {
-                let (rect, clicked) = row(ui, list.height() / 3.);
+                let (rect, clicked) = row(ui, e, list.height() / 3.);
                 if clicked {
                     self.detail = Some(*i);
                 }
@@ -253,6 +300,9 @@ impl Preview {
                     _ => Some((i, false)),
                 };
             }
+            resp.widget_info(|| {
+                WidgetInfo::labeled(Role::Button, true, format!("Sort by {title}"))
+            });
             let active = self.sort.is_some_and(|(k, _)| k == i);
             let color = if active {
                 PEACH
@@ -342,6 +392,7 @@ impl Preview {
             for (idx, (i, e)) in rows.iter().enumerate() {
                 let (rect, clicked) = row(
                     ui,
+                    e,
                     (list.height() / (list.height() / 60.).round().max(1.)).clamp(52., 68.),
                 );
                 if !ui.is_rect_visible(rect) {
@@ -457,7 +508,7 @@ impl Preview {
                     );
                     prev = Some(date);
                 }
-                let (rect, clicked) = row(ui, 57.);
+                let (rect, clicked) = row(ui, e, 57.);
                 if clicked {
                     self.detail = Some(index)
                 }
@@ -541,6 +592,8 @@ impl Preview {
                 ui.add_space(10.);
                 if !e.account.enabled {
                     ui.label("This account is disabled.");
+                } else if let Some(note) = e.notice() {
+                    ui.colored_label(GOLD, note);
                 }
                 ScrollArea::vertical().max_height(395.).show(ui, |ui| {
                     for b in e.buckets() {
@@ -581,5 +634,49 @@ impl Preview {
         if result.inner || result.should_close() {
             self.detail = None;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn balance(id: &str, unit: &str, remaining: Option<f64>) -> Bucket {
+        Bucket {
+            id: id.into(),
+            label: "Balance".into(),
+            window: None,
+            used: 0.,
+            remaining,
+            limit: None,
+            unit: unit.into(),
+            reset_at: None,
+            status: Healthy,
+        }
+    }
+    #[test]
+    fn balance_is_not_spend() {
+        for id in [
+            "total-credits",
+            "subscription-credits",
+            "balance-usd",
+            "granted-usd",
+            "topped-up-usd",
+            "credits",
+            "balance",
+        ] {
+            assert_eq!(reading(&balance(id, "USD", Some(42.5))), "$42.50 left");
+        }
+        assert_eq!(
+            reading(&balance("balance-cny", "CNY", Some(23.))),
+            "23.00 CNY left"
+        );
+        assert_eq!(reading(&balance("credits", "USD", None)), "Unknown");
+        assert_eq!(reading(&balance("aws-mtd", "USD", Some(150.))), "$0.00");
+    }
+    #[test]
+    fn percent_and_meter_use_same_numerator() {
+        let b = balance("weekly", "%", Some(38.));
+        assert_eq!(reading(&b), "62%");
+        assert_eq!(fraction(&b), 0.62);
     }
 }

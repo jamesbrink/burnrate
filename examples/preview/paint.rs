@@ -95,6 +95,7 @@ pub fn segment(ui: &Ui, r: Rect, id: &str, labels: &[&str], active: usize) -> us
             r.height() - 6.,
         );
         let resp = click(ui, a, (id, i));
+        resp.widget_info(|| WidgetInfo::selected(Role::Button, true, active == i, name));
         if resp.clicked() {
             value = i;
         }

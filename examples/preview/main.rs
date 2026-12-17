@@ -1,4 +1,4 @@
-//! Read-only Burnrate design preview. Run with scripts/preview.
+//! Snapshot-based Burnrate design preview. Run with scripts/preview.
 mod accounts;
 mod breakdown;
 mod chart;
@@ -47,6 +47,23 @@ struct Data {
 }
 
 fn read<T: serde::de::DeserializeOwned>(args: &[&str]) -> anyhow::Result<T> {
+    // The standard CLI creates the config database on a first launch. A
+    // preview should only run against an existing, current installation.
+    let dir = std::env::var_os("BURNRATE_CONFIG_DIR")
+        .map(PathBuf::from)
+        .or_else(|| {
+            dirs::data_local_dir()
+                .or_else(dirs::config_local_dir)
+                .map(|d| d.join("burnrate"))
+        })
+        .ok_or_else(|| anyhow::anyhow!("Missing config directory"))?;
+    let db = rusqlite::Connection::open_with_flags(
+        dir.join("burnrate.sqlite"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )?;
+    let version: i64 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
+    anyhow::ensure!(version == 7, "Preview requires the current database schema");
+    drop(db);
     let path = std::env::current_exe()?;
     let cli = if path.parent().is_some_and(|p| p.ends_with("Contents/MacOS")) {
         path.with_file_name("burnrate")
@@ -83,7 +100,35 @@ struct Preview {
     data: Option<Data>,
     pending: Option<mpsc::Receiver<Update>>,
     failed: bool,
-    icon: Option<TextureHandle>,
+    #[cfg(target_os = "macos")]
+    opaque: bool,
+}
+
+const TITLE: &str = "Burnrate   ·   Design Preview";
+
+fn logo(ui: &Ui, center: Pos2, size: f32) {
+    let id = Id::unique("preview-icon");
+    let icon = ui
+        .ctx()
+        .data(|d| d.get_temp::<TextureHandle>(id))
+        .unwrap_or_else(|| {
+            let img = image::load_from_memory(include_bytes!("../../icons/128x128.png"))
+                .unwrap()
+                .to_rgba8();
+            let tex = ui.ctx().load_texture(
+                "Burnrate",
+                ColorImage::from_rgba_unmultiplied([128, 128], &img),
+                TextureOptions::LINEAR,
+            );
+            ui.ctx().data_mut(|d| d.insert_temp(id, tex.clone()));
+            tex
+        });
+    ui.painter().image(
+        icon.id(),
+        Rect::from_center_size(center, Vec2::splat(size)),
+        Rect::from_min_max(Pos2::ZERO, pos2(1., 1.)),
+        Color32::WHITE,
+    );
 }
 
 impl Preview {
@@ -107,27 +152,12 @@ impl Preview {
         });
     }
 
-    fn header(&mut self, ui: &mut Ui, r: Rect) {
+    fn header(&mut self, ui: &mut Ui, r: Rect, quick: Rect) {
         let p = ui.painter();
         let y = r.center().y;
         p.rect_filled(r, 0, BAR);
         line(p, r.left_bottom(), r.right_bottom(), RULE);
-        let icon = self.icon.get_or_insert_with(|| {
-            let img = image::load_from_memory(include_bytes!("../../icons/128x128.png"))
-                .unwrap()
-                .to_rgba8();
-            ui.ctx().load_texture(
-                "Burnrate",
-                ColorImage::from_rgba_unmultiplied([128, 128], &img),
-                TextureOptions::LINEAR,
-            )
-        });
-        p.image(
-            icon.id(),
-            Rect::from_center_size(pos2(44., y), Vec2::splat(43.)),
-            Rect::from_min_max(Pos2::ZERO, pos2(1., 1.)),
-            Color32::WHITE,
-        );
+        logo(ui, pos2(44., y), 43.);
         bold(p, 74., y, "Burnrate", 21., TEXT);
         let mut x = 191.;
         for (i, label) in ["Overview", "Resets", "Insights"].iter().enumerate() {
@@ -138,6 +168,7 @@ impl Preview {
                 self.page = i;
             }
             let active = self.page == i;
+            resp.widget_info(|| WidgetInfo::selected(Role::Button, true, active, label));
             let color = if active { PEACH } else { SOFT };
             if active || resp.hovered() {
                 p.rect_filled(tab, 9, if active { rgb(61, 43, 36) } else { HOVER });
@@ -146,8 +177,9 @@ impl Preview {
             bold(p, x + 40., y, label, 14., color);
             x += width + 5.;
         }
-        let quick = area(r.right() - 356., y - 17., 110., 34.);
+
         let resp = click(ui, quick, "quick");
+        resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, "Quick view"));
         box_fill(p, quick, 9, if resp.hovered() { HOVER } else { PANEL });
         centered(p, quick.center(), "Quick view  ⌄", 14., TEXT);
         if resp.clicked() {
@@ -159,7 +191,7 @@ impl Preview {
             "Reload failed".into()
         } else if let Some(d) = &self.data {
             format!(
-                "Snapshot   {}",
+                "Cache read   {}",
                 d.status
                     .generated_at
                     .with_timezone(&Local)
@@ -217,19 +249,31 @@ impl eframe::App for Preview {
     }
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
-        self.show_dropdown(&ctx);
+        #[cfg(target_os = "macos")]
+        if !self.opaque {
+            self.opaque = tray::configure_macos_window_opaque(TITLE);
+        }
+        let quick = area(ui.max_rect().right() - 356., 18., 110., 34.);
+        self.show_dropdown(&ctx, quick);
         if self.dropdown.hidden {
             return;
         }
         let r = ui.max_rect();
+        // Window size limits are in OS points. Constrain keyboard zoom to the
+        // same minimum layout size, including after resizing a zoomed window.
+        let fit = (r.width() / 960.).min(r.height() / 650.);
+        if fit < 0.999 && ctx.zoom_factor() > 1. {
+            ctx.set_zoom_factor((ctx.zoom_factor() * fit).max(1.));
+            return;
+        }
         ui.painter().rect_filled(r, 0, BG);
-        self.header(ui, area(0., 0., r.width(), 70.));
+        self.header(ui, area(0., 0., r.width(), 70.), quick);
         let Some(data) = self.data.take() else {
             centered(
                 ui.painter(),
                 r.center(),
                 if self.failed {
-                    "Could not load the snapshot. Run scripts/preview to rebuild."
+                    "No compatible snapshot. Open Burnrate 0.2.10 first, then reload."
                 } else {
                     "Reading cached usage…"
                 },
@@ -290,7 +334,7 @@ impl eframe::App for Preview {
 fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: ViewportBuilder::default()
-            .with_title("Burnrate   ·   Design Preview")
+            .with_title(TITLE)
             .with_transparent(true)
             .with_inner_size([1260., 830.])
             .with_min_inner_size([960., 650.]),

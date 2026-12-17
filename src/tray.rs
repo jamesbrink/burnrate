@@ -487,6 +487,11 @@ pub(crate) fn configure_macos_cmd_q_hides_to_tray() -> bool {
 /// main window, macOS renders its titlebar completely transparent.
 #[cfg(target_os = "macos")]
 pub(crate) fn configure_macos_main_window_opaque() -> bool {
+    configure_macos_window_opaque("Burnrate")
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn configure_macos_window_opaque(title: &str) -> bool {
     use objc2::MainThreadMarker;
     use objc2_app_kit::{NSApplication, NSColor, NSWindowTitleVisibility};
     use objc2_foundation::NSString;
@@ -495,7 +500,7 @@ pub(crate) fn configure_macos_main_window_opaque() -> bool {
         return false;
     };
     let app = NSApplication::sharedApplication(mtm);
-    let target_title = NSString::from_str("Burnrate");
+    let target_title = NSString::from_str(title);
     for window in app.windows().iter() {
         if window.title().isEqualToString(&target_title) {
             window.setOpaque(true);

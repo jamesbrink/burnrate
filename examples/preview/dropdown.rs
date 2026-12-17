@@ -11,6 +11,7 @@ pub(super) struct Dropdown {
     open: bool,
     close_pass: bool,
     configured: bool,
+    focused: bool,
     quitting: bool,
     position: Option<Pos2>,
     height: f32,
@@ -64,6 +65,7 @@ impl Dropdown {
         self.height = max_h.min(703.);
         self.open = true;
         self.configured = false;
+        self.focused = false;
         self.expanded = None;
         tray::set_hud_open_flag(true);
         ctx.request_repaint();
@@ -82,14 +84,15 @@ impl Dropdown {
         box_fill(&p, r, 18, BAR);
         let x = 19.;
         let w = r.width() - 2. * x;
-        bold(&p, x, 29., "Burnrate", 19., TEXT);
+        logo(ui, pos2(x + 13., 29.), 34.);
+        bold(&p, x + 38., 29., "Burnrate", 19., TEXT);
         let stamp = if failed {
             "Reload failed".to_string()
         } else if busy {
             "Reading snapshot…".into()
         } else if let Some(d) = data {
             format!(
-                "Snapshot   {}",
+                "Cache read   {}",
                 d.status
                     .generated_at
                     .with_timezone(&Local)
@@ -111,6 +114,7 @@ impl Dropdown {
         let footer = r.bottom() - 30.;
         let open = area(x, footer - 17., w, 34.);
         let resp = click(ui, open, "dashboard");
+        resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, "Open dashboard"));
         box_fill(&p, open, 9, if resp.hovered() { RULE } else { HOVER });
         centered(&p, open.center(), "Open dashboard", 14., TEXT);
         glyph(&p, open.right_center() - vec2(18., 0.), 4, SOFT);
@@ -122,13 +126,24 @@ impl Dropdown {
         if self.height >= 440. {
             let band = area(x, top, w, 86.);
             box_fill(&p, band, 12, PANEL);
-            if let Some(h) = &data.history {
-                label(&p, x + 16., top + 24., "Today’s local estimate", 13., SOFT);
+            if let Some(h) = data
+                .history
+                .as_ref()
+                .filter(|h| !h.combined_daily.is_empty())
+            {
+                label(&p, x + 16., top + 24., "7-day local estimate", 13., SOFT);
                 bold(
                     &p,
                     x + 16.,
                     top + 54.,
-                    money(h.total_today_cost_usd),
+                    money(
+                        h.combined_daily
+                            .iter()
+                            .rev()
+                            .take(7)
+                            .map(|d| d.cost_usd)
+                            .sum(),
+                    ),
                     25.,
                     TEXT,
                 );
@@ -204,13 +219,21 @@ impl Dropdown {
         }
         scroll(ui, list, &format!("dropdown-{}", self.filter), |ui| {
             for (i, e) in rows {
-                let (row, resp) =
-                    ui.allocate_exact_size(vec2(ui.available_width(), 60.), Sense::click());
+                let (row, resp) = ui.allocate_exact_size(
+                    vec2(
+                        ui.available_width(),
+                        (list.height() / (list.height() / 60.).round().max(1.)).clamp(53., 65.),
+                    ),
+                    Sense::click(),
+                );
                 let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
                 if resp.clicked() {
                     self.expanded = (self.expanded != Some(i)).then_some(i);
                 }
                 let expanded = self.expanded == Some(i);
+                resp.widget_info(|| {
+                    WidgetInfo::selected(Role::Button, true, expanded, e.accessible_name())
+                });
                 if expanded || resp.hovered() {
                     ui.painter().rect_filled(row, 9, HOVER);
                 }
@@ -260,6 +283,9 @@ impl Dropdown {
                     glyph(p, center, 4, SOFT);
                 }
                 if expanded {
+                    if let Some(note) = e.notice() {
+                        ui.colored_label(GOLD, note);
+                    }
                     for b in e.buckets() {
                         let (sub, _) =
                             ui.allocate_exact_size(vec2(ui.available_width(), 41.), Sense::hover());
@@ -318,6 +344,7 @@ impl Preview {
                 self.detail = None;
                 tray::activate_app();
                 ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+                ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
                 ctx.send_viewport_cmd(ViewportCommand::Focus);
                 ctx.request_repaint();
             }
@@ -352,12 +379,16 @@ impl Preview {
             ctx.send_viewport_cmd(ViewportCommand::RequestPaintWhileHidden);
         }
     }
-    pub fn show_dropdown(&mut self, ctx: &Context) {
+    pub fn show_dropdown(&mut self, ctx: &Context, quick: Rect) {
         self.dropdown.close_pass = false;
         if !self.dropdown.open {
             return;
         }
-        if ctx.input(|i| i.pointer.any_pressed() || i.key_pressed(Key::Escape)) {
+        if ctx.input(|i| {
+            (i.pointer.any_pressed()
+                && !i.pointer.interact_pos().is_some_and(|v| quick.contains(v)))
+                || i.key_pressed(Key::Escape)
+        }) {
             self.dropdown.close(ctx);
             return;
         }
@@ -380,6 +411,13 @@ impl Preview {
             builder,
             |ui, _| {
                 close = ui.input(|i| i.viewport().close_requested() || i.key_pressed(Key::Escape));
+                let focus = ui.input(|i| i.viewport().focused);
+                if focus == Some(true) {
+                    self.dropdown.focused = true;
+                }
+                if focus == Some(false) && self.dropdown.focused {
+                    close = true;
+                }
                 action = self.dropdown.contents(
                     ui,
                     self.data.as_ref(),

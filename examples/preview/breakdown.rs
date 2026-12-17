@@ -261,7 +261,7 @@ struct Session {
     provider: String,
     started: String,
     models: String,
-    usage: String,
+    usage: [String; 4],
     cost: f64,
 }
 #[derive(Default)]
@@ -326,13 +326,12 @@ fn ranked(
                 .map(|m| model_name(m))
                 .collect::<Vec<_>>()
                 .join(", "),
-            usage: format!(
-                "{} input     {} output     {} cache reads     {} cache writes",
+            usage: [
                 tokens(s.input_tokens),
                 tokens(s.output_tokens),
                 tokens(s.cache_read_tokens),
-                tokens(s.cache_creation_tokens)
-            ),
+                tokens(s.cache_creation_tokens),
+            ],
             cost: s.cost_usd,
         })
         .collect())
@@ -438,12 +437,48 @@ impl Costs {
                     label(&clip(0.40, 0.59), x(0.40), y, &s.started, 14., SOFT);
                     label(&clip(0.59, 0.82), x(0.59), y, &s.models, 14., SOFT);
                     right(p, r.right() - 42., y, money(s.cost), 14., TEXT);
-                    glyph(p, r.right_center() - vec2(18., 0.), 4, SOFT);
+                    resp.widget_info(|| {
+                        WidgetInfo::selected(
+                            Role::Button,
+                            true,
+                            self.expanded == Some(i),
+                            format!("{}, {}, {}", s.project, s.started, money(s.cost)),
+                        )
+                    });
                     if self.expanded == Some(i) {
-                        ui.add_space(5.);
-                        ui.label(RichText::new(&s.models).color(TEXT));
-                        ui.label(RichText::new(&s.usage).color(PEACH));
-                        ui.add_space(12.);
+                        let center = r.right_center() - vec2(18., 0.);
+                        for dx in [-4., 4.] {
+                            line(p, center + vec2(dx, -2.), center + vec2(0., 2.), PEACH);
+                        }
+                        let (detail, _) =
+                            ui.allocate_exact_size(vec2(ui.available_width(), 90.), Sense::hover());
+                        let p = ui.painter();
+                        label(
+                            &p.with_clip_rect(detail),
+                            detail.left() + 8.,
+                            detail.top() + 16.,
+                            &s.models,
+                            13.,
+                            SOFT,
+                        );
+                        for (j, name) in [
+                            "Input tokens",
+                            "Output tokens",
+                            "Cache reads",
+                            "Cache writes",
+                        ]
+                        .iter()
+                        .enumerate()
+                        {
+                            let left = x(j as f32 / 4.) + 8.;
+                            label(p, left, detail.top() + 41., name, 12., SOFT);
+                            bold(p, left, detail.top() + 63., &s.usage[j], 17., PEACH);
+                        }
+                        if resp.clicked() {
+                            ui.scroll_to_rect(r.union(detail), None);
+                        }
+                    } else {
+                        glyph(p, r.right_center() - vec2(18., 0.), 4, SOFT);
                     }
                 }
             },
