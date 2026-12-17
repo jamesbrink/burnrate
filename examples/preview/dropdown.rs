@@ -187,18 +187,13 @@ impl Dropdown {
         let accounts = &data.status.accounts;
         let alerts = accounts.iter().filter(|e| e.priority() < 2).count();
         let old = self.filter;
-        self.filter = segment(
+        self.filter = segment_with_badge(
             ui,
             area(x, top, w, 34.),
             "quick-filter",
-            &[
-                "All",
-                &format!("Alerts  {alerts}"),
-                "Quotas",
-                "Cloud",
-                "Local",
-            ],
+            &["All", "Alerts", "Quotas", "Cloud", "Local"],
             self.filter,
+            Some((1, alerts)),
         );
         if old != self.filter {
             self.expanded = None;

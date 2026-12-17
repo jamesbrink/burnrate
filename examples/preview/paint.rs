@@ -83,6 +83,25 @@ pub fn click(ui: &Ui, r: Rect, id: impl std::hash::Hash + std::fmt::Debug) -> Re
     resp
 }
 pub fn segment(ui: &Ui, r: Rect, id: &str, labels: &[&str], active: usize) -> usize {
+    segment_with_badge(ui, r, id, labels, active, None)
+}
+
+fn badge_text(count: usize) -> Option<String> {
+    match count {
+        0 => None,
+        1..=99 => Some(count.to_string()),
+        _ => Some("99+".into()),
+    }
+}
+
+pub fn segment_with_badge(
+    ui: &Ui,
+    r: Rect,
+    id: &str,
+    labels: &[&str],
+    active: usize,
+    badge: Option<(usize, usize)>,
+) -> usize {
     let p = ui.painter();
     p.rect_filled(r, 9, BG);
     let mut value = active;
@@ -95,20 +114,50 @@ pub fn segment(ui: &Ui, r: Rect, id: &str, labels: &[&str], active: usize) -> us
             r.height() - 6.,
         );
         let resp = click(ui, a, (id, i));
-        resp.widget_info(|| WidgetInfo::selected(Role::Button, true, active == i, name));
+        let count = badge.filter(|(index, _)| *index == i).map(|(_, n)| n);
+        resp.widget_info(|| {
+            let accessible = count.map_or_else(|| name.to_string(), |n| format!("{name}, {n}"));
+            WidgetInfo::selected(Role::Button, true, active == i, accessible)
+        });
         if resp.clicked() {
             value = i;
         }
         if i == active || resp.hovered() {
             p.rect_filled(a, 7, if i == active { rgb(53, 58, 68) } else { HOVER });
         }
-        centered(
-            p,
-            a.center(),
-            name,
-            13.,
-            if i == active { TEXT } else { SOFT },
-        );
+        let color = if i == active || resp.hovered() {
+            TEXT
+        } else {
+            SOFT
+        };
+        if let Some(digits) = count.and_then(badge_text) {
+            let width = match digits.len() {
+                1 => 17.,
+                2 => 22.,
+                _ => 28.,
+            };
+            let gap = 6.;
+            let caption = p.layout_no_wrap(name.to_string(), FontId::proportional(13.), color);
+            let start = a.center().x - (caption.size().x + gap + width) * 0.5;
+            let center = pos2(start + caption.size().x + gap + width * 0.5, a.center().y);
+            p.galley(
+                pos2(start, a.center().y - caption.size().y * 0.5),
+                caption,
+                color,
+            );
+            let pill = Rect::from_center_size(center, vec2(width, 17.));
+            p.rect_filled(pill.expand(1.5), 10, GOLD.gamma_multiply(0.12));
+            p.rect_filled(pill, 9, rgb(255, 181, 86));
+            p.text(
+                center,
+                Align2::CENTER_CENTER,
+                digits,
+                strong(11.5),
+                rgb(51, 30, 8),
+            );
+        } else {
+            centered(p, a.center(), name, 13., color);
+        }
     }
     value
 }
@@ -174,4 +223,16 @@ pub fn money(n: f64) -> String {
         out.push(c);
     }
     format!("{out}.{:02}", cents % 100)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn badge_omits_zero_and_fits_large_counts() {
+        assert_eq!(badge_text(0), None);
+        assert_eq!(badge_text(3).as_deref(), Some("3"));
+        assert_eq!(badge_text(12).as_deref(), Some("12"));
+        assert_eq!(badge_text(100).as_deref(), Some("99+"));
+    }
 }
