@@ -31,9 +31,27 @@ cat > "$app/Contents/Info.plist" <<'PLIST'
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>CFBundleVersion</key><string>1</string>
 <key>NSHighResolutionCapable</key><true/>
+<key>NSDocumentsFolderUsageDescription</key>
+<string>Scriber checks local project folders to update usage history and group sessions by repository.</string>
 </dict></plist>
 PLIST
-codesign --force --sign - "$app"
+# Keep the same designated requirement between edits so macOS can remember
+# folder permissions. Sign the embedded CLI separately, before its containing app.
+identity="${APPLE_SIGNING_IDENTITY:-}"
+if [ -n "${BURNRATE_NO_SIGN:-}" ]; then
+    identity=-
+elif [ -z "$identity" ]; then
+    identity="$(security find-identity -v -p codesigning 2>/dev/null \
+        | sed -nE 's/^[[:space:]]*[0-9]+\)[[:space:]]+([0-9A-F]+)[[:space:]]+"(Developer ID Application|Apple Development):.*$/\1/p' \
+        | head -1)"
+fi
+if [ -z "$identity" ] || [ "$identity" = - ]; then
+    echo "Ad hoc preview signature. macOS may repeat folder prompts after rebuilds." >&2
+    identity=-
+fi
+codesign --force --timestamp=none --sign "$identity" --identifier com.jamesbrink.burnrate.preview.cli "$app/Contents/MacOS/burnrate"
+codesign --force --timestamp=none --sign "$identity" "$app"
+codesign --verify --deep --strict "$app"
 set -- "$app" --args "$@"
 if [ -n "${BURNRATE_CONFIG_DIR:-}" ]; then set -- --env "BURNRATE_CONFIG_DIR=$BURNRATE_CONFIG_DIR" "$@"; fi
 if [ -n "${SCRIBER_DIR:-}" ]; then set -- --env "SCRIBER_DIR=$SCRIBER_DIR" "$@"; fi
