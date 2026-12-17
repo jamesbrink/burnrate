@@ -1,9 +1,127 @@
-//! Local month-to-date summaries. The chart's date ranges do not apply here.
-use super::{LocalUsageReport, models::ProviderLocalUsage, paint::*};
+//! Fetch the selected breakdown off the UI thread, only after a drag ends.
+use super::{History, Period, models, paint::*};
+use chrono::{DateTime, Local, NaiveDate};
 use egui::*;
+use scriber::{filter::ResolvedFilter, index::IndexStore};
 
-struct Row<'a> {
-    name: &'a str,
+#[derive(Default)]
+pub(super) struct Details {
+    key: Option<(Period, Option<usize>, usize)>,
+    pending: Option<std::sync::mpsc::Receiver<anyhow::Result<Content>>>,
+    content: Option<Content>,
+    expanded: Option<usize>,
+}
+enum Content {
+    Rows(Vec<Row>),
+    Sessions(Vec<Session>),
+    Activity(Box<[(&'static str, String); 8]>),
+}
+
+fn filter(
+    providers: Vec<String>,
+    bounds: Option<(NaiveDate, NaiveDate)>,
+) -> anyhow::Result<ResolvedFilter> {
+    let mut filter = ResolvedFilter {
+        providers,
+        ..Default::default()
+    };
+    if let Some((a, b)) = bounds {
+        let midnight = |d: NaiveDate| {
+            d.and_hms_opt(0, 0, 0)
+                .and_then(|dt| dt.and_local_timezone(Local).earliest())
+                .map(|dt| dt.timestamp_millis())
+                .ok_or_else(|| anyhow::anyhow!("Invalid local midnight"))
+        };
+        filter.since_ms = Some(midnight(a)?);
+        filter.until_ms = Some(
+            midnight(
+                b.succ_opt()
+                    .ok_or_else(|| anyhow::anyhow!("Invalid end date"))?,
+            )? - 1,
+        );
+    }
+    Ok(filter)
+}
+fn query(f: &ResolvedFilter, tab: usize) -> anyhow::Result<Content> {
+    let db = IndexStore::open()?;
+    let rows = match tab {
+        0 => db
+            .query_projects(None, f, 10)?
+            .into_iter()
+            .map(|v| Row {
+                name: project_name(if v.label.is_empty() {
+                    &v.project
+                } else {
+                    &v.label
+                })
+                .into(),
+                context: count(v.worktree_count as i64, "worktree"),
+                activity: count(v.session_count, "session"),
+                value: v.cost_usd,
+            })
+            .collect(),
+        1 => db
+            .query_model_usage(None, f)?
+            .into_iter()
+            .map(|m| Row {
+                name: model_name(&m.model).into(),
+                context: format!("{} output", tokens(m.output_tokens)),
+                activity: count(m.session_count, "session"),
+                value: m.cost_usd,
+            })
+            .collect(),
+        2 => {
+            let mut tools = std::collections::BTreeMap::new();
+            for row in db.query_tools_aggregate(None, f, 256)? {
+                *tools
+                    .entry(scriber::stats::canonical_tool_name(&row.tool_name))
+                    .or_insert(0i64) += row.count;
+            }
+            let mut rows: Vec<_> = tools
+                .into_iter()
+                .map(|(tool, n)| Row {
+                    name: tool.into(),
+                    context: String::new(),
+                    activity: count(n, "call"),
+                    value: n as f64,
+                })
+                .collect();
+            rows.sort_by(|a, b| b.value.total_cmp(&a.value));
+            rows
+        }
+        3 => {
+            let t = db.query_cost_summary(None, f)?;
+            let s = db.query_summary(f)?;
+            let hit = models::cache_hit_rate_pct(
+                t.input_tokens,
+                t.cache_creation_tokens,
+                t.cache_read_tokens,
+            );
+            return Ok(Content::Activity(Box::new([
+                ("Input tokens", tokens(t.input_tokens)),
+                ("Output tokens", tokens(t.output_tokens)),
+                ("Cache reads", tokens(t.cache_read_tokens)),
+                ("Cache writes", tokens(t.cache_creation_tokens)),
+                (
+                    "Cache hit rate",
+                    hit.map_or_else(|| "—".into(), |v| format!("{v:.1}%")),
+                ),
+                (
+                    "Median turn",
+                    s.median_turn_duration_ms
+                        .map_or_else(|| "—".into(), |v| format!("{:.1} s", v / 1000.)),
+                ),
+                ("Files modified", s.files_modified_count.to_string()),
+                ("Pull requests", s.pr_count.to_string()),
+            ])));
+        }
+        _ => return Ok(Content::Sessions(ranked(&db, f)?)),
+    };
+    Ok(Content::Rows(rows))
+}
+
+struct Row {
+    name: String,
     context: String,
     activity: String,
     value: f64,
@@ -33,15 +151,17 @@ fn model_name(raw: &str) -> &str {
 pub(super) fn show(
     ui: &mut Ui,
     rect: Rect,
-    report: &LocalUsageReport,
-    provider: Option<&ProviderLocalUsage>,
+    report: &History,
+    index: Option<usize>,
+    period: Period,
     tab: &mut usize,
-    costs: &mut Costs,
+    details: &mut Details,
 ) {
+    let provider = index.and_then(|i| report.providers.get(i));
     let p = ui.painter();
     box_fill(p, rect, 14, PANEL);
     let y = rect.top() + 31.;
-    let end = bold(p, rect.left() + 22., y, "Month to date", 17., TEXT).right();
+    let end = bold(p, rect.left() + 22., y, report.caption(period), 17., TEXT).right();
     label(
         p,
         end + 16.,
@@ -59,62 +179,50 @@ pub(super) fn show(
     );
     let list = Rect::from_min_max(rect.min + vec2(20., 60.), rect.max - vec2(20., 12.));
     line(p, list.left_top(), list.right_top(), RULE);
-    if *tab == 4 {
-        costs.show(ui, list, report, provider);
-        return;
+    let key = (period, index, *tab);
+    if details.key != Some(key) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        *details = Details {
+            key: Some(key),
+            pending: Some(rx),
+            ..Default::default()
+        };
+        let providers = provider.map_or_else(Vec::new, |v| v.ids.clone());
+        let span = report.span(period);
+        let bounds =
+            (period != Period::All).then(|| (report.date(span.start), report.date(span.end)));
+        let ctx = ui.ctx().clone();
+        std::thread::spawn(move || {
+            let result = filter(providers, bounds).and_then(|f| query(&f, key.2));
+            if tx.send(result).is_ok() {
+                ctx.request_repaint();
+            }
+        });
     }
-    if *tab == 3 {
-        activity(p, list, report, provider);
-        return;
-    }
-    let rows: Vec<Row<'_>> = match *tab {
-        0 => provider
-            .map_or(&report.top_projects, |v| &v.top_projects)
-            .iter()
-            .map(|project| Row {
-                name: project_name(&project.project),
-                context: count(project.worktree_count as i64, "worktree"),
-                activity: count(project.sessions, "session"),
-                value: project.cost_usd,
-            })
-            .collect(),
-        1 => {
-            // Each source has a truncated distribution. Keep providers distinct
-            // so missing models cannot turn into misleading combined totals.
-            let providers = provider.map_or(report.providers.as_slice(), std::slice::from_ref);
-            let mut models: Vec<_> = providers
-                .iter()
-                .flat_map(|source| {
-                    source.model_distribution.iter().map(|model| Row {
-                        name: model_name(&model.model),
-                        context: source.display_name.clone(),
-                        activity: count(model.sessions, "session"),
-                        value: model.cost_usd,
-                    })
-                })
-                .collect();
-            models.sort_by(|a, b| b.value.total_cmp(&a.value));
-            models
+    if let Some(rx) = &details.pending {
+        match rx.try_recv() {
+            Ok(result) => {
+                details.content = result.ok();
+                details.pending = None;
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                centered(p, list.center(), "Reading local index…", 14., SOFT);
+                return;
+            }
+            Err(_) => details.pending = None,
         }
-        _ => provider
-            .map_or(&report.top_tools, |v| &v.top_tools)
-            .iter()
-            .map(|tool| Row {
-                name: &tool.tool,
-                context: String::new(),
-                activity: count(tool.count, "call"),
-                value: tool.count as f64,
-            })
-            .collect(),
+    }
+    let rows = match &details.content {
+        Some(Content::Rows(rows)) => rows,
+        Some(Content::Activity(values)) => return activity(p, list, values),
+        Some(Content::Sessions(rows)) => return sessions(ui, list, rows, &mut details.expanded),
+        None => {
+            centered(p, list.center(), "Breakdown unavailable", 14., SOFT);
+            return;
+        }
     };
     if rows.is_empty() {
-        centered(
-            p,
-            list.center(),
-            "No activity recorded this month",
-            14.,
-            SOFT,
-        );
+        centered(p, list.center(), "No activity in this range", 14., SOFT);
         return;
     }
     let peak = rows.iter().map(|row| row.value).fold(0., f64::max);
@@ -122,7 +230,7 @@ pub(super) fn show(
     let mut child = ui.new_child(UiBuilder::new().max_rect(list));
     child.spacing_mut().item_spacing.y = 0.;
     ScrollArea::vertical()
-        .id_salt(("breakdown", *tab, provider.map(|v| &v.source_id)))
+        .id_salt(("breakdown", *tab, index, period))
         .show(&mut child, |ui| {
             for row in rows {
                 let (r, resp) =
@@ -137,8 +245,8 @@ pub(super) fn show(
                     p.rect_filled(r, 6, HOVER);
                 }
                 let name = p.with_clip_rect(area(r.left(), r.top(), r.width() * 0.315, height));
-                bold(&name, r.left() + 5., y, row.name, 14., TEXT);
-                label(p, x(0.33), y, row.context, 13., SOFT);
+                bold(&name, r.left() + 5., y, &row.name, 14., TEXT);
+                label(p, x(0.33), y, &row.context, 13., SOFT);
                 let tools = *tab == 2;
                 let start = x(if tools { 0.33 } else { 0.5 });
                 let end = x(if tools { 0.83 } else { 0.70 });
@@ -156,7 +264,7 @@ pub(super) fn show(
                     p,
                     if tools { edge } else { x(0.835) },
                     y,
-                    row.activity,
+                    &row.activity,
                     14.,
                     if tools { TEXT } else { SOFT },
                 );
@@ -176,53 +284,8 @@ fn tokens(n: i64) -> String {
     n.to_string()
 }
 
-fn activity(p: &Painter, r: Rect, h: &LocalUsageReport, scope: Option<&ProviderLocalUsage>) {
-    let hit = scope.map_or_else(
-        || h.cache_hit_rate_pct(),
-        ProviderLocalUsage::cache_hit_rate_pct,
-    );
-    let median = scope.map_or(h.median_turn_duration_ms, |v| v.median_turn_duration_ms);
-    let values = [
-        (
-            "Input tokens",
-            tokens(scope.map_or(h.total_month_input_tokens, |v| v.month_input_tokens)),
-        ),
-        (
-            "Output tokens",
-            tokens(scope.map_or(h.total_month_output_tokens, |v| v.month_output_tokens)),
-        ),
-        (
-            "Cache reads",
-            tokens(scope.map_or(h.total_month_cache_read_tokens, |v| {
-                v.month_cache_read_tokens
-            })),
-        ),
-        (
-            "Cache writes",
-            tokens(scope.map_or(h.total_month_cache_creation_tokens, |v| {
-                v.month_cache_creation_tokens
-            })),
-        ),
-        (
-            "Cache hit rate",
-            hit.map_or_else(|| "—".into(), |v| format!("{v:.1}%")),
-        ),
-        (
-            "Median turn",
-            median.map_or_else(|| "—".into(), |v| format!("{:.1} s", v / 1000.)),
-        ),
-        (
-            "Files modified",
-            scope
-                .map_or(h.total_files_modified, |v| v.files_modified_count)
-                .to_string(),
-        ),
-        (
-            "Pull requests",
-            scope.map_or(h.total_prs, |v| v.pr_count).to_string(),
-        ),
-    ];
-    for (i, (title, value)) in values.into_iter().enumerate() {
+fn activity(p: &Painter, r: Rect, values: &[(&str, String); 8]) {
+    for (i, (title, value)) in values.iter().enumerate() {
         let x = r.left() + 5. + (i % 4) as f32 * r.width() / 4.;
         let y = r.top() + if i < 4 { 0.25 } else { 0.75 } * r.height();
         label(p, x, y - 14., title, 13., SOFT);
@@ -264,48 +327,8 @@ struct Session {
     usage: [String; 4],
     cost: f64,
 }
-#[derive(Default)]
-pub(super) struct Costs {
-    scope: Option<String>,
-    rows: Vec<Session>,
-    pending: Option<std::sync::mpsc::Receiver<Vec<Session>>>,
-    failed: bool,
-    expanded: Option<usize>,
-}
-
-fn sources(source: &str) -> Vec<String> {
-    match source {
-        "claude-code" => vec!["claude".into()],
-        "copilot" => vec!["copilot".into(), "copilot-vscode".into()],
-        "gemini-cli" => vec!["gemini".into()],
-        "roo-code" => vec!["roo".into()],
-        id => vec![id.to_owned()],
-    }
-}
-
-fn ranked(
-    providers: Vec<String>,
-    stamp: chrono::DateTime<chrono::Utc>,
-) -> anyhow::Result<Vec<Session>> {
-    use chrono::{DateTime, Datelike, Local};
-    use scriber::{filter::ResolvedFilter, index::IndexStore};
-    if providers.is_empty() {
-        return Ok(vec![]);
-    }
-    let first = stamp
-        .with_timezone(&Local)
-        .date_naive()
-        .with_day(1)
-        .and_then(|d| d.and_hms_opt(0, 0, 0))
-        .and_then(|v| v.and_local_timezone(Local).earliest())
-        .ok_or_else(|| anyhow::anyhow!("No local month boundary"))?;
-    let filter = ResolvedFilter {
-        providers,
-        since_ms: Some(first.timestamp_millis()),
-        until_ms: Some(stamp.timestamp_millis()),
-        ..Default::default()
-    };
-    let rows = IndexStore::open()?.query_cost_per_session(None, &filter, 10)?;
+fn ranked(db: &IndexStore, filter: &ResolvedFilter) -> anyhow::Result<Vec<Session>> {
+    let rows = db.query_cost_per_session(None, filter, 10)?;
     Ok(rows
         .into_iter()
         .map(|s| Session {
@@ -316,10 +339,10 @@ fn ranked(
                 .and_then(DateTime::from_timestamp_millis)
                 .map(|d| {
                     d.with_timezone(&Local)
-                        .format("%b %-d, %-I:%M %p")
+                        .format("%b %-d %Y, %-I:%M %p")
                         .to_string()
                 })
-                .unwrap_or_default(),
+                .unwrap_or_else(|| "Undated".into()),
             models: s
                 .models
                 .iter()
@@ -336,152 +359,94 @@ fn ranked(
         })
         .collect())
 }
-impl Costs {
-    fn show(
-        &mut self,
-        ui: &mut Ui,
-        list: Rect,
-        h: &LocalUsageReport,
-        source: Option<&ProviderLocalUsage>,
-    ) {
-        let scope = source.map_or("all", |s| s.source_id.as_str());
-        if self.scope.as_deref() != Some(scope) {
-            let providers = source
-                .map_or(h.providers.as_slice(), std::slice::from_ref)
-                .iter()
-                .flat_map(|s| sources(&s.source_id))
-                .collect();
-            let (tx, rx) = std::sync::mpsc::channel();
-            *self = Self {
-                scope: Some(scope.to_owned()),
-                pending: Some(rx),
-                ..Default::default()
-            };
-            let ctx = ui.ctx().clone();
-            let stamp = h.generated_at;
-            std::thread::spawn(move || {
-                if let Ok(rows) = ranked(providers, stamp) {
-                    _ = tx.send(rows);
-                }
-                drop(tx);
-                ctx.request_repaint();
-            });
-        }
-        if let Some(rx) = &self.pending {
-            match rx.try_recv() {
-                Ok(rows) => {
-                    self.rows = rows;
-                    self.pending = None;
-                }
-                Err(std::sync::mpsc::TryRecvError::Empty) => {
-                    centered(
-                        ui.painter(),
-                        list.center(),
-                        "Reading session costs…",
-                        14.,
-                        SOFT,
-                    );
-                    return;
-                }
-                Err(_) => {
-                    self.failed = true;
-                    self.pending = None;
-                }
-            }
-        }
-        if self.rows.is_empty() {
-            centered(
-                ui.painter(),
-                list.center(),
-                if self.failed {
-                    "Session costs unavailable"
-                } else {
-                    "No sessions started this month"
-                },
-                14.,
-                SOFT,
-            );
-            return;
-        }
-        label(
+fn sessions(ui: &mut Ui, list: Rect, rows: &[Session], expanded: &mut Option<usize>) {
+    if rows.is_empty() {
+        centered(
             ui.painter(),
-            list.left() + 5.,
-            list.top() + 19.,
-            "Top 10 by estimated cost among sessions started this month",
-            13.,
+            list.center(),
+            "No sessions with token usage in this range",
+            14.,
             SOFT,
         );
-        super::accounts::scroll(
-            ui,
-            Rect::from_min_max(list.min + vec2(0., 38.), list.max),
-            &format!("costs-{scope}"),
-            |ui| {
-                for (i, s) in self.rows.iter().enumerate() {
-                    let (r, resp) =
-                        ui.allocate_exact_size(vec2(ui.available_width(), 44.), Sense::click());
-                    let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
-                    if resp.clicked() {
-                        self.expanded = (self.expanded != Some(i)).then_some(i);
-                    }
-                    let p = ui.painter();
-                    if resp.hovered() || self.expanded == Some(i) {
-                        p.rect_filled(r, 7, HOVER);
-                    }
-                    let y = r.center().y;
-                    let x = |f: f32| r.left() + f * r.width();
-                    let clip = |a: f32, b: f32| {
-                        p.with_clip_rect(area(x(a), r.top(), x(b) - x(a) - 8., 44.))
-                    };
-                    bold(&clip(0., 0.25), x(0.) + 6., y, &s.project, 14., TEXT);
-                    label(&clip(0.25, 0.40), x(0.25), y, &s.provider, 14., SOFT);
-                    label(&clip(0.40, 0.59), x(0.40), y, &s.started, 14., SOFT);
-                    label(&clip(0.59, 0.82), x(0.59), y, &s.models, 14., SOFT);
-                    right(p, r.right() - 42., y, money(s.cost), 14., TEXT);
-                    resp.widget_info(|| {
-                        WidgetInfo::selected(
-                            Role::Button,
-                            true,
-                            self.expanded == Some(i),
-                            format!("{}, {}, {}", s.project, s.started, money(s.cost)),
-                        )
-                    });
-                    if self.expanded == Some(i) {
-                        let center = r.right_center() - vec2(18., 0.);
-                        for dx in [-4., 4.] {
-                            line(p, center + vec2(dx, -2.), center + vec2(0., 2.), PEACH);
-                        }
-                        let (detail, _) =
-                            ui.allocate_exact_size(vec2(ui.available_width(), 90.), Sense::hover());
-                        let p = ui.painter();
-                        label(
-                            &p.with_clip_rect(detail),
-                            detail.left() + 8.,
-                            detail.top() + 16.,
-                            &s.models,
-                            13.,
-                            SOFT,
-                        );
-                        for (j, name) in [
-                            "Input tokens",
-                            "Output tokens",
-                            "Cache reads",
-                            "Cache writes",
-                        ]
-                        .iter()
-                        .enumerate()
-                        {
-                            let left = x(j as f32 / 4.) + 8.;
-                            label(p, left, detail.top() + 41., name, 12., SOFT);
-                            bold(p, left, detail.top() + 63., &s.usage[j], 17., PEACH);
-                        }
-                        if resp.clicked() {
-                            ui.scroll_to_rect(r.union(detail), None);
-                        }
-                    } else {
-                        glyph(p, r.right_center() - vec2(18., 0.), 4, SOFT);
-                    }
-                }
-            },
-        );
+        return;
     }
+    label(
+        ui.painter(),
+        list.left() + 5.,
+        list.top() + 19.,
+        "Top 10 sessions by estimated cost",
+        13.,
+        SOFT,
+    );
+    super::accounts::scroll(
+        ui,
+        Rect::from_min_max(list.min + vec2(0., 38.), list.max),
+        "ranked-sessions",
+        |ui| {
+            for (i, s) in rows.iter().enumerate() {
+                let (r, resp) =
+                    ui.allocate_exact_size(vec2(ui.available_width(), 44.), Sense::click());
+                let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+                if resp.clicked() {
+                    *expanded = (*expanded != Some(i)).then_some(i);
+                }
+                let p = ui.painter();
+                if resp.hovered() || *expanded == Some(i) {
+                    p.rect_filled(r, 7, HOVER);
+                }
+                let y = r.center().y;
+                let x = |f: f32| r.left() + f * r.width();
+                let clip =
+                    |a: f32, b: f32| p.with_clip_rect(area(x(a), r.top(), x(b) - x(a) - 8., 44.));
+                bold(&clip(0., 0.25), x(0.) + 6., y, &s.project, 14., TEXT);
+                label(&clip(0.25, 0.40), x(0.25), y, &s.provider, 14., SOFT);
+                label(&clip(0.40, 0.59), x(0.40), y, &s.started, 14., SOFT);
+                label(&clip(0.59, 0.82), x(0.59), y, &s.models, 14., SOFT);
+                right(p, r.right() - 42., y, money(s.cost), 14., TEXT);
+                resp.widget_info(|| {
+                    WidgetInfo::selected(
+                        Role::Button,
+                        true,
+                        *expanded == Some(i),
+                        format!("{}, {}, {}", s.project, s.started, money(s.cost)),
+                    )
+                });
+                if *expanded == Some(i) {
+                    let center = r.right_center() - vec2(18., 0.);
+                    for dx in [-4., 4.] {
+                        line(p, center + vec2(dx, -2.), center + vec2(0., 2.), PEACH);
+                    }
+                    let (detail, _) =
+                        ui.allocate_exact_size(vec2(ui.available_width(), 90.), Sense::hover());
+                    let p = ui.painter();
+                    label(
+                        &p.with_clip_rect(detail),
+                        detail.left() + 8.,
+                        detail.top() + 16.,
+                        &s.models,
+                        13.,
+                        SOFT,
+                    );
+                    for (j, name) in [
+                        "Input tokens",
+                        "Output tokens",
+                        "Cache reads",
+                        "Cache writes",
+                    ]
+                    .iter()
+                    .enumerate()
+                    {
+                        let left = x(j as f32 / 4.) + 8.;
+                        label(p, left, detail.top() + 41., name, 12., SOFT);
+                        bold(p, left, detail.top() + 63., &s.usage[j], 17., PEACH);
+                    }
+                    if resp.clicked() {
+                        ui.scroll_to_rect(r.union(detail), None);
+                    }
+                } else {
+                    glyph(p, r.right_center() - vec2(18., 0.), 4, SOFT);
+                }
+            }
+        },
+    );
 }

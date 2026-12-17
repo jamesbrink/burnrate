@@ -132,7 +132,7 @@ impl Dropdown {
             if let Some(h) = data
                 .history
                 .as_ref()
-                .filter(|h| !h.combined_daily.is_empty())
+                .filter(|h| !h.combined.daily.is_empty())
             {
                 label(&p, x + 16., top + 24., "7-day local estimate", 13., SOFT);
                 bold(
@@ -140,7 +140,8 @@ impl Dropdown {
                     x + 16.,
                     top + 54.,
                     money(
-                        h.combined_daily
+                        h.combined
+                            .daily
                             .iter()
                             .rev()
                             .take(7)
@@ -150,7 +151,7 @@ impl Dropdown {
                     25.,
                     TEXT,
                 );
-                let days: Vec<_> = h.combined_daily.iter().rev().take(7).collect();
+                let days: Vec<_> = h.combined.daily.iter().rev().take(7).collect();
                 let peak = days.iter().map(|d| d.cost_usd).fold(1., f64::max);
                 let pts: Vec<_> = days
                     .iter()

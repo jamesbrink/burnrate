@@ -1,7 +1,10 @@
 //! Snapshot-based Burnrate design preview. Run with scripts/preview.
 mod accounts;
 mod breakdown;
+mod brush;
 mod chart;
+mod history;
+use history::{History, Period, Span};
 mod dropdown;
 #[allow(dead_code)]
 #[path = "../../src/models.rs"]
@@ -21,9 +24,7 @@ mod tray;
 
 use chrono::{DateTime, Local, Utc};
 use egui::*;
-use models::{
-    AccountView, LocalUsageReport, SnapshotStatus, UsageBucketSnapshot as Bucket, UsageSnapshot,
-};
+use models::{AccountView, SnapshotStatus, UsageBucketSnapshot as Bucket, UsageSnapshot};
 use paint::*;
 use serde::Deserialize;
 use std::{path::PathBuf, process::Command, sync::mpsc, time::Duration};
@@ -43,7 +44,7 @@ struct Snapshot {
 
 struct Data {
     status: Snapshot,
-    history: Option<LocalUsageReport>,
+    history: Option<History>,
 }
 
 fn read<T: serde::de::DeserializeOwned>(args: &[&str]) -> anyhow::Result<T> {
@@ -81,7 +82,7 @@ fn read<T: serde::de::DeserializeOwned>(args: &[&str]) -> anyhow::Result<T> {
 
 enum Update {
     Accounts(Snapshot),
-    History(Option<Box<LocalUsageReport>>),
+    History(Option<Box<History>>),
 }
 
 #[derive(Default)]
@@ -90,11 +91,11 @@ struct Preview {
     sort: Option<(usize, bool)>,
     page: usize,
     breakdown_tab: usize,
-    costs: breakdown::Costs,
+    details: breakdown::Details,
     filter: usize,
     query: String,
     detail: Option<usize>,
-    fortnight: bool,
+    brush: brush::Brush,
     sessions: bool,
     source: Option<usize>,
     data: Option<Data>,
@@ -142,9 +143,10 @@ impl Preview {
                     return;
                 }
                 ctx.request_repaint();
-                let history = read::<LocalUsageReport>(&["insights"])
+                let history = read::<models::AppSettings>(&["settings", "get"])
                     .ok()
-                    .filter(|h| h.available);
+                    .filter(|settings| settings.local_insights)
+                    .and_then(|_| history::load().ok());
                 _ = tx.send(Update::History(history.map(Box::new)));
             }
             drop(tx);
@@ -196,7 +198,7 @@ impl Preview {
         right(p, r.right() - 76., y, stamp, 13., SOFT);
         let refresh = area(r.right() - 62., y - 17., 34., 34.);
         let resp = click(ui, refresh, "reload")
-            .on_hover_text("Reload cached accounts and local usage. No provider requests.");
+            .on_hover_text("Reload cached accounts and update local history with Scriber.");
         box_fill(p, refresh, 9, if resp.hovered() { HOVER } else { PANEL });
         glyph(p, refresh.center(), 3, TEXT);
         if resp.clicked() && self.pending.is_none() {
@@ -225,7 +227,8 @@ impl eframe::App for Preview {
                     if let Some(data) = self.data.as_mut() {
                         data.history = history.map(|h| *h);
                     }
-                    self.costs = Default::default();
+                    self.details = Default::default();
+                    self.brush.cancel();
                     self.source = None;
                     self.failed = false;
                     self.pending = None;
