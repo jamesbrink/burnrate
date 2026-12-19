@@ -200,6 +200,9 @@ pub fn load() -> anyhow::Result<History> {
         scriber::scriber_dir()?.join("index.db"),
         OpenFlags::SQLITE_OPEN_READ_ONLY,
     )?;
+    // A short-lived aggregate: do not keep a large page cache or mapping around.
+    let _ = db.pragma_update(None, "cache_size", -512);
+    let _ = db.pragma_update(None, "mmap_size", 0);
     aggregate(&db, Local::now().date_naive())
 }
 fn aggregate(db: &Connection, today: NaiveDate) -> anyhow::Result<History> {

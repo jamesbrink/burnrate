@@ -28,6 +28,9 @@ impl Details {
             self.invalidate();
         }
     }
+    pub(super) fn browsing(&self) -> bool {
+        self.browser.is_open()
+    }
     pub(super) fn invalidate(&mut self) {
         self.pinned = None;
         self.key = None;
@@ -632,7 +635,7 @@ mod tests {
             combined: Default::default(),
         }))
         .unwrap();
-        workspace.poll_history(&Context::default(), true);
+        workspace.poll_history(&Context::default(), true, true);
         assert!(workspace.details.key.is_none());
         assert!(workspace.details.content.is_none());
         assert!(workspace.source.is_none());

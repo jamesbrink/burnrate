@@ -493,6 +493,9 @@ pub struct AppSettings {
     /// What to display next to the menu-bar icon (macOS). Default: StatusBadge.
     #[serde(default)]
     pub menubar_display: MenuBarDisplay,
+    /// Whether the menu-bar popover opens in its compact layout. Default: false.
+    #[serde(default)]
+    pub compact_hud: bool,
 }
 
 impl Default for AppSettings {
@@ -516,6 +519,7 @@ impl Default for AppSettings {
             auto_check_updates: true,
             auto_install_updates: true,
             menubar_display: MenuBarDisplay::default(),
+            compact_hud: false,
         }
     }
 }

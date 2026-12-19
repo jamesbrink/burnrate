@@ -20,7 +20,7 @@ use crate::{
     },
 };
 
-const LATEST_SCHEMA_VERSION: i64 = 7;
+const LATEST_SCHEMA_VERSION: i64 = 8;
 
 #[derive(Debug, Clone)]
 pub(crate) struct PersistedSnapshot {
@@ -68,6 +68,9 @@ impl ConfigStore {
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
+        // The config database is a few dozen KB: keep its page cache and WAL tiny.
+        conn.pragma_update(None, "cache_size", -256)?;
+        conn.pragma_update(None, "wal_autocheckpoint", 64)?;
 
         let schema_version: i64 =
             conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
@@ -523,6 +526,18 @@ fn run_migrations(conn: &mut Connection) -> Result<()> {
         )?;
         tx.commit()?;
     }
+    if version < 8 {
+        let tx = conn.transaction()?;
+        tx.execute_batch(
+            r#"
+            ALTER TABLE app_settings ADD COLUMN compact_hud INTEGER NOT NULL DEFAULT 0
+                CHECK (compact_hud IN (0, 1));
+
+            PRAGMA user_version = 8;
+            "#,
+        )?;
+        tx.commit()?;
+    }
     Ok(())
 }
 
@@ -586,7 +601,8 @@ fn load_settings(conn: &Connection) -> Result<AppSettings> {
                 notify_on_errors,
                 menubar_display,
                 auto_check_updates,
-                auto_install_updates
+                auto_install_updates,
+                compact_hud
             FROM app_settings
             WHERE id = 1
             "#,
@@ -611,6 +627,7 @@ fn load_settings(conn: &Connection) -> Result<AppSettings> {
                     row.get::<_, String>(15)?,
                     row.get::<_, i64>(16)?,
                     row.get::<_, i64>(17)?,
+                    row.get::<_, i64>(18)?,
                 ))
             },
         )
@@ -635,6 +652,7 @@ fn load_settings(conn: &Connection) -> Result<AppSettings> {
         menubar_display,
         auto_check_updates,
         auto_install_updates,
+        compact_hud,
     )) = row
     else {
         return Ok(AppSettings::default());
@@ -660,6 +678,7 @@ fn load_settings(conn: &Connection) -> Result<AppSettings> {
         auto_check_updates: int_to_bool(auto_check_updates),
         auto_install_updates: int_to_bool(auto_install_updates),
         menubar_display: from_wire(&menubar_display).unwrap_or_default(),
+        compact_hud: int_to_bool(compact_hud),
     })
 }
 
@@ -799,9 +818,10 @@ fn save_config_tx(tx: &Transaction<'_>, config: &AppConfig) -> Result<()> {
             notify_on_errors,
             menubar_display,
             auto_check_updates,
-            auto_install_updates
+            auto_install_updates,
+            compact_hud
         )
-        VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)
+        VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)
         ON CONFLICT(id) DO UPDATE SET
             hide_from_dock = excluded.hide_from_dock,
             start_in_tray = excluded.start_in_tray,
@@ -820,7 +840,8 @@ fn save_config_tx(tx: &Transaction<'_>, config: &AppConfig) -> Result<()> {
             notify_on_errors = excluded.notify_on_errors,
             menubar_display = excluded.menubar_display,
             auto_check_updates = excluded.auto_check_updates,
-            auto_install_updates = excluded.auto_install_updates
+            auto_install_updates = excluded.auto_install_updates,
+            compact_hud = excluded.compact_hud
         "#,
         params![
             bool_to_int(config.settings.hide_from_dock),
@@ -841,6 +862,7 @@ fn save_config_tx(tx: &Transaction<'_>, config: &AppConfig) -> Result<()> {
             to_wire(&config.settings.menubar_display)?,
             bool_to_int(config.settings.auto_check_updates),
             bool_to_int(config.settings.auto_install_updates),
+            bool_to_int(config.settings.compact_hud),
         ],
     )?;
 
@@ -1334,5 +1356,108 @@ mod tests {
         );
         assert!(!reloaded.settings.auto_check_updates);
         assert!(!reloaded.settings.auto_install_updates);
+    }
+
+    #[test]
+    fn migrates_v7_database_to_v8_and_round_trips_compact_hud() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("burnrate-v7.sqlite");
+        let legacy = dir.path().join("accounts.json");
+
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                r#"
+                CREATE TABLE app_settings (
+                    id INTEGER PRIMARY KEY CHECK (id = 1),
+                    hide_from_dock INTEGER NOT NULL,
+                    update_channel TEXT NOT NULL,
+                    tray_scale REAL NOT NULL,
+                    local_insights INTEGER NOT NULL DEFAULT 1,
+                    start_in_tray INTEGER NOT NULL DEFAULT 1,
+                    theme TEXT NOT NULL DEFAULT 'system',
+                    default_refresh_secs INTEGER NOT NULL DEFAULT 300,
+                    insights_refresh_secs INTEGER NOT NULL DEFAULT 600,
+                    aws_default_policy_json TEXT NOT NULL DEFAULT '{"mode":"interval","seconds":86400}',
+                    aws_monthly_request_cap INTEGER NOT NULL DEFAULT 60,
+                    warning_threshold_pct REAL NOT NULL DEFAULT 20.0,
+                    critical_threshold_pct REAL NOT NULL DEFAULT 5.0,
+                    notifications_enabled INTEGER NOT NULL DEFAULT 1,
+                    default_notification_threshold_pct REAL NOT NULL DEFAULT 80.0,
+                    notify_on_errors INTEGER NOT NULL DEFAULT 1,
+                    menubar_display TEXT NOT NULL DEFAULT 'status-badge',
+                    auto_check_updates INTEGER NOT NULL DEFAULT 1,
+                    auto_install_updates INTEGER NOT NULL DEFAULT 1
+                );
+                INSERT INTO app_settings (id, hide_from_dock, update_channel, tray_scale)
+                VALUES (1, 1, 'stable', 1.0);
+                CREATE TABLE accounts (
+                    id TEXT PRIMARY KEY,
+                    provider TEXT NOT NULL,
+                    label TEXT NOT NULL,
+                    enabled INTEGER NOT NULL,
+                    auto_detected INTEGER NOT NULL,
+                    credential_path TEXT,
+                    endpoint_override TEXT,
+                    secret_storage TEXT NOT NULL,
+                    keyring_account TEXT,
+                    plaintext_secret TEXT,
+                    email TEXT,
+                    config_dir TEXT,
+                    aws_profile TEXT,
+                    aws_region TEXT,
+                    aws_monthly_budget_usd REAL,
+                    order_index INTEGER,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    copilot_plan TEXT,
+                    copilot_custom_limit REAL,
+                    refresh_policy_json TEXT NOT NULL DEFAULT '{"mode":"inherit"}',
+                    monthly_budget_usd REAL,
+                    notification_config_json TEXT NOT NULL DEFAULT '{}'
+                );
+                CREATE TABLE aws_categories (
+                    account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+                    position INTEGER NOT NULL,
+                    id TEXT NOT NULL,
+                    label TEXT NOT NULL,
+                    enabled INTEGER NOT NULL,
+                    filter_json TEXT NOT NULL,
+                    group_by_json TEXT,
+                    PRIMARY KEY (account_id, id)
+                );
+                CREATE TABLE snapshot_cache (
+                    account_id TEXT PRIMARY KEY,
+                    snapshot_json TEXT NOT NULL,
+                    fetched_at_ms INTEGER NOT NULL,
+                    account_revision_ms INTEGER NOT NULL
+                );
+                CREATE TABLE aws_api_usage (
+                    month_key TEXT PRIMARY KEY,
+                    request_count INTEGER NOT NULL DEFAULT 0
+                );
+                PRAGMA user_version = 7;
+                "#,
+            )
+            .unwrap();
+        }
+
+        let store = ConfigStore::open_at(db_path.clone(), legacy.clone()).unwrap();
+        let version: i64 = store
+            .conn
+            .lock()
+            .unwrap()
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, 8);
+        let mut cfg = store.load_config().unwrap();
+        assert!(!cfg.settings.compact_hud);
+
+        cfg.settings.compact_hud = true;
+        store.save_config(&cfg).unwrap();
+        drop(store);
+
+        let reopened = ConfigStore::open_at(db_path, legacy).unwrap();
+        assert!(reopened.load_config().unwrap().settings.compact_hud);
     }
 }

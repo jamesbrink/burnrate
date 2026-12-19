@@ -44,6 +44,7 @@ pub(crate) fn maybe_run(args: &[String]) -> Option<i32> {
             print_root_help();
             Some(0)
         }
+        crate::insights::WORKER_COMMAND => Some(crate::insights::run_worker_main(&args[2..])),
         "debug" => Some(debug::run(&args[2..])),
         "mcp" => Some(mcp::run_stdio(&args[2..])),
         "status" | "alerts" | "refresh" | "accounts" | "insights" | "aws-budget"
@@ -109,6 +110,8 @@ fn run_subcommand(cmd: &str, args: &[String]) -> i32 {
 
 fn run_async_command(cmd: &str, args: &[String]) -> Result<()> {
     let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .max_blocking_threads(4)
         .enable_all()
         .build()
         .context("failed to build Tokio runtime")?;

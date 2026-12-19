@@ -9,6 +9,46 @@ use crate::models::{LocalDailyUsage, ProviderKind, SnapshotStatus, UsageBucketSn
 
 use super::{format, theme::Palette};
 
+/// A spinner that repaints at ~20 FPS instead of every frame, and not at all
+/// while the window is occluded or minimized (`egui::Spinner` requests a
+/// repaint on every frame, which keeps the GPU busy for a progress glyph).
+pub(crate) fn throttled_spinner(ui: &mut Ui) {
+    let size = ui.style().spacing.interact_size.y;
+    let (rect, _) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
+    let color = ui.visuals().strong_text_color();
+    paint_throttled_spinner(ui, rect, color);
+}
+
+pub(crate) fn paint_throttled_spinner(ui: &Ui, rect: Rect, color: Color32) {
+    if !ui.is_rect_visible(rect) {
+        return;
+    }
+    let hidden = ui.input(|i| {
+        let viewport = i.viewport();
+        viewport.occluded == Some(true) || viewport.minimized == Some(true)
+    });
+    let (start, sweep) = if hidden {
+        (0.0_f64, 200.0_f64.to_radians())
+    } else {
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_millis(50));
+        let time = ui.input(|i| i.time);
+        (
+            time * std::f64::consts::TAU,
+            240.0_f64.to_radians() * time.sin(),
+        )
+    };
+    let radius = (rect.height() / 2.0 - 2.0).max(1.0);
+    let points: Vec<Pos2> = (0..=20)
+        .map(|i| {
+            let angle = start + sweep * f64::from(i) / 20.0;
+            rect.center() + radius * Vec2::new(angle.cos() as f32, angle.sin() as f32)
+        })
+        .collect();
+    ui.painter()
+        .add(egui::Shape::line(points, Stroke::new(3.0, color)));
+}
+
 pub(crate) fn card_frame(palette: Palette) -> Frame {
     Frame::NONE
         .fill(palette.bg_card)

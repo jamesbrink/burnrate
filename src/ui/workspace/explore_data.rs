@@ -49,6 +49,8 @@ pub fn load(f: &ResolvedFilter) -> anyhow::Result<Catalog> {
         })
         .ok_or_else(|| anyhow::anyhow!("Missing Scriber directory"))?;
     let db = Connection::open_with_flags(dir.join("index.db"), OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let _ = db.pragma_update(None, "cache_size", -512);
+    let _ = db.pragma_update(None, "mmap_size", 0);
     aggregate(&db, f, Local::now().date_naive())
 }
 

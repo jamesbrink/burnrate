@@ -1018,7 +1018,7 @@ pub(crate) fn render_login_window(
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 6.0;
                             if login.error.is_none() {
-                                ui.spinner();
+                                widgets::throttled_spinner(ui);
                             }
                             ui.label(RichText::new(method_note).size(12.0).color(palette.fg_soft));
                         });

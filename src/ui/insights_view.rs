@@ -82,7 +82,7 @@ pub(crate) fn render_insights(
         widgets::card_frame(palette).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
-                ui.spinner();
+                widgets::throttled_spinner(ui);
                 ui.label("Indexing local session history via scriber…");
             });
         });

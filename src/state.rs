@@ -252,6 +252,15 @@ impl AppState {
         })
     }
 
+    /// Persist only the menu-bar popover layout so a concurrent settings edit
+    /// from the CLI/IPC is never overwritten by a stale in-memory copy.
+    pub(crate) fn set_compact_hud(&self, compact: bool) -> Result<AppSettings> {
+        self.update_config(|config| {
+            config.settings.compact_hud = compact;
+            Ok(config.settings.clone())
+        })
+    }
+
     fn update_config<R>(&self, update: impl FnOnce(&mut AppConfig) -> Result<R>) -> Result<R> {
         let mut current = self.config.lock().expect("config lock");
         let (next, result) = self.config_store.update_config_atomic(update)?;

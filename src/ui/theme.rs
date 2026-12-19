@@ -206,6 +206,48 @@ fn system_theme(pref: ThemePreference) -> SystemTheme {
     }
 }
 
+/// Load a font file. Files under `/System/Library/Fonts/` live on macOS's sealed,
+/// read-only system volume and cannot change while mapped, so they are mapped
+/// into memory as clean shared pages instead of being copied onto the heap
+/// (about 12 MB of dirty memory for SF and Helvetica Neue).
+fn load_system_font_data(path: &str) -> Option<egui::FontData> {
+    #[cfg(target_os = "macos")]
+    if path.starts_with("/System/Library/Fonts/")
+        && let Some(bytes) = map_read_only(path)
+    {
+        return Some(egui::FontData::from_static(bytes));
+    }
+    std::fs::read(path).ok().map(egui::FontData::from_owned)
+}
+
+#[cfg(target_os = "macos")]
+fn map_read_only(path: &str) -> Option<&'static [u8]> {
+    use std::os::fd::AsRawFd;
+
+    let file = std::fs::File::open(path).ok()?;
+    let len = usize::try_from(file.metadata().ok()?.len()).ok()?;
+    if len == 0 {
+        return None;
+    }
+    // SAFETY: a private, read-only mapping of a file on the sealed system volume.
+    // The mapping is intentionally never unmapped, so the slice is valid for the
+    // rest of the process; the file descriptor may be closed after mmap.
+    unsafe {
+        let ptr = libc::mmap(
+            std::ptr::null_mut(),
+            len,
+            libc::PROT_READ,
+            libc::MAP_PRIVATE,
+            file.as_raw_fd(),
+            0,
+        );
+        if ptr == libc::MAP_FAILED {
+            return None;
+        }
+        Some(std::slice::from_raw_parts(ptr.cast::<u8>(), len))
+    }
+}
+
 /// Loads the OS's native UI font (`SF Pro` on macOS, `Inter` / `DejaVu Sans` on
 /// Linux) into `egui::FontDefinitions` so Burnrate reads like a native desktop app.
 /// Falls back cleanly to egui's bundled font if no system font file is readable.
@@ -228,11 +270,10 @@ pub(crate) fn install_system_fonts(ctx: &egui::Context) {
 
     let mut fonts = egui::FontDefinitions::default();
     for path in CANDIDATES {
-        if let Ok(bytes) = std::fs::read(path) {
-            fonts.font_data.insert(
-                "system_ui".to_owned(),
-                std::sync::Arc::new(egui::FontData::from_owned(bytes)),
-            );
+        if let Some(data) = load_system_font_data(path) {
+            fonts
+                .font_data
+                .insert("system_ui".to_owned(), std::sync::Arc::new(data));
             fonts
                 .families
                 .entry(egui::FontFamily::Proportional)
@@ -242,8 +283,7 @@ pub(crate) fn install_system_fonts(ctx: &egui::Context) {
         }
     }
     let mut bold = fonts.families[&egui::FontFamily::Proportional].clone();
-    if let Ok(bytes) = std::fs::read("/System/Library/Fonts/HelveticaNeue.ttc") {
-        let mut medium = egui::FontData::from_owned(bytes);
+    if let Some(mut medium) = load_system_font_data("/System/Library/Fonts/HelveticaNeue.ttc") {
         medium.index = 1;
         fonts.font_data.insert("headline".into(), medium.into());
         bold.insert(0, "headline".into());
@@ -353,6 +393,24 @@ pub(crate) fn apply_theme(ctx: &egui::Context, palette: Palette) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_font_files_are_skipped() {
+        assert!(load_system_font_data("/System/Library/Fonts/does-not-exist.ttf").is_none());
+        assert!(load_system_font_data("/nonexistent/font.ttf").is_none());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn system_fonts_are_mapped_not_copied() {
+        let path = "/System/Library/Fonts/Helvetica.ttc";
+        if !std::path::Path::new(path).exists() {
+            return;
+        }
+        let mapped = map_read_only(path).expect("system font maps read-only");
+        assert_eq!(mapped, std::fs::read(path).unwrap().as_slice());
+        assert!(load_system_font_data(path).is_some());
+    }
 
     fn srgb_to_linear(channel: u8) -> f64 {
         let c = f64::from(channel) / 255.0;

@@ -59,9 +59,10 @@ impl Workspace {
         };
         let y = c.y - if button.is_some() { 38. } else { 12. };
         if button.is_none() {
-            egui::Spinner::new().color(palette().peach).paint_at(
+            crate::ui::widgets::paint_throttled_spinner(
                 ui,
                 Rect::from_center_size(pos2(c.x, y - 35.), Vec2::splat(22.)),
+                palette().peach,
             );
         }
         p.text(
@@ -162,9 +163,10 @@ impl Workspace {
         let custom = matches!(period, Period::Custom(..));
         if updating {
             let x = if custom { edge - 244. } else { edge - 8. };
-            egui::Spinner::new().color(palette().peach).paint_at(
+            crate::ui::widgets::paint_throttled_spinner(
                 ui,
                 Rect::from_center_size(pos2(x, y + 45.), Vec2::splat(15.)),
+                palette().peach,
             );
         }
         if !custom && updating {
