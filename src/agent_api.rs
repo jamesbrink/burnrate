@@ -368,6 +368,14 @@ pub(crate) struct SettingsPatch {
     pub auto_install_updates: Option<bool>,
     #[serde(default)]
     pub menubar_display: Option<MenuBarDisplay>,
+    #[serde(default)]
+    pub web_server_enabled: Option<bool>,
+    #[serde(default)]
+    pub web_server_bind: Option<String>,
+    #[serde(default)]
+    pub web_server_port: Option<u16>,
+    #[serde(default)]
+    pub web_server_allow_refresh: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1433,6 +1441,24 @@ pub(crate) fn apply_settings_patch(settings: &mut AppSettings, patch: SettingsPa
     }
     if let Some(v) = patch.menubar_display {
         settings.menubar_display = v;
+    }
+    if let Some(v) = patch.web_server_enabled {
+        settings.web_server_enabled = v;
+    }
+    if let Some(v) = patch.web_server_bind {
+        let ip: std::net::IpAddr = v.trim().parse().map_err(|_| {
+            anyhow!("webServerBind must be an IP address such as 127.0.0.1 or 0.0.0.0")
+        })?;
+        settings.web_server_bind = ip.to_string();
+    }
+    if let Some(v) = patch.web_server_port {
+        if v == 0 {
+            bail!("webServerPort must be between 1 and 65535");
+        }
+        settings.web_server_port = v;
+    }
+    if let Some(v) = patch.web_server_allow_refresh {
+        settings.web_server_allow_refresh = v;
     }
     Ok(())
 }

@@ -9,9 +9,9 @@ mod hud;
 mod insights_view;
 #[cfg(test)]
 mod layout_tests;
-mod provider_icons;
+pub(crate) mod provider_icons;
 mod settings_view;
-mod theme;
+pub(crate) mod theme;
 mod widgets;
 mod workspace;
 
@@ -48,7 +48,7 @@ use self::{
     dashboard::{DashboardAction, DashboardFilter},
     hud::HudAction,
     insights_view::InsightsAction,
-    settings_view::{AgentIntegrationUiState, SettingsAction, UpdateUiState},
+    settings_view::{AgentIntegrationUiState, SettingsAction, UpdateUiState, WebServerUiState},
     theme::Palette,
 };
 
@@ -147,6 +147,11 @@ pub(crate) struct BurnrateApp {
     settings_section: settings_view::Section,
     agent_state: AgentIntegrationUiState,
     _ipc_server: Option<ipc::IpcServerHandle>,
+    /// Optional mobile web view, running only while enabled in Settings.
+    web_server: Option<crate::web::WebServerHandle>,
+    web_server_target: Option<std::net::SocketAddr>,
+    web_server_ui: WebServerUiState,
+    web_url_copied_at: Option<Instant>,
     update_state: UpdateUiState,
     #[cfg(feature = "updater")]
     update_capability: updater::SelfUpdateCapability,
@@ -203,6 +208,18 @@ impl BurnrateApp {
             });
         }
 
+        {
+            let reopen_tx = tray_tx.clone();
+            let reopen_wake = Arc::clone(&wake_ui);
+            tray::install_macos_reopen_handler(move || {
+                #[cfg(target_os = "macos")]
+                let _ = reopen_tx.send(TrayAction::ReopenMainWindow);
+                #[cfg(not(target_os = "macos"))]
+                let _ = &reopen_tx;
+                reopen_wake();
+            });
+        }
+
         let tray_handle = match TrayHandle::install(tray_tx, {
             let wake = wake_ui.clone();
             move || wake()
@@ -219,7 +236,11 @@ impl BurnrateApp {
 
         // Only stay hidden at launch if the system tray icon actually installed.
         let start_hidden = requested_start_hidden && tray_handle.is_some();
-        let hide_dock = (start_hidden || initial.settings.hide_from_dock) && tray_handle.is_some();
+        let hide_dock = tray::should_hide_from_dock(
+            !start_hidden,
+            initial.settings.hide_from_dock,
+            tray_handle.is_some(),
+        );
         tray::apply_activation_policy(hide_dock);
         if !hide_dock {
             tray::set_dock_icon_if_unbundled();
@@ -291,7 +312,7 @@ impl BurnrateApp {
             active_tab: NavTab::Dashboard,
             workspace: Default::default(),
             main_visible: !start_hidden,
-            main_focus_frames: 0,
+            main_focus_frames: if start_hidden { 0 } else { 2 },
             hud_open: false,
             hud_had_focus: false,
             hud_window_configured: false,
@@ -320,6 +341,10 @@ impl BurnrateApp {
             settings_section: Default::default(),
             agent_state,
             _ipc_server: ipc_server,
+            web_server: None,
+            web_server_target: None,
+            web_server_ui: WebServerUiState::default(),
+            web_url_copied_at: None,
             update_state: initial_update_state,
             #[cfg(feature = "updater")]
             update_capability,
@@ -342,6 +367,7 @@ impl BurnrateApp {
         };
 
         app.workspace.set_compact(app.settings.compact_hud);
+        app.reconcile_web_server();
 
         // Kick off initial scheduled refresh (respects AWS Daily cache & cap!) + detached insights + optional update check.
         app.trigger_dashboard_refresh(FetchMode::Scheduled);
@@ -675,6 +701,89 @@ impl BurnrateApp {
         }
     }
 
+    /// Start, stop or retarget the optional web view to match the saved settings.
+    /// Does nothing (no socket, no task) while the feature is off.
+    fn reconcile_web_server(&mut self) {
+        use std::net::{IpAddr, SocketAddr};
+
+        if !self.settings.web_server_enabled {
+            if let Some(handle) = self.web_server.take() {
+                handle.stop(&self.runtime);
+            }
+            self.web_server_target = None;
+            self.web_server_ui = WebServerUiState::default();
+            self.web_url_copied_at = None;
+            return;
+        }
+        let Ok(ip) = self.settings.web_server_bind.trim().parse::<IpAddr>() else {
+            if let Some(handle) = self.web_server.take() {
+                handle.stop(&self.runtime);
+            }
+            self.web_server_target = None;
+            self.web_server_ui = WebServerUiState {
+                error: Some("The listen address is not a valid IP.".to_string()),
+                ..WebServerUiState::default()
+            };
+            return;
+        };
+        let target = SocketAddr::new(ip, self.settings.web_server_port);
+        if self.web_server_target == Some(target)
+            && let Some(handle) = &self.web_server
+        {
+            handle.set_allow_refresh(self.settings.web_server_allow_refresh);
+            return;
+        }
+        if let Some(handle) = self.web_server.take() {
+            handle.stop(&self.runtime);
+        }
+        let tx = self.event_tx.clone();
+        let wake = Arc::clone(&self.wake_ui);
+        let on_sync: crate::web::SyncCallback = Arc::new(move |dashboard| {
+            let _ = tx.send(BackendEvent::ExternalStateSync(dashboard));
+            wake();
+        });
+        let config = crate::web::WebServerConfig {
+            bind: target,
+            allow_refresh: self.settings.web_server_allow_refresh,
+        };
+        let source = crate::web::WebDataSource::Direct {
+            state: Arc::clone(&self.state),
+            on_sync: Some(on_sync),
+        };
+        match crate::web::start_server(&self.runtime, config, source) {
+            Ok(handle) => {
+                self.web_server_ui = WebServerUiState {
+                    listening_addr: Some(handle.addr()),
+                    display_url: Some(crate::web::display_url(handle.addr())),
+                    error: None,
+                    copied_url: false,
+                };
+                self.web_server_target = Some(target);
+                let resolve_addr = handle.addr();
+                self.web_server = Some(handle);
+                // Swap the raw IP for the Tailscale hostname once reverse DNS answers.
+                if let Some(ip) = crate::web::display_url_and_tailscale_ip(resolve_addr).1 {
+                    let tx = self.event_tx.clone();
+                    let wake = Arc::clone(&self.wake_ui);
+                    crate::web::spawn_tailscale_url_lookup(ip, resolve_addr.port(), move |url| {
+                        let _ = tx.send(BackendEvent::WebDisplayUrlResolved {
+                            addr: resolve_addr,
+                            url,
+                        });
+                        wake();
+                    });
+                }
+            }
+            Err(err) => {
+                self.web_server_target = None;
+                self.web_server_ui = WebServerUiState {
+                    error: Some(format!("Could not start the web view: {err:#}")),
+                    ..WebServerUiState::default()
+                };
+            }
+        }
+    }
+
     fn handle_save_settings(&mut self, next: AppSettings) {
         match self.state.save_settings(next) {
             Ok(saved) => {
@@ -687,6 +796,7 @@ impl BurnrateApp {
                     !self.settings.auto_install_updates && saved.auto_install_updates;
                 self.settings = saved;
                 self.sync_compact_hud();
+                self.reconcile_web_server();
                 self.aws_api_usage = self.state.aws_api_usage();
                 if let Some(ref tray) = self.tray_handle {
                     let summary = tray::summarize_with_display(
@@ -695,12 +805,7 @@ impl BurnrateApp {
                     );
                     tray.update_summary(&summary);
                 }
-                let hide_dock = (!self.main_visible || self.settings.hide_from_dock)
-                    && self.tray_handle.is_some();
-                tray::apply_activation_policy(hide_dock);
-                if !hide_dock {
-                    tray::set_dock_icon_if_unbundled();
-                }
+                self.sync_activation_policy();
                 if insights_turned_off {
                     self.local_usage = None;
                     self.insights_stale = false;
@@ -1074,12 +1179,7 @@ impl BurnrateApp {
         self.workspace.reset_navigation();
         self.main_visible = true;
         self.main_focus_frames = 3;
-        let hide_dock =
-            (!self.main_visible || self.settings.hide_from_dock) && self.tray_handle.is_some();
-        tray::apply_activation_policy(hide_dock);
-        if !hide_dock {
-            tray::set_dock_icon_if_unbundled();
-        }
+        self.sync_activation_policy();
         ctx.send_viewport_cmd(ViewportCommand::Visible(true));
         ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
         ctx.send_viewport_cmd(ViewportCommand::Focus);
@@ -1088,9 +1188,23 @@ impl BurnrateApp {
         ctx.request_repaint();
     }
 
+    /// Dock / Command-Tab visibility: always shown while the Dashboard is open;
+    /// hidden after it closes only when "Hide Dock icon when closed" is on.
+    fn sync_activation_policy(&self) {
+        let hide_dock = tray::should_hide_from_dock(
+            self.main_visible,
+            self.settings.hide_from_dock,
+            self.tray_handle.is_some(),
+        );
+        tray::apply_activation_policy(hide_dock);
+        if !hide_dock {
+            tray::set_dock_icon_if_unbundled();
+        }
+    }
+
     fn hide_main_window(&mut self, ctx: &egui::Context) {
         self.main_visible = false;
-        tray::apply_activation_policy(true);
+        self.sync_activation_policy();
         self.main_focus_frames = 0;
         self.workspace.release_transient_caches();
         ctx.send_viewport_cmd(ViewportCommand::Visible(false));
@@ -1174,6 +1288,27 @@ impl BurnrateApp {
                 TrayAction::ToggleHud { anchor } => self.toggle_hud(ctx, anchor),
                 #[cfg(target_os = "macos")]
                 TrayAction::DismissHud => self.close_hud(ctx),
+                #[cfg(target_os = "macos")]
+                TrayAction::ReopenMainWindow => {
+                    self.close_hud(ctx);
+                    if !self.main_visible {
+                        self.show_main_window(ctx, None);
+                    } else if self.account_editor.is_some() || self.login_ui.is_some() {
+                        // A dialog is open: activate the app without pulling the
+                        // dashboard in front of it.
+                        tray::activate_app();
+                        ctx.request_repaint();
+                    } else {
+                        // Already open (minimized or behind other windows): just
+                        // bring it forward and keep the current tab and state.
+                        self.main_focus_frames = 3;
+                        ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+                        ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
+                        ctx.send_viewport_cmd(ViewportCommand::Focus);
+                        tray::activate_app();
+                        ctx.request_repaint();
+                    }
+                }
                 TrayAction::OpenDashboard => {
                     self.close_hud(ctx);
                     self.show_main_window(ctx, None);
@@ -1236,6 +1371,7 @@ impl BurnrateApp {
                     self.snapshots = dashboard.snapshots;
                     self.settings = dashboard.settings;
                     self.sync_compact_hud();
+                    self.reconcile_web_server();
                     self.aws_api_usage = dashboard.aws_api_usage;
                     self.open_at_login = crate::autostart::is_enabled();
 
@@ -1264,12 +1400,7 @@ impl BurnrateApp {
                     }
 
                     if dock_changed {
-                        let hide_dock = (!self.main_visible || self.settings.hide_from_dock)
-                            && self.tray_handle.is_some();
-                        tray::apply_activation_policy(hide_dock);
-                        if !hide_dock {
-                            tray::set_dock_icon_if_unbundled();
-                        }
+                        self.sync_activation_policy();
                     }
                     if !self.settings.local_insights {
                         self.local_usage = None;
@@ -1494,6 +1625,15 @@ impl BurnrateApp {
                     self.test_notif_feedback =
                         Some(result.map(|()| "Test notification delivered.".to_string()));
                 }
+                BackendEvent::WebDisplayUrlResolved { addr, url } => {
+                    if self.web_server_ui.listening_addr == Some(addr)
+                        && self.web_server_ui.display_url.as_deref() != Some(url.as_str())
+                    {
+                        self.web_server_ui.copied_url = false;
+                        self.web_url_copied_at = None;
+                        self.web_server_ui.display_url = Some(url);
+                    }
+                }
                 BackendEvent::StatusError(err) => {
                     // Never clear unrelated in-flight `fetching_accounts` here (could allow double-clicking a billable AWS fetch).
                     self.status_error = Some(err);
@@ -1517,6 +1657,16 @@ impl BurnrateApp {
             }
         }
         self.refresh_stale_insights();
+        if let Some(at) = self.web_url_copied_at {
+            let shown = Duration::from_secs(2);
+            if at.elapsed() >= shown {
+                self.web_url_copied_at = None;
+                self.web_server_ui.copied_url = false;
+                ctx.request_repaint();
+            } else {
+                ctx.request_repaint_after(shown - at.elapsed());
+            }
+        }
         #[cfg(feature = "updater")]
         {
             if !self.is_busy_for_auto_reload()
@@ -2154,6 +2304,7 @@ impl eframe::App for BurnrateApp {
                                 self.open_at_login,
                                 self.sending_test_notif,
                                 self.test_notif_feedback.as_ref(),
+                                &self.web_server_ui,
                                 &mut self.settings_section,
                             ) {
                                 match action {
@@ -2314,6 +2465,14 @@ impl eframe::App for BurnrateApp {
                                         {
                                             self.execute_update_reload(prepared, &ctx);
                                         }
+                                    }
+                                    SettingsAction::CopyWebUrl(url) => {
+                                        ctx.copy_text(url);
+                                        self.web_server_ui.copied_url = true;
+                                        self.web_url_copied_at = Some(Instant::now());
+                                    }
+                                    SettingsAction::OpenWebUrl(url) => {
+                                        let _ = open::that(url);
                                     }
                                     SettingsAction::SendTestNotification => {
                                         if !self.sending_test_notif {

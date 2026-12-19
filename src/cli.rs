@@ -47,6 +47,7 @@ pub(crate) fn maybe_run(args: &[String]) -> Option<i32> {
         crate::insights::WORKER_COMMAND => Some(crate::insights::run_worker_main(&args[2..])),
         "debug" => Some(debug::run(&args[2..])),
         "mcp" => Some(mcp::run_stdio(&args[2..])),
+        "serve" => Some(crate::web::run_cli(&args[2..])),
         "status" | "alerts" | "refresh" | "accounts" | "insights" | "aws-budget"
         | "aws-profiles" | "settings" | "update" | "skill" | "cli-link" => {
             let expanded = expand_long_equals(&args[2..]);
@@ -899,6 +900,32 @@ fn run_settings_command(runtime: &tokio::runtime::Runtime, args: &[String]) -> R
                             Some(parse_bool(raw, "--auto-install-updates")?);
                         any_change = true;
                     }
+                    "--web-server" => {
+                        let raw = next_arg(rest, &mut i, "--web-server")?;
+                        patch.web_server_enabled = Some(parse_bool(raw, "--web-server")?);
+                        any_change = true;
+                    }
+                    "--web-bind" => {
+                        let raw = next_arg(rest, &mut i, "--web-bind")?;
+                        patch.web_server_bind = Some(raw.to_string());
+                        any_change = true;
+                    }
+                    "--web-port" => {
+                        let raw = next_arg(rest, &mut i, "--web-port")?;
+                        patch.web_server_port = Some(
+                            raw.parse::<u16>()
+                                .ok()
+                                .filter(|port| *port > 0)
+                                .ok_or_else(|| anyhow!("--web-port must be 1-65535"))?,
+                        );
+                        any_change = true;
+                    }
+                    "--web-allow-refresh" => {
+                        let raw = next_arg(rest, &mut i, "--web-allow-refresh")?;
+                        patch.web_server_allow_refresh =
+                            Some(parse_bool(raw, "--web-allow-refresh")?);
+                        any_change = true;
+                    }
                     other => bail!("unknown flag `{other}` for `burnrate settings set`"),
                 }
                 i += 1;
@@ -1506,6 +1533,10 @@ fn print_settings_summary(s: &AppSettings) {
         "Notifications:    enabled={}, default_used>={}%, errors={}",
         s.notifications_enabled, s.default_notification_threshold_pct, s.notify_on_errors
     );
+    println!(
+        "Web view:         enabled={}, listen={}:{}, refresh={}",
+        s.web_server_enabled, s.web_server_bind, s.web_server_port, s.web_server_allow_refresh
+    );
     println!("Open at login:    {}", autostart::is_enabled());
 }
 
@@ -1542,6 +1573,7 @@ fn print_root_help() {
     );
     println!("  cli-link      Manage the ~/.local/bin/burnrate symlink to this binary");
     println!("  mcp           Start the optional stdio Model Context Protocol (MCP) server");
+    println!("  serve         Serve a lightweight mobile-friendly usage view over HTTP");
     println!(
         "  debug         Low-level diagnostics CLI (env, detect, load, snapshot, insights, aws-budget)"
     );
@@ -1626,6 +1658,9 @@ fn print_subcommand_help(cmd: &str) {
             );
             println!(
                 "      [--hide-dock on|off] [--start-in-tray on|off] [--open-at-login on|off]"
+            );
+            println!(
+                "      [--web-server on|off] [--web-bind <ip>] [--web-port <port>] [--web-allow-refresh on|off]"
             );
             println!(
                 "      [--update-channel stable|nightly] [--auto-check-updates on|off] [--auto-install-updates on|off] [--json]"

@@ -75,6 +75,11 @@ burnrate settings set \
   --notify-threshold 80 \
   --open-at-login on \
   --json
+
+# Start or stop the optional mobile web view (no login: prefer 127.0.0.1)
+burnrate settings set --web-server on --web-bind 127.0.0.1 --web-port 8765 --json
+burnrate settings set --web-server off --json
+burnrate serve --bind 127.0.0.1 --port 8765     # standalone, without the desktop app
 ```
 
 ## Optional MCP Server (`burnrate mcp`)

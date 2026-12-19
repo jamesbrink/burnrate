@@ -41,6 +41,10 @@ pub(crate) enum TrayAction {
     },
     #[cfg(target_os = "macos")]
     DismissHud,
+    /// macOS reopen Apple Event: the Dock icon was clicked or the app was
+    /// launched again while already running.
+    #[cfg(target_os = "macos")]
+    ReopenMainWindow,
     OpenDashboard,
     OpenFromNotification {
         account_id: Option<String>,
@@ -372,6 +376,21 @@ pub(crate) fn summarize_with_display(
     }
 }
 
+/// Whether macOS should switch to `NSApplicationActivationPolicy::Accessory`
+/// (hidden from the Dock and Command-Tab switcher).
+///
+/// While the Dashboard window is open, Burnrate stays a `Regular` app so
+/// Command-Tab and the Dock always bring you back to it. When `hide_from_dock`
+/// is enabled and a menu-bar icon is installed, closing the Dashboard hides the
+/// Dock icon while keeping Burnrate running in the menu bar.
+pub(crate) fn should_hide_from_dock(
+    main_visible: bool,
+    hide_from_dock: bool,
+    has_tray: bool,
+) -> bool {
+    !main_visible && hide_from_dock && has_tray
+}
+
 #[cfg(target_os = "macos")]
 pub(crate) fn apply_activation_policy(hide_from_dock: bool) {
     use objc2::MainThreadMarker;
@@ -386,11 +405,77 @@ pub(crate) fn apply_activation_policy(hide_from_dock: bool) {
     } else {
         NSApplicationActivationPolicy::Regular
     };
-    app.setActivationPolicy(policy);
+    if app.activationPolicy() != policy {
+        app.setActivationPolicy(policy);
+    }
 }
 
 #[cfg(not(target_os = "macos"))]
 pub(crate) fn apply_activation_policy(_hide_from_dock: bool) {}
+
+/// Registers a handler for the macOS reopen Apple Event (`aevt`/`rapp`), sent
+/// when the Dock icon is clicked or the app is launched again while running.
+#[cfg(target_os = "macos")]
+pub(crate) fn install_macos_reopen_handler(on_reopen: impl Fn() + Send + Sync + 'static) {
+    use std::sync::{Arc, OnceLock};
+
+    use objc2::rc::autoreleasepool;
+    use objc2::runtime::{AnyObject, NSObject};
+    use objc2::{ClassType, MainThreadMarker, class, define_class, msg_send, sel};
+
+    type ReopenCallback = Arc<dyn Fn() + Send + Sync>;
+    static REOPEN_HANDLER: OnceLock<ReopenCallback> = OnceLock::new();
+    static HANDLER_PTR: OnceLock<usize> = OnceLock::new();
+
+    define_class!(
+        #[unsafe(super(NSObject))]
+        #[name = "BurnrateReopenHandler"]
+        struct BurnrateReopenHandler;
+
+        impl BurnrateReopenHandler {
+            #[unsafe(method(handleReopenEvent:withReplyEvent:))]
+            fn handle_reopen(&self, _event: *mut AnyObject, _reply: *mut AnyObject) {
+                if let Some(cb) = REOPEN_HANDLER.get() {
+                    cb();
+                }
+            }
+        }
+    );
+
+    if MainThreadMarker::new().is_none() {
+        return;
+    }
+    let _ = REOPEN_HANDLER.set(Arc::new(on_reopen));
+    autoreleasepool(|_| {
+        let ptr = *HANDLER_PTR.get_or_init(|| unsafe {
+            // `new` returns a +1 retained object; leak intentionally because
+            // NSAppleEventManager does not retain its handlers.
+            let obj: *mut BurnrateReopenHandler = msg_send![BurnrateReopenHandler::class(), new];
+            obj as usize
+        });
+        unsafe {
+            let manager: *mut AnyObject =
+                msg_send![class!(NSAppleEventManager), sharedAppleEventManager];
+            if manager.is_null() {
+                return;
+            }
+            let handler = ptr as *mut AnyObject;
+            if handler.is_null() {
+                return;
+            }
+            let _: () = msg_send![
+                manager,
+                setEventHandler: handler,
+                andSelector: sel!(handleReopenEvent:withReplyEvent:),
+                forEventClass: u32::from_be_bytes(*b"aevt"),
+                andEventID: u32::from_be_bytes(*b"rapp")
+            ];
+        }
+    });
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn install_macos_reopen_handler(_on_reopen: impl Fn() + Send + Sync + 'static) {}
 
 #[cfg(target_os = "macos")]
 pub(crate) fn activate_app() {
@@ -762,6 +847,24 @@ pub(crate) fn compute_hud_placement(
 mod tests {
     use super::*;
     use crate::models::ProviderKind;
+
+    #[test]
+    fn dock_hides_only_when_dashboard_closed_setting_on_and_tray_present() {
+        for main_visible in [false, true] {
+            for hide_from_dock in [false, true] {
+                for has_tray in [false, true] {
+                    assert_eq!(
+                        should_hide_from_dock(main_visible, hide_from_dock, has_tray),
+                        !main_visible && hide_from_dock && has_tray,
+                        "visible={main_visible} hide={hide_from_dock} tray={has_tray}"
+                    );
+                }
+            }
+        }
+        // Open dashboard is never hidden from the Dock / Command-Tab.
+        assert!(!should_hide_from_dock(true, true, true));
+        assert!(should_hide_from_dock(false, true, true));
+    }
 
     fn snap(status: SnapshotStatus) -> UsageSnapshot {
         UsageSnapshot {

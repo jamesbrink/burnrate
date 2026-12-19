@@ -17,7 +17,7 @@ struct ProviderTextureCache {
     textures: HashMap<ProviderKind, TextureHandle>,
 }
 
-fn png_bytes(provider: ProviderKind) -> &'static [u8] {
+pub(crate) fn png_bytes(provider: ProviderKind) -> &'static [u8] {
     match provider {
         ProviderKind::ClaudeCode => include_bytes!("../../icons/providers/claude-code.png"),
         ProviderKind::Codex => include_bytes!("../../icons/providers/codex.png"),
@@ -42,7 +42,7 @@ fn png_bytes(provider: ProviderKind) -> &'static [u8] {
 
 /// Full-color official marks are painted untinted; monochrome white-on-alpha
 /// marks are tinted with each provider's theme-adjusted brand accent.
-fn is_full_color(provider: ProviderKind) -> bool {
+pub(crate) fn is_full_color(provider: ProviderKind) -> bool {
     matches!(
         provider,
         ProviderKind::ClaudeCode
