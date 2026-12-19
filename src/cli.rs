@@ -47,6 +47,7 @@ pub(crate) fn maybe_run(args: &[String]) -> Option<i32> {
         crate::insights::WORKER_COMMAND => Some(crate::insights::run_worker_main(&args[2..])),
         "debug" => Some(debug::run(&args[2..])),
         "mcp" => Some(mcp::run_stdio(&args[2..])),
+        "serve" => Some(crate::web::run_cli(&args[2..])),
         "status" | "alerts" | "refresh" | "accounts" | "insights" | "aws-budget"
         | "aws-profiles" | "settings" | "update" | "skill" | "cli-link" => {
             let expanded = expand_long_equals(&args[2..]);
@@ -1542,6 +1543,7 @@ fn print_root_help() {
     );
     println!("  cli-link      Manage the ~/.local/bin/burnrate symlink to this binary");
     println!("  mcp           Start the optional stdio Model Context Protocol (MCP) server");
+    println!("  serve         Serve a lightweight mobile-friendly usage view over HTTP");
     println!(
         "  debug         Low-level diagnostics CLI (env, detect, load, snapshot, insights, aws-budget)"
     );

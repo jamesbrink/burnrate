@@ -9,9 +9,9 @@ mod hud;
 mod insights_view;
 #[cfg(test)]
 mod layout_tests;
-mod provider_icons;
+pub(crate) mod provider_icons;
 mod settings_view;
-mod theme;
+pub(crate) mod theme;
 mod widgets;
 mod workspace;
 

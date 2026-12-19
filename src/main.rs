@@ -19,6 +19,7 @@ mod tray;
 mod ui;
 #[cfg(feature = "updater")]
 mod updater;
+mod web;
 
 use std::sync::Arc;
 
