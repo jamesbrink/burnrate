@@ -527,6 +527,8 @@ fn web_server(
         ("Error", c.red)
     } else if web.listening_addr.is_some() {
         ("Running", c.mint)
+    } else if draft.web_server_enabled {
+        ("Starting", c.soft)
     } else {
         ("Off", c.soft)
     };
@@ -548,7 +550,7 @@ fn web_server(
     }
 
     ui.add_space(8.);
-    let (b, _) = ui.allocate_exact_size(vec2(ui.available_width(), 258.), Sense::hover());
+    let (b, _) = ui.allocate_exact_size(vec2(ui.available_width(), 270.), Sense::hover());
     box_fill(ui.painter(), b, 15, c.panel);
     let x = b.left() + 22.;
     let right = b.right() - 22.;
@@ -564,7 +566,9 @@ fn web_server(
         c.text,
     );
     if let Some(err) = &web.error {
-        label(ui.painter(), x, y + 12., err, 13., c.red);
+        let clip = ui.painter().with_clip_rect(area(x, y, right - x, 30.));
+        label(&clip, x, y + 12., err, 13., c.red);
+        click(ui, area(x, y, right - x, 30.), "web-error").on_hover_text(err);
     } else if let Some(url) = &web.display_url {
         label(ui.painter(), x, y + 12., url, 13.5, c.mint);
         if pill_button(
@@ -594,19 +598,8 @@ fn web_server(
     // Who can connect
     let y = b.top() + 98.;
     bold(ui.painter(), x, y - 9., "Who can connect", 14.5, c.text);
-    let open_net = draft.web_server_bind != "127.0.0.1";
-    if open_net {
-        label(
-            ui.painter(),
-            x,
-            y + 12.,
-            "No login. Use it only on a trusted network such as Tailscale.",
-            13.,
-            c.gold,
-        );
-    } else {
-        label(ui.painter(), x, y + 12., "Only this computer.", 13., c.soft);
-    }
+    let bind_ip = draft.web_server_bind.parse::<std::net::IpAddr>().ok();
+    let open_net = bind_ip.is_some_and(|ip| !ip.is_loopback());
     let width = 290_f32.min(b.width() - 440.).max(220.);
     let scope = ["This device", "Network & Tailscale"];
     let active = match draft.web_server_bind.as_str() {
@@ -614,16 +607,28 @@ fn web_server(
         "0.0.0.0" => 1,
         _ => scope.len(),
     };
-    if active == scope.len() {
-        paint::right(
-            ui.painter(),
-            right - width - 14.,
-            y,
-            format!("Custom · {}", draft.web_server_bind),
-            13.,
-            c.soft,
-        );
-    }
+    let hint_clip = ui
+        .painter()
+        .with_clip_rect(area(x, y, right - width - 14. - x, 30.));
+    let hint = match (open_net, active == scope.len()) {
+        (true, true) => format!(
+            "Custom address {}. No login, so trusted networks only.",
+            draft.web_server_bind
+        ),
+        (true, false) => {
+            "No login. Use it only on a trusted network such as Tailscale.".to_string()
+        }
+        (false, true) => format!("Custom address {}.", draft.web_server_bind),
+        (false, false) => "Only this computer.".to_string(),
+    };
+    label(
+        &hint_clip,
+        x,
+        y + 12.,
+        hint,
+        13.,
+        if open_net { c.gold } else { c.soft },
+    );
     let pick = segment(
         ui,
         area(right - width, y - 18., width, 36.),
@@ -667,7 +672,9 @@ fn web_server(
         .unwrap_or_else(|| (draft.web_server_port.to_string(), draft.web_server_port));
     if seen != draft.web_server_port {
         text = draft.web_server_port.to_string();
+        ui.data_mut(|d| d.insert_temp(bad_id, false));
     }
+    let bad = bad && seen == draft.web_server_port;
     let apply = pill_button(
         ui,
         area(right - 72., y - 16., 72., 32.),

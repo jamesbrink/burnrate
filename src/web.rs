@@ -15,14 +15,16 @@ use std::{
     net::{IpAddr, SocketAddr},
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result};
+use base64::Engine;
 use serde::Serialize;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
@@ -34,7 +36,10 @@ use crate::{
         self, AgentRequest, AwsBudgetResponse, RefreshParams, StatusParams, StatusResponse,
     },
     ipc,
-    models::{DashboardState, ProviderCategory, SnapshotStatus, TraySummary, UsageSnapshot},
+    models::{
+        DashboardState, LocalDailyUsage, LocalModelUsage, LocalUsageReport, ProviderCategory,
+        TraySummary, UsageSnapshot,
+    },
     state::AppState,
     ui::{provider_icons, theme},
 };
@@ -42,13 +47,29 @@ use crate::{
 const INDEX_HTML: &str = include_str!("../assets/web/index.html");
 const LOGO_PNG: &[u8] = include_bytes!("../icons/128x128.png");
 const MANIFEST: &str = r##"{"name":"Burnrate","short_name":"Burnrate","start_url":"/","display":"standalone","background_color":"#101216","theme_color":"#101216","icons":[{"src":"/icons/burnrate.png","sizes":"128x128","type":"image/png"}]}"##;
-const CSP: &str = "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'";
+
+/// The page has one inline script. Allow exactly that script by hash instead of
+/// `'unsafe-inline'`, so injected markup cannot run script.
+fn csp() -> &'static str {
+    static CSP: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    CSP.get_or_init(|| {
+        let script = INDEX_HTML
+            .split_once("<script>")
+            .and_then(|(_, rest)| rest.split_once("</script>"))
+            .map_or("", |(body, _)| body);
+        let hash = base64::engine::general_purpose::STANDARD.encode(Sha256::digest(script));
+        format!(
+            "default-src 'none'; script-src 'sha256-{hash}'; style-src 'self' 'unsafe-inline'; img-src 'self'; connect-src 'self'; manifest-src 'self'; base-uri 'none'; form-action 'none'; object-src 'none'; frame-ancestors 'none'"
+        )
+    })
+}
 
 const DEFAULT_PORT: u16 = 8765;
 const STATUS_TTL: Duration = Duration::from_secs(5);
 const INSIGHTS_TTL: Duration = Duration::from_secs(60);
 const REFRESH_COOLDOWN: Duration = Duration::from_secs(15);
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
+const ROUTE_TIMEOUT: Duration = Duration::from_secs(20);
 const MAX_HEADER_BYTES: usize = 8192;
 const MAX_BODY_BYTES: usize = 1024;
 const MAX_CONNECTIONS: usize = 64;
@@ -119,10 +140,9 @@ impl WebServerHandle {
 
     /// Toggle the Refresh button live, without rebinding the socket.
     pub(crate) fn set_allow_refresh(&self, allow: bool) {
-        self.shared.allow_refresh.store(allow, Ordering::Relaxed);
-        // The cached status carries the flag; if the lock is busy it expires within seconds.
-        if let Ok(mut cache) = self.shared.status.try_write() {
-            *cache = None;
+        if self.shared.allow_refresh.swap(allow, Ordering::AcqRel) != allow {
+            // Cached status carries the flag; a new generation retires it at once.
+            self.shared.allow_gen.fetch_add(1, Ordering::AcqRel);
         }
     }
 
@@ -147,11 +167,14 @@ impl Drop for WebServerHandle {
 }
 
 type Cached = RwLock<Option<(Instant, Arc<Vec<u8>>)>>;
+type StatusCache = RwLock<Option<(Instant, u64, Arc<Vec<u8>>)>>;
 
 struct Shared {
     allow_refresh: AtomicBool,
+    allow_gen: AtomicU64,
+    loopback_only: bool,
     source: WebDataSource,
-    status: Cached,
+    status: StatusCache,
     status_lock: Mutex<()>,
     insights: Cached,
     insights_inflight: AtomicBool,
@@ -172,6 +195,8 @@ pub(crate) fn start_server(
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let shared = Arc::new(Shared {
         allow_refresh: AtomicBool::new(config.allow_refresh),
+        allow_gen: AtomicU64::new(0),
+        loopback_only: config.bind.ip().is_loopback(),
         source,
         status: RwLock::new(None),
         status_lock: Mutex::new(()),
@@ -204,8 +229,12 @@ async fn accept_loop(
             accepted = listener.accept() => match accepted {
                 Ok((stream, _)) => {
                     let shared = Arc::clone(&shared);
+                    let mut connection_shutdown = shutdown.clone();
                     tokio::spawn(async move {
-                        handle_connection(shared, stream).await;
+                        tokio::select! {
+                            _ = handle_connection(shared, stream) => {}
+                            _ = connection_shutdown.changed() => {}
+                        }
                         drop(permit);
                     });
                 }
@@ -223,6 +252,9 @@ struct Request {
     method: String,
     path: String,
     action_header: bool,
+    host: Option<String>,
+    origin: Option<String>,
+    sec_fetch_site: Option<String>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -231,34 +263,101 @@ struct HttpError(u16);
 fn parse_request(head: &[u8]) -> std::result::Result<Request, HttpError> {
     let text = std::str::from_utf8(head).map_err(|_| HttpError(400))?;
     let mut lines = text.split("\r\n");
-    let mut parts = lines.next().unwrap_or_default().split_whitespace();
+    let mut parts = lines.next().unwrap_or_default().split(' ');
     let (Some(method), Some(target), Some(version), None) =
         (parts.next(), parts.next(), parts.next(), parts.next())
     else {
         return Err(HttpError(400));
     };
-    if !version.starts_with("HTTP/1.") || !target.starts_with('/') {
+    if method.is_empty() || !matches!(version, "HTTP/1.0" | "HTTP/1.1") || !target.starts_with('/')
+    {
         return Err(HttpError(400));
     }
     let path = target.split(['?', '#']).next().unwrap_or("/").to_string();
-    let mut action_header = false;
+    let mut request = Request {
+        method: method.to_string(),
+        path,
+        action_header: false,
+        host: None,
+        origin: None,
+        sec_fetch_site: None,
+    };
+    let mut saw_length = false;
     for line in lines {
         let Some((name, value)) = line.split_once(':') else {
-            continue;
+            return Err(HttpError(400));
         };
+        if name.is_empty() || name.contains(char::is_whitespace) {
+            return Err(HttpError(400));
+        }
         let value = value.trim();
-        match name.trim().to_ascii_lowercase().as_str() {
-            "x-burnrate-action" => action_header = value == "1",
-            "content-length" if value.parse::<usize>().is_ok_and(|n| n <= MAX_BODY_BYTES) => {}
-            "content-length" => return Err(HttpError(413)),
+        match name.to_ascii_lowercase().as_str() {
+            "x-burnrate-action" => request.action_header = value == "1",
+            "host" => request.host = Some(value.to_ascii_lowercase()),
+            "origin" => request.origin = Some(value.to_ascii_lowercase()),
+            "sec-fetch-site" => request.sec_fetch_site = Some(value.to_ascii_lowercase()),
+            "transfer-encoding" => return Err(HttpError(400)),
+            "content-length" => {
+                if saw_length || value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err(HttpError(400));
+                }
+                saw_length = true;
+                if !value.parse::<usize>().is_ok_and(|n| n <= MAX_BODY_BYTES) {
+                    return Err(HttpError(413));
+                }
+            }
             _ => {}
         }
     }
-    Ok(Request {
-        method: method.to_string(),
-        path,
-        action_header,
-    })
+    Ok(request)
+}
+
+/// Is this `Host` one of ours? Browsers always send the name typed into the address
+/// bar, so refusing foreign names stops DNS-rebinding pages from reading the API.
+fn host_allowed(host: &str, loopback_only: bool) -> bool {
+    let name = if let Some(rest) = host.strip_prefix('[') {
+        match rest.find(']') {
+            Some(end) => &rest[..end],
+            None => return false,
+        }
+    } else if host.matches(':').count() > 1 {
+        return false;
+    } else {
+        host.rsplit_once(':').map_or(host, |(name, _)| name)
+    };
+    let name = name.trim_end_matches('.');
+    if name.is_empty() {
+        return false;
+    }
+    if let Ok(ip) = name.parse::<IpAddr>() {
+        return !loopback_only || ip.is_loopback();
+    }
+    if loopback_only {
+        return name == "localhost";
+    }
+    name == "localhost"
+        || !name.contains('.')
+        || [".localhost", ".ts.net", ".local", ".lan", ".home.arpa"]
+            .iter()
+            .any(|suffix| name.ends_with(suffix))
+}
+
+/// State-changing requests must come from this page itself.
+fn same_origin(request: &Request) -> bool {
+    if request
+        .sec_fetch_site
+        .as_deref()
+        .is_some_and(|site| site != "same-origin" && site != "none")
+    {
+        return false;
+    }
+    match (&request.origin, &request.host) {
+        (None, _) => true,
+        (Some(origin), Some(host)) => origin
+            .split_once("://")
+            .is_some_and(|(_, origin_host)| origin_host == host),
+        (Some(_), None) => false,
+    }
 }
 
 async fn read_request(stream: &mut TcpStream) -> std::result::Result<Request, HttpError> {
@@ -268,7 +367,7 @@ async fn read_request(stream: &mut TcpStream) -> std::result::Result<Request, Ht
         if let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
             return parse_request(&buf[..end]);
         }
-        if buf.len() > MAX_HEADER_BYTES {
+        if buf.len() >= MAX_HEADER_BYTES {
             return Err(HttpError(431));
         }
         match stream.read(&mut chunk).await {
@@ -336,14 +435,16 @@ fn reason(status: u16) -> &'static str {
         429 => "Too Many Requests",
         431 => "Request Header Fields Too Large",
         502 => "Bad Gateway",
+        504 => "Gateway Timeout",
         _ => "Error",
     }
 }
 
 async fn write_response(stream: &mut TcpStream, response: Response) -> std::io::Result<()> {
     let body = response.body.bytes();
+    let csp = csp();
     let mut head = format!(
-        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nCache-Control: {}\r\nConnection: close\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\nContent-Security-Policy: {CSP}\r\n",
+        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nCache-Control: {}\r\nConnection: close\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\nContent-Security-Policy: {csp}\r\n",
         response.status,
         reason(response.status),
         response.content_type,
@@ -370,9 +471,16 @@ async fn handle_connection(shared: Arc<Shared>, mut stream: TcpStream) {
         }
         Err(_) => return,
     };
-    let response = route(&shared, request).await;
+    let response = if host_allowed(request.host.as_deref().unwrap_or(""), shared.loopback_only) {
+        match tokio::time::timeout(ROUTE_TIMEOUT, route(&shared, request)).await {
+            Ok(response) => response,
+            Err(_) => Response::error(504, "Burnrate took too long to answer"),
+        }
+    } else {
+        Response::error(403, "host not allowed")
+    };
     let _ = tokio::time::timeout(IO_TIMEOUT, write_response(&mut stream, response)).await;
-    let _ = stream.shutdown().await;
+    let _ = tokio::time::timeout(IO_TIMEOUT, stream.shutdown()).await;
 }
 
 // ---------------------------------------------------------------------------
@@ -444,17 +552,18 @@ async fn refresh(shared: &Arc<Shared>, request: &Request) -> Response {
     if !shared.allow_refresh.load(Ordering::Relaxed) {
         return Response::error(403, "refresh is disabled");
     }
-    if !request.action_header {
-        return Response::error(403, "missing X-Burnrate-Action header");
+    if !request.action_header || !same_origin(request) {
+        return Response::error(403, "request not allowed");
     }
     {
         let mut last = shared.last_refresh.lock().await;
-        if let Some(at) = *last
-            && at.elapsed() < REFRESH_COOLDOWN
-        {
-            let mut response = Response::error(429, "refreshed recently");
-            response.retry_after = Some((REFRESH_COOLDOWN - at.elapsed()).as_secs() + 1);
-            return response;
+        if let Some(at) = *last {
+            let elapsed = at.elapsed();
+            if elapsed < REFRESH_COOLDOWN {
+                let mut response = Response::error(429, "refreshed recently");
+                response.retry_after = Some(REFRESH_COOLDOWN.saturating_sub(elapsed).as_secs() + 1);
+                return response;
+            }
         }
         *last = Some(Instant::now());
     }
@@ -539,11 +648,9 @@ fn web_status(
             let mut snapshot = item.snapshot;
             if let Some(snapshot) = snapshot.as_mut() {
                 snapshot.email = None;
-                // Healthy messages are provider detail (for example AWS ARNs and
-                // account ids). The page only shows messages for problem states.
-                if snapshot.status == SnapshotStatus::Healthy {
-                    snapshot.message = None;
-                }
+                // Provider messages carry detail such as AWS ARNs and account ids, local
+                // paths and raw upstream errors. The page shows status-based notices instead.
+                snapshot.message = None;
             }
             WebAccountItem {
                 id: item.account.id,
@@ -580,18 +687,23 @@ fn web_status(
 }
 
 async fn status_bytes(shared: &Arc<Shared>) -> Result<Arc<Vec<u8>>> {
-    if let Some((at, body)) = shared.status.read().await.as_ref()
+    let generation = shared.allow_gen.load(Ordering::Acquire);
+    if let Some((at, cached_gen, body)) = shared.status.read().await.as_ref()
         && at.elapsed() < STATUS_TTL
+        && *cached_gen == generation
     {
         return Ok(Arc::clone(body));
     }
     // One request rebuilds the cache; the rest wait and reuse the result.
     let _guard = shared.status_lock.lock().await;
-    if let Some((at, body)) = shared.status.read().await.as_ref()
+    let generation = shared.allow_gen.load(Ordering::Acquire);
+    if let Some((at, cached_gen, body)) = shared.status.read().await.as_ref()
         && at.elapsed() < STATUS_TTL
+        && *cached_gen == generation
     {
         return Ok(Arc::clone(body));
     }
+    let allow_refresh = shared.allow_refresh.load(Ordering::Acquire);
     let value = fetch(
         &shared.source,
         AgentRequest::Status(StatusParams {
@@ -612,9 +724,9 @@ async fn status_bytes(shared: &Arc<Shared>) -> Result<Arc<Vec<u8>>> {
     let body = Arc::new(serde_json::to_vec(&web_status(
         status,
         theme_name,
-        shared.allow_refresh.load(Ordering::Relaxed),
+        allow_refresh,
     ))?);
-    *shared.status.write().await = Some((Instant::now(), Arc::clone(&body)));
+    *shared.status.write().await = Some((Instant::now(), generation, Arc::clone(&body)));
     Ok(body)
 }
 
@@ -642,9 +754,13 @@ fn spawn_insights_refresh(shared: &Arc<Shared>) {
     }
     let shared = Arc::clone(shared);
     tokio::spawn(async move {
+        let _inflight = InflightGuard(Arc::clone(&shared));
         let result = fetch(&shared.source, AgentRequest::Insights)
             .await
-            .and_then(|value| Ok(serde_json::to_vec(&value)?));
+            .and_then(|value| {
+                let report: LocalUsageReport = serde_json::from_value(value)?;
+                Ok(serde_json::to_vec(&web_insights(report))?)
+            });
         match result {
             Ok(bytes) => {
                 *shared.insights.write().await = Some((Instant::now(), Arc::new(bytes)));
@@ -657,8 +773,108 @@ fn spawn_insights_refresh(shared: &Arc<Shared>) {
                 }
             }
         }
-        shared.insights_inflight.store(false, Ordering::Release);
     });
+}
+
+/// Clears the single-flight flag even if the task is aborted or panics.
+struct InflightGuard(Arc<Shared>);
+
+impl Drop for InflightGuard {
+    fn drop(&mut self) {
+        self.0.insights_inflight.store(false, Ordering::Release);
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct WebInsights {
+    available: bool,
+    loading: bool,
+    message: Option<&'static str>,
+    total_today_cost_usd: f64,
+    total_week_cost_usd: f64,
+    total_month_cost_usd: f64,
+    total_projected_month_cost_usd: Option<f64>,
+    total_today_sessions: i64,
+    total_month_input_tokens: i64,
+    total_month_output_tokens: i64,
+    total_month_cache_read_tokens: i64,
+    total_month_cache_creation_tokens: i64,
+    combined_daily: Vec<LocalDailyUsage>,
+    providers: Vec<WebInsightsProvider>,
+    top_projects: Vec<WebInsightsProject>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct WebInsightsProvider {
+    display_name: String,
+    month_cost_usd: f64,
+    model_distribution: Vec<LocalModelUsage>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct WebInsightsProject {
+    project: String,
+    sessions: i64,
+    cost_usd: f64,
+    worktree_count: usize,
+}
+
+/// Only what the phone page draws. Error text and full project paths stay home.
+fn web_insights(report: LocalUsageReport) -> WebInsights {
+    let message = (!report.available).then(|| {
+        if report
+            .message
+            .as_deref()
+            .is_some_and(|m| m.contains("disabled"))
+        {
+            "Local insights are disabled in Settings."
+        } else {
+            "Local insights are not available right now."
+        }
+    });
+    WebInsights {
+        available: report.available,
+        loading: false,
+        message,
+        total_today_cost_usd: report.total_today_cost_usd,
+        total_week_cost_usd: report.total_week_cost_usd,
+        total_month_cost_usd: report.total_month_cost_usd,
+        total_projected_month_cost_usd: report.total_projected_month_cost_usd,
+        total_today_sessions: report.total_today_sessions,
+        total_month_input_tokens: report.total_month_input_tokens,
+        total_month_output_tokens: report.total_month_output_tokens,
+        total_month_cache_read_tokens: report.total_month_cache_read_tokens,
+        total_month_cache_creation_tokens: report.total_month_cache_creation_tokens,
+        combined_daily: report.combined_daily,
+        providers: report
+            .providers
+            .into_iter()
+            .map(|p| WebInsightsProvider {
+                display_name: p.display_name,
+                month_cost_usd: p.month_cost_usd,
+                model_distribution: p.model_distribution,
+            })
+            .collect(),
+        top_projects: report
+            .top_projects
+            .into_iter()
+            .map(|p| WebInsightsProject {
+                project: p
+                    .project
+                    .trim_end_matches(['/', '\\'])
+                    .rsplit(['/', '\\'])
+                    .next()
+                    .unwrap_or_default()
+                    .to_string(),
+                sessions: p.sessions,
+                cost_usd: p.cost_usd,
+                worktree_count: p.worktree_count,
+            })
+            .collect(),
+    }
 }
 
 /// A URL a person can open. A wildcard listen address is replaced by the address
@@ -830,7 +1046,7 @@ mod tests {
                     "secretStorage": "keyring", "hasSecret": true,
                     "createdAt": "2026-12-19T00:00:00Z", "updatedAt": "2026-12-19T00:00:00Z"},
                 "snapshot": {"accountId": "a", "provider": "claude-code", "label": "Claude",
-                    "status": "healthy", "email": "me@example.com", "quota": null,
+                    "status": "warning", "email": "me@example.com", "quota": null,
                     "message": "arn:aws:iam::042506291754:user/me", "fetchedAt": "2026-12-19T00:00:00Z"}
             }]
         }))
@@ -858,6 +1074,12 @@ mod tests {
         stream
             .set_read_timeout(Some(Duration::from_secs(10)))
             .unwrap();
+        // Requests without a Host header get a loopback one, like a browser would send.
+        let request = if request.to_ascii_lowercase().contains("\r\nhost:") {
+            request.to_string()
+        } else {
+            request.replacen("\r\n", "\r\nHost: 127.0.0.1\r\n", 1)
+        };
         stream.write_all(request.as_bytes()).unwrap();
         let mut raw = Vec::new();
         stream.read_to_end(&mut raw).unwrap();
@@ -895,7 +1117,7 @@ mod tests {
         .unwrap();
         let addr = handle.addr();
 
-        let (status, head, body) = http(addr, "GET / HTTP/1.1\r\nHost: t\r\n\r\n");
+        let (status, head, body) = http(addr, "GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
         assert_eq!(status, 200);
         assert!(head.contains("text/html"));
         assert!(head.contains("X-Frame-Options: DENY"));
@@ -1020,5 +1242,153 @@ mod tests {
             "http://[::1]:9000"
         );
         assert!(display_url(SocketAddr::from(([0, 0, 0, 0], 8765))).ends_with(":8765"));
+    }
+
+    #[test]
+    fn host_header_allowlist_blocks_rebinding() {
+        assert!(host_allowed("127.0.0.1:8765", true));
+        assert!(host_allowed("localhost:8765", true));
+        assert!(host_allowed("[::1]:8765", true));
+        assert!(!host_allowed("100.80.133.72:8765", true));
+        assert!(!host_allowed("evil.example", true));
+        assert!(!host_allowed("", true));
+        assert!(host_allowed("100.80.133.72:8765", false));
+        assert!(host_allowed("halcyon.tail3acca.ts.net:8765", false));
+        assert!(host_allowed("halcyon:8765", false));
+        assert!(host_allowed("mac.local", false));
+        assert!(!host_allowed("evil.example", false));
+        assert!(!host_allowed("evil.example:8765", false));
+        assert!(!host_allowed("::1", false));
+    }
+
+    fn test_server(
+        bind: [u8; 4],
+        allow_refresh: bool,
+    ) -> (tokio::runtime::Runtime, WebServerHandle) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ConfigStore::open_at(
+            dir.path().join("burnrate.sqlite"),
+            dir.path().join("accounts.json"),
+        )
+        .unwrap();
+        let state = AppState::from_store_for_tests(Arc::new(store)).unwrap();
+        // Keep the temp dir alive for the server's lifetime.
+        std::mem::forget(dir);
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let handle = start_server(
+            &runtime,
+            WebServerConfig {
+                bind: SocketAddr::from((bind, 0)),
+                allow_refresh,
+            },
+            WebDataSource::Direct {
+                state,
+                on_sync: None,
+            },
+        )
+        .unwrap();
+        (runtime, handle)
+    }
+
+    #[test]
+    fn rejects_foreign_hosts_and_serves_tailscale_names() {
+        let (_runtime, handle) = test_server([127, 0, 0, 1], true);
+        let addr = handle.addr();
+        let get = |host: &str| {
+            http(
+                addr,
+                &format!("GET /api/health HTTP/1.1\r\nHost: {host}\r\n\r\n"),
+            )
+            .0
+        };
+        assert_eq!(get("127.0.0.1"), 200);
+        assert_eq!(get("evil.example"), 403);
+        assert_eq!(get("halcyon.tail3acca.ts.net"), 403);
+
+        let (_runtime, open) = test_server([0, 0, 0, 0], true);
+        let addr = open.addr();
+        let port = addr.port();
+        let get = |host: &str| {
+            http(
+                SocketAddr::from(([127, 0, 0, 1], port)),
+                &format!("GET /api/health HTTP/1.1\r\nHost: {host}\r\n\r\n"),
+            )
+            .0
+        };
+        assert_eq!(get(&format!("halcyon.tail3acca.ts.net:{port}")), 200);
+        assert_eq!(get(&format!("100.80.133.72:{port}")), 200);
+        assert_eq!(get("evil.example"), 403);
+    }
+
+    #[test]
+    fn refresh_rejects_cross_origin_requests() {
+        let (_runtime, handle) = test_server([127, 0, 0, 1], true);
+        let addr = handle.addr();
+        let host = format!("127.0.0.1:{}", addr.port());
+        let post = |extra: &str| {
+            http(
+                addr,
+                &format!("POST /api/refresh HTTP/1.1\r\nHost: {host}\r\nX-Burnrate-Action: 1\r\n{extra}\r\n"),
+            )
+            .0
+        };
+        assert_eq!(post("Origin: http://evil.example\r\n"), 403);
+        assert_eq!(post("Origin: null\r\n"), 403);
+        assert_eq!(post("Sec-Fetch-Site: cross-site\r\n"), 403);
+        assert_eq!(post("Sec-Fetch-Site: same-site\r\n"), 403);
+        assert_eq!(
+            post(&format!(
+                "Origin: http://{host}\r\nSec-Fetch-Site: same-origin\r\n"
+            )),
+            200
+        );
+    }
+
+    #[test]
+    fn page_csp_pins_the_inline_script_by_hash() {
+        let (_runtime, handle) = test_server([127, 0, 0, 1], true);
+        let (_, head, _) = http(handle.addr(), "GET / HTTP/1.1\r\n\r\n");
+        assert!(head.contains("script-src 'sha256-"), "{head}");
+        assert!(!head.contains("script-src 'self'"));
+        assert!(head.contains("base-uri 'none'") && head.contains("object-src 'none'"));
+        assert_eq!(INDEX_HTML.matches("<script>").count(), 1);
+    }
+
+    #[test]
+    fn insights_dto_hides_paths_and_error_text() {
+        let report: LocalUsageReport = serde_json::from_value(json!({
+            "available": false,
+            "message": "local insights unavailable: failed to open /Users/me/.scriber/index.db",
+            "providers": [],
+            "totalTodayCostUsd": 1.5, "totalWeekCostUsd": 2.5, "totalMonthCostUsd": 3.5,
+            "totalProjectedMonthCostUsd": null, "totalTodaySessions": 2,
+            "totalMonthInputTokens": 10, "totalMonthOutputTokens": 20,
+            "topProjects": [{"project": "/Users/me/src/secret-app/", "sessions": 3, "costUsd": 9.0}],
+            "combinedDaily": [], "generatedAt": "2026-12-19T00:00:00Z"
+        }))
+        .unwrap();
+        let body = serde_json::to_string(&web_insights(report)).unwrap();
+        assert!(
+            !body.contains("/Users/me") && !body.contains("index.db"),
+            "{body}"
+        );
+        assert!(body.contains("\"project\":\"secret-app\""), "{body}");
+        assert!(body.contains("not available right now"));
+    }
+
+    #[test]
+    fn parser_rejects_ambiguous_framing() {
+        let bad = [
+            "GET / HTTP/1.1\r\nTransfer-Encoding: chunked",
+            "POST / HTTP/1.1\r\nContent-Length: 1\r\nContent-Length: 1",
+            "POST / HTTP/1.1\r\nContent-Length: +1",
+            "GET / HTTP/1.1\r\nHost : a",
+            "GET / HTTP/1.1\r\nnot a header",
+            "GET / HTTP/2.0",
+            "GET  / HTTP/1.1",
+        ];
+        for text in bad {
+            assert!(parse(text).is_err(), "{text}");
+        }
     }
 }

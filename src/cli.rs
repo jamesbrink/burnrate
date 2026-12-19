@@ -914,7 +914,9 @@ fn run_settings_command(runtime: &tokio::runtime::Runtime, args: &[String]) -> R
                         let raw = next_arg(rest, &mut i, "--web-port")?;
                         patch.web_server_port = Some(
                             raw.parse::<u16>()
-                                .map_err(|_| anyhow!("--web-port must be 1-65535"))?,
+                                .ok()
+                                .filter(|port| *port > 0)
+                                .ok_or_else(|| anyhow!("--web-port must be 1-65535"))?,
                         );
                         any_change = true;
                     }

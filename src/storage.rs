@@ -710,8 +710,8 @@ fn load_settings(conn: &Connection) -> Result<AppSettings> {
         menubar_display: from_wire(&menubar_display).unwrap_or_default(),
         compact_hud: int_to_bool(compact_hud),
         web_server_enabled: int_to_bool(web_server_enabled),
-        web_server_bind: if web_server_bind.parse::<std::net::IpAddr>().is_ok() {
-            web_server_bind
+        web_server_bind: if web_server_bind.trim().parse::<std::net::IpAddr>().is_ok() {
+            web_server_bind.trim().to_string()
         } else {
             DEFAULT_WEB_SERVER_BIND.to_string()
         },

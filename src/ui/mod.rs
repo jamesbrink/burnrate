@@ -151,6 +151,7 @@ pub(crate) struct BurnrateApp {
     web_server: Option<crate::web::WebServerHandle>,
     web_server_target: Option<std::net::SocketAddr>,
     web_server_ui: WebServerUiState,
+    web_url_copied_at: Option<Instant>,
     update_state: UpdateUiState,
     #[cfg(feature = "updater")]
     update_capability: updater::SelfUpdateCapability,
@@ -327,6 +328,7 @@ impl BurnrateApp {
             web_server: None,
             web_server_target: None,
             web_server_ui: WebServerUiState::default(),
+            web_url_copied_at: None,
             update_state: initial_update_state,
             #[cfg(feature = "updater")]
             update_capability,
@@ -385,7 +387,7 @@ impl BurnrateApp {
         let wake = Arc::clone(&self.wake_ui);
         self.runtime.spawn(async move {
             let dashboard = state.dashboard(mode).await;
-            let _ = tx.send(BackendEvent::ExternalStateSync(dashboard));
+            let _ = tx.send(BackendEvent::DashboardUpdated(dashboard));
             wake();
         });
     }
@@ -696,8 +698,15 @@ impl BurnrateApp {
             self.web_server_ui = WebServerUiState::default();
             return;
         }
-        let Ok(ip) = self.settings.web_server_bind.parse::<IpAddr>() else {
-            self.web_server_ui.error = Some("The listen address is not a valid IP.".to_string());
+        let Ok(ip) = self.settings.web_server_bind.trim().parse::<IpAddr>() else {
+            if let Some(handle) = self.web_server.take() {
+                handle.stop(&self.runtime);
+            }
+            self.web_server_target = None;
+            self.web_server_ui = WebServerUiState {
+                error: Some("The listen address is not a valid IP.".to_string()),
+                ..WebServerUiState::default()
+            };
             return;
         };
         let target = SocketAddr::new(ip, self.settings.web_server_port);
@@ -738,7 +747,7 @@ impl BurnrateApp {
             Err(err) => {
                 self.web_server_target = None;
                 self.web_server_ui = WebServerUiState {
-                    error: Some(format!("Could not start on {target}: {err:#}")),
+                    error: Some(format!("Could not start the web view: {err:#}")),
                     ..WebServerUiState::default()
                 };
             }
@@ -1589,6 +1598,16 @@ impl BurnrateApp {
             }
         }
         self.refresh_stale_insights();
+        if let Some(at) = self.web_url_copied_at {
+            let shown = Duration::from_secs(2);
+            if at.elapsed() >= shown {
+                self.web_url_copied_at = None;
+                self.web_server_ui.copied_url = false;
+                ctx.request_repaint();
+            } else {
+                ctx.request_repaint_after(shown - at.elapsed());
+            }
+        }
         #[cfg(feature = "updater")]
         {
             if !self.is_busy_for_auto_reload()
@@ -2391,6 +2410,7 @@ impl eframe::App for BurnrateApp {
                                     SettingsAction::CopyWebUrl(url) => {
                                         ctx.copy_text(url);
                                         self.web_server_ui.copied_url = true;
+                                        self.web_url_copied_at = Some(Instant::now());
                                     }
                                     SettingsAction::OpenWebUrl(url) => {
                                         let _ = open::that(url);

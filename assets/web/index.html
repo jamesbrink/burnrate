@@ -156,7 +156,9 @@ nav svg{width:22px;height:22px;stroke:currentColor;fill:none;stroke-width:1.8;st
 "use strict";
 const $=s=>document.querySelector(s);
 const esc=s=>String(s??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
-const S={status:null,insights:null,tab:"usage",filter:"all",open:new Set(),days:7,online:true,pref:localStorage.getItem("burnrate-theme")||"",busy:false};
+const store={get(k){try{return localStorage.getItem(k)}catch{return null}},set(k,v){try{localStorage.setItem(k,v)}catch{}}};
+const S={status:null,insights:null,tab:"usage",filter:"all",open:new Set(),days:7,online:true,pref:store.get("burnrate-theme")||"",busy:false,html:"",loadingInsights:false};
+const num=n=>Number(n)||0;
 const dark=matchMedia("(prefers-color-scheme: dark)");
 
 /* ---------- theme ---------- */
@@ -174,18 +176,20 @@ function applyTheme(){
   $("#themeBtn").innerHTML=t==="dark"?sun:moon;
 }
 dark.addEventListener("change",applyTheme);
-$("#themeBtn").onclick=()=>{S.pref=effectiveTheme()==="dark"?"light":"dark";localStorage.setItem("burnrate-theme",S.pref);applyTheme();paintAccents()};
+$("#themeBtn").onclick=()=>{S.pref=effectiveTheme()==="dark"?"light":"dark";store.set("burnrate-theme",S.pref);applyTheme();paintAccents()};
 
 /* ---------- formatting (mirrors the desktop app) ---------- */
 const money=n=>{n=+n||0;const a=Math.abs(n);return (n<0?"-":"")+"$"+a.toLocaleString(undefined,a>=1000?{maximumFractionDigits:0}:{minimumFractionDigits:2,maximumFractionDigits:2})};
 const tokens=n=>{n=+n||0;return n>=1e9?(n/1e9).toFixed(1)+"B":n>=1e6?(n/1e6).toFixed(1)+"M":n>=1e3?(n/1e3).toFixed(1)+"K":String(Math.round(n))};
 function until(t){
   const m=Math.floor((new Date(t)-Date.now())/60000);
-  if(m<0)return"Passed";
+  if(!Number.isFinite(m))return"—";
+  if(m<0)return"now";
   if(m<60)return Math.max(m,1)+"m";
   if(m<1440)return Math.floor(m/60)+"h "+m%60+"m";
   return Math.floor(m/1440)+"d "+Math.floor(m%1440/60)+"h";
 }
+const rel=t=>{const u=until(t);return u==="now"||u==="—"?u:"in "+u};
 function ago(t){
   const s=Math.max(0,(Date.now()-new Date(t))/1000);
   return s<60?"just now":s<3600?Math.floor(s/60)+"m ago":s<86400?Math.floor(s/3600)+"h ago":Math.floor(s/86400)+"d ago";
@@ -250,7 +254,7 @@ const reading=compact;
 
 /* ---------- views ---------- */
 function badge(a){
-  const base=`/icons/provider/${esc(a.provider)}.png`;
+  const base=`/icons/provider/${/^[a-z0-9-]+$/.test(a.provider)?a.provider:"unknown"}.png`;
   if(a.iconFullColor)return `<span class="badge"><img src="${base}" alt="" loading="lazy"></span>`;
   return `<span class="badge" data-accent><i style="--m:url(${base})"></i></span>`;
 }
@@ -276,7 +280,7 @@ function accountCard(a){
   if(!a.enabled){cap="Disabled";val="—";t="soft"}
   else if(!a.snapshot){cap="No snapshot yet";val="—";t="soft"}
   else if(b){
-    cap=b.label+(b.resetAt?` · resets in ${until(b.resetAt)}`:"");
+    cap=b.label+(b.resetAt?` · resets ${rel(b.resetAt)}`:"");
     val=reading(b);m=meter(b,tone(b.status));
   }else{cap=LONG[st]||"No data";val=SHORT[st]||"—"}
   const drawer=open?`<div class="drawer">${drawerBody(a)}</div>`:"";
@@ -291,14 +295,15 @@ function accountCard(a){
 function drawerBody(a){
   const s=a.snapshot,bs=buckets(a);
   let h="";
-  if(s?.subscription)h+=`<div class="msg mint">${esc(s.subscription.planLabel||"Plan")}${s.subscription.bankedResets!=null?` · ${s.subscription.bankedResets} banked reset${s.subscription.bankedResets===1?"":"s"}`:""}</div>`;
-  if(s?.message&&(s.status==="error"||s.status==="stale"||s.status==="warning"))h+=`<div class="msg ${tone(s.status)}">${esc(s.message.length>240?s.message.slice(0,240)+"…":s.message)}</div>`;
+  if(s?.subscription)h+=`<div class="msg mint">${esc(s.subscription.planLabel||"Plan")}${s.subscription.bankedResets!=null?` · ${num(s.subscription.bankedResets)} banked reset${s.subscription.bankedResets===1?"":"s"}`:""}</div>`;
+  const notice={"error":"Fetch failed. Check the connection in Burnrate.","stale":"This cached reading may be out of date.","not-configured":"Complete setup in Burnrate.","manual-pending":"Waiting for a manual fetch in Burnrate."}[s?.status];
+  if(notice)h+=`<div class="msg ${tone(s.status)}">${esc(notice)}</div>`;
   for(const b of bs){
     const t=tone(b.status);
     h+=`<div class="bk"><div class="t"><span>${esc(b.label)}</span><span class="${t}">${esc(reading(b))}</span></div>
-      <div class="s">${b.resetAt?`Resets ${new Date(b.resetAt).toLocaleString([], {month:"short",day:"numeric",hour:"numeric",minute:"2-digit"})} (in ${until(b.resetAt)})`:"No scheduled reset"}</div>${meter(b,t)}</div>`;
+      <div class="s">${b.resetAt?`Resets ${new Date(b.resetAt).toLocaleString([], {month:"short",day:"numeric",hour:"numeric",minute:"2-digit"})} (${rel(b.resetAt)})`:"No scheduled reset"}</div>${meter(b,t)}</div>`;
   }
-  if(!bs.length&&!s?.message)h+=`<div class="msg soft">No usage figures in this snapshot.</div>`;
+  if(!bs.length&&!notice)h+=`<div class="msg soft">No usage figures in this snapshot.</div>`;
   if(s)h+=`<div class="s soft" style="font-size:12px;margin-top:6px">Fetched ${esc(ago(s.fetchedAt))}</div>`;
   return h;
 }
@@ -319,7 +324,7 @@ function viewUsage(){
   rows.sort((x,y)=>(x.category!=="quota")-(y.category!=="quota")||priority(x)-priority(y));
   const nr=nextReset();
   const hero=nr?`<button class="panel hero" data-open="${esc(nr.a.id)}"><small>Next reset</small>
-    <div class="big">in ${until(nr.t)}</div>
+    <div class="big">${rel(nr.t)}</div>
     <div class="line"><span>${esc(nr.a.label)} · ${esc(nr.b.label)}</span><span class="${tone(nr.b.status)}">${esc(reading(nr.b))}</span></div>${meter(nr.b,tone(nr.b.status))}</button>`:"";
   const tab=(k,l,c)=>`<button data-filter="${k}" class="${f===k?"on":""}">${l}${c?`<span class="cnt">${c}</span>`:""}</button>`;
   const disabled=accts.length-enabled.length;
@@ -337,7 +342,7 @@ function viewResets(){
   if(!items.length)return `<div class="panel empty">No upcoming resets</div>`;
   return `<div class="panel list">`+items.map(({a,b,t})=>`<div class="acct" data-id="${esc(a.id)}"><div class="row" style="cursor:default">
     ${badge(a)}<span class="mid"><div class="name">${esc(a.label)}</div><div class="cap">${esc(b.label)} · ${t.toLocaleString([], {weekday:"short",hour:"numeric",minute:"2-digit"})}</div></span>
-    <span class="right"><div class="val ${tone(b.status)}">in ${until(t)}</div>${meter(b,tone(b.status))}</span></div></div>`).join("")+`</div>`;
+    <span class="right"><div class="val ${tone(b.status)}">${rel(t)}</div>${meter(b,tone(b.status))}</span></div></div>`).join("")+`</div>`;
 }
 function dayKey(d){return d.getFullYear()+"-"+String(d.getMonth()+1).padStart(2,"0")+"-"+String(d.getDate()).padStart(2,"0")}
 function viewInsights(){
@@ -347,12 +352,12 @@ function viewInsights(){
   if(!r.available)return `<div class="panel empty">${esc(r.message||"Local insights are not available.")}</div>`;
   const byDay=new Map((r.combinedDaily||[]).map(d=>[d.date,d]));
   const days=[];for(let i=S.days-1;i>=0;i--){const d=new Date();d.setDate(d.getDate()-i);const k=dayKey(d);days.push({k,d,v:byDay.get(k)?.costUsd||0,s:byDay.get(k)?.sessions||0})}
-  const max=Math.max(...days.map(x=>x.v),0.01),total=days.reduce((a,x)=>a+x.v,0);
-  const chart=`<div class="range">${[7,14,30].map(n=>`<button data-days="${n}" class="${S.days===n?"on":""}">${n} days</button>`).join("")}</div>
-    <div class="panel"><div class="chart">${days.map(x=>`<div class="bar${x.v?"":" zero"}" style="height:${x.v?Math.max(3,x.v/max*100):2}%" title="${esc(x.k)}: ${money(x.v)} · ${x.s} sessions"></div>`).join("")}</div>
-    <div class="axis"><span>${days[0].d.toLocaleDateString([], {month:"short",day:"numeric"})}</span><span>${money(total)} total · peak ${money(max)}</span><span>${days.at(-1).d.toLocaleDateString([], {month:"short",day:"numeric"})}</span></div></div>`;
+  const rawMax=Math.max(...days.map(x=>x.v),0),max=rawMax||0.01,total=days.reduce((a,x)=>a+x.v,0);
+  const chart=`<div class="range">${[7,14].map(n=>`<button data-days="${n}" class="${S.days===n?"on":""}">${n} days</button>`).join("")}</div>
+    <div class="panel"><div class="chart">${days.map(x=>`<div class="bar${x.v?"":" zero"}" style="height:${x.v?Math.max(3,x.v/max*100):2}%" title="${esc(x.k)}: ${money(x.v)} · ${num(x.s)} sessions"></div>`).join("")}</div>
+    <div class="axis"><span>${days[0].d.toLocaleDateString([], {month:"short",day:"numeric"})}</span><span>${money(total)} total${rawMax?` · peak ${money(rawMax)}`:""}</span><span>${days.at(-1).d.toLocaleDateString([], {month:"short",day:"numeric"})}</span></div></div>`;
   const input=r.totalMonthInputTokens,out=r.totalMonthOutputTokens,cr=r.totalMonthCacheReadTokens||0,cw=r.totalMonthCacheCreationTokens||0;
-  const hit=cr+cw>0?Math.round(cr/(input+cw+cr)*100):null;
+  const hit=cr+cw>0?Math.min(100,Math.max(0,Math.round(cr/(input+cw+cr)*100))):null;
   const stats=`<div class="grid2">
     <div class="panel stat"><small>Today</small><b class="peach">${money(r.totalTodayCostUsd)}</b></div>
     <div class="panel stat"><small>Last 7 days</small><b>${money(r.totalWeekCostUsd)}</b></div>
@@ -364,10 +369,10 @@ function viewInsights(){
   const pmax=prov[0]?.monthCostUsd||1;
   const provs=prov.length?`<h2>By harness · month</h2><div class="panel list">${prov.map(p=>`<div class="acct share"><div class="t"><span>${esc(p.displayName)}</span><b>${money(p.monthCostUsd)}</b></div><div class="meter bg-soft" style="--x:0"><i style="width:${p.monthCostUsd/pmax*100}%;background:var(--peach)"></i></div></div>`).join("")}</div>`:"";
   const models=new Map();for(const p of r.providers||[])for(const m of p.modelDistribution||[])models.set(m.model,(models.get(m.model)||0)+m.costUsd);
-  const top=[...models].sort((a,b)=>b[1]-a[1]).slice(0,6);
+  const top=[...models].sort((a,b)=>b[1]-a[1]).slice(0,5);
   const mods=top.length?`<h2>Top models</h2><div class="panel list">${top.map(([m,c])=>`<div class="acct share"><div class="t"><span>${esc(m)}</span><b>${money(c)}</b></div></div>`).join("")}</div>`:"";
-  const proj=(r.topProjects||[]).slice(0,6);
-  const projs=proj.length?`<h2>Top projects</h2><div class="panel list">${proj.map(p=>`<div class="acct share"><div class="t"><span>${esc(p.project)}${p.worktreeCount>1?` <span class="soft">· ${p.worktreeCount} worktrees</span>`:""}</span><b>${money(p.costUsd)}</b></div><div class="s soft" style="font-size:12px">${p.sessions} session${p.sessions===1?"":"s"}</div></div>`).join("")}</div>`:"";
+  const proj=(r.topProjects||[]).slice(0,5);
+  const projs=proj.length?`<h2>Top projects</h2><div class="panel list">${proj.map(p=>`<div class="acct share"><div class="t"><span>${esc(p.project)}${p.worktreeCount>1?` <span class="soft">· ${num(p.worktreeCount)} worktrees</span>`:""}</span><b>${money(p.costUsd)}</b></div><div class="s soft" style="font-size:12px">${num(p.sessions)} session${p.sessions===1?"":"s"}</div></div>`).join("")}</div>`:"";
   return chart+stats+provs+mods+projs+`<div class="note" style="margin-top:12px">Costs are estimated API equivalents, not billed amounts.</div>`;
 }
 function render(){
@@ -379,10 +384,15 @@ function render(){
   $("#ago").textContent=ago(S.status.generatedAt);
   $("#refreshBtn").hidden=!S.status.allowRefresh;
   $("#banner").style.display=S.online?"none":"block";
-  const y=scrollY;
-  $("#app").innerHTML=S.tab==="usage"?viewUsage():S.tab==="resets"?viewResets():viewInsights();
+  const html=S.tab==="usage"?viewUsage():S.tab==="resets"?viewResets():viewInsights();
   document.querySelectorAll("#tabs button").forEach(b=>b.classList.toggle("on",b.dataset.tab===S.tab));
-  paintAccents();scrollTo(0,y);
+  // Only touch the DOM when something visible changed, so scrolling is never interrupted.
+  if(html!==S.html){
+    const y=scrollY;
+    S.html=html;$("#app").innerHTML=html;
+    scrollTo(0,y);
+  }
+  paintAccents();
 }
 
 /* ---------- events ---------- */
@@ -392,15 +402,17 @@ document.addEventListener("click",e=>{
   if(t.dataset.toggle){const id=t.dataset.toggle;S.open.has(id)?S.open.delete(id):S.open.add(id)}
   else if(t.dataset.filter)S.filter=t.dataset.filter;
   else if(t.dataset.days)S.days=+t.dataset.days;
-  else if(t.dataset.tab){S.tab=t.dataset.tab;scrollTo(0,0);if(S.tab==="insights")loadInsights()}
+  else if(t.dataset.tab){S.tab=t.dataset.tab;if(S.tab==="insights")loadInsights()}
   else if(t.dataset.open){S.tab="usage";S.filter="all";S.open.add(t.dataset.open)}
   render();
+  if(t.dataset.tab)scrollTo(0,0);
+  if(t.dataset.open)document.querySelector(`[data-id="${CSS.escape(t.dataset.open)}"]`)?.scrollIntoView({block:"center",behavior:"smooth"});
 });
 function toast(msg){const t=$("#toast");t.textContent=msg;t.classList.add("show");clearTimeout(toast.h);toast.h=setTimeout(()=>t.classList.remove("show"),2600)}
 $("#refreshBtn").onclick=async()=>{
   if(S.busy)return;S.busy=true;$("#refreshBtn").classList.add("spin");
   try{
-    const r=await fetch("/api/refresh",{method:"POST",headers:{"X-Burnrate-Action":"1"}});
+    const r=await timed("/api/refresh",{method:"POST",headers:{"X-Burnrate-Action":"1"}},25000);
     if(r.status===429)toast("Refreshed a moment ago");
     else if(!r.ok)toast("Refresh failed");
     else{toast("Refreshed free providers");await loadStatus()}
@@ -409,9 +421,13 @@ $("#refreshBtn").onclick=async()=>{
 };
 
 /* ---------- data ---------- */
+function timed(url,opts={},ms=10000){
+  const c=new AbortController(),h=setTimeout(()=>c.abort(),ms);
+  return fetch(url,{...opts,signal:c.signal}).finally(()=>clearTimeout(h));
+}
 async function loadStatus(){
   try{
-    const r=await fetch("/api/status",{cache:"no-store"});
+    const r=await timed("/api/status",{cache:"no-store"});
     if(!r.ok)throw 0;
     S.status=await r.json();S.online=true;
     applyTheme();
@@ -421,11 +437,15 @@ async function loadStatus(){
 let insightsTimer;
 async function loadInsights(){
   clearTimeout(insightsTimer);
+  if(S.loadingInsights)return;
+  S.loadingInsights=true;
   try{
-    const r=await fetch("/api/insights",{cache:"no-store"});
+    const r=await timed("/api/insights",{cache:"no-store"});
+    if(!r.ok)throw 0;
     S.insights=await r.json();
-    if(S.insights.loading)insightsTimer=setTimeout(loadInsights,1500);
+    if(S.insights.loading)insightsTimer=setTimeout(()=>{if(!document.hidden)loadInsights()},1500);
   }catch{}
+  S.loadingInsights=false;
   render();
 }
 loadStatus().then(loadInsights);
