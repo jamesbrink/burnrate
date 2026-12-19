@@ -175,7 +175,7 @@ function applyTheme(){
   const moon='<svg viewBox="0 0 24 24"><path d="M20 14.5A8 8 0 0 1 9.5 4a8 8 0 1 0 10.5 10.5z"/></svg>';
   $("#themeBtn").innerHTML=t==="dark"?sun:moon;
 }
-dark.addEventListener("change",applyTheme);
+dark.addEventListener("change",()=>{applyTheme();paintAccents()});
 $("#themeBtn").onclick=()=>{S.pref=effectiveTheme()==="dark"?"light":"dark";store.set("burnrate-theme",S.pref);applyTheme();paintAccents()};
 
 /* ---------- formatting (mirrors the desktop app) ---------- */
@@ -367,7 +367,7 @@ function viewInsights(){
     <div class="panel stat"><small>Cache hit rate</small><b>${hit==null?"—":hit+"%"}</b></div></div>`;
   const prov=(r.providers||[]).filter(p=>p.monthCostUsd>0).sort((a,b)=>b.monthCostUsd-a.monthCostUsd);
   const pmax=prov[0]?.monthCostUsd||1;
-  const provs=prov.length?`<h2>By harness · month</h2><div class="panel list">${prov.map(p=>`<div class="acct share"><div class="t"><span>${esc(p.displayName)}</span><b>${money(p.monthCostUsd)}</b></div><div class="meter bg-soft" style="--x:0"><i style="width:${p.monthCostUsd/pmax*100}%;background:var(--peach)"></i></div></div>`).join("")}</div>`:"";
+  const provs=prov.length?`<h2>By harness · month</h2><div class="panel list">${prov.map(p=>`<div class="acct share"><div class="t"><span>${esc(p.displayName)}</span><b>${money(p.monthCostUsd)}</b></div><div class="meter bg-soft"><i style="width:${p.monthCostUsd/pmax*100}%;background:var(--peach)"></i></div></div>`).join("")}</div>`:"";
   const models=new Map();for(const p of r.providers||[])for(const m of p.modelDistribution||[])models.set(m.model,(models.get(m.model)||0)+m.costUsd);
   const top=[...models].sort((a,b)=>b[1]-a[1]).slice(0,5);
   const mods=top.length?`<h2>Top models</h2><div class="panel list">${top.map(([m,c])=>`<div class="acct share"><div class="t"><span>${esc(m)}</span><b>${money(c)}</b></div></div>`).join("")}</div>`:"";
@@ -426,12 +426,15 @@ function timed(url,opts={},ms=10000){
   return fetch(url,{...opts,signal:c.signal}).finally(()=>clearTimeout(h));
 }
 async function loadStatus(){
+  if(S.loadingStatus)return;
+  S.loadingStatus=true;
   try{
     const r=await timed("/api/status",{cache:"no-store"});
     if(!r.ok)throw 0;
     S.status=await r.json();S.online=true;
     applyTheme();
   }catch{S.online=false;if(!S.status){$("#app").innerHTML='<div class="panel empty">Can\'t reach Burnrate. Retrying…</div>'}}
+  S.loadingStatus=false;
   render();
 }
 let insightsTimer;
@@ -444,7 +447,9 @@ async function loadInsights(){
     if(!r.ok)throw 0;
     S.insights=await r.json();
     if(S.insights.loading)insightsTimer=setTimeout(()=>{if(!document.hidden)loadInsights()},1500);
-  }catch{}
+  }catch{
+    insightsTimer=setTimeout(()=>{if(!document.hidden)loadInsights()},5000);
+  }
   S.loadingInsights=false;
   render();
 }

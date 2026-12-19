@@ -696,6 +696,7 @@ impl BurnrateApp {
             }
             self.web_server_target = None;
             self.web_server_ui = WebServerUiState::default();
+            self.web_url_copied_at = None;
             return;
         }
         let Ok(ip) = self.settings.web_server_bind.trim().parse::<IpAddr>() else {

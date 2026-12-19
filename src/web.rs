@@ -179,6 +179,7 @@ struct Shared {
     insights: Cached,
     insights_inflight: AtomicBool,
     last_refresh: Mutex<Option<Instant>>,
+    refresh_busy: AtomicBool,
 }
 
 pub(crate) fn start_server(
@@ -203,6 +204,7 @@ pub(crate) fn start_server(
         insights: RwLock::new(None),
         insights_inflight: AtomicBool::new(false),
         last_refresh: Mutex::new(None),
+        refresh_busy: AtomicBool::new(false),
     });
     let task = runtime.spawn(accept_loop(listener, Arc::clone(&shared), shutdown_rx));
     Ok(WebServerHandle {
@@ -225,6 +227,7 @@ async fn accept_loop(
             return;
         };
         tokio::select! {
+            biased;
             _ = shutdown.changed() => return,
             accepted = listener.accept() => match accepted {
                 Ok((stream, _)) => {
@@ -283,6 +286,7 @@ fn parse_request(head: &[u8]) -> std::result::Result<Request, HttpError> {
         sec_fetch_site: None,
     };
     let mut saw_length = false;
+    let mut saw_action = false;
     for line in lines {
         let Some((name, value)) = line.split_once(':') else {
             return Err(HttpError(400));
@@ -292,7 +296,16 @@ fn parse_request(head: &[u8]) -> std::result::Result<Request, HttpError> {
         }
         let value = value.trim();
         match name.to_ascii_lowercase().as_str() {
-            "x-burnrate-action" => request.action_header = value == "1",
+            "x-burnrate-action" => {
+                if saw_action {
+                    return Err(HttpError(400));
+                }
+                saw_action = true;
+                request.action_header = value == "1";
+            }
+            "host" if request.host.is_some() => return Err(HttpError(400)),
+            "origin" if request.origin.is_some() => return Err(HttpError(400)),
+            "sec-fetch-site" if request.sec_fetch_site.is_some() => return Err(HttpError(400)),
             "host" => request.host = Some(value.to_ascii_lowercase()),
             "origin" => request.origin = Some(value.to_ascii_lowercase()),
             "sec-fetch-site" => request.sec_fetch_site = Some(value.to_ascii_lowercase()),
@@ -315,17 +328,36 @@ fn parse_request(head: &[u8]) -> std::result::Result<Request, HttpError> {
 /// Is this `Host` one of ours? Browsers always send the name typed into the address
 /// bar, so refusing foreign names stops DNS-rebinding pages from reading the API.
 fn host_allowed(host: &str, loopback_only: bool) -> bool {
-    let name = if let Some(rest) = host.strip_prefix('[') {
-        match rest.find(']') {
-            Some(end) => &rest[..end],
-            None => return false,
+    let (name, port) = if let Some(rest) = host.strip_prefix('[') {
+        let Some((inner, after)) = rest.split_once(']') else {
+            return false;
+        };
+        let port = match after {
+            "" => None,
+            _ => match after.strip_prefix(':') {
+                Some(port) => Some(port),
+                None => return false,
+            },
+        };
+        if inner.parse::<std::net::Ipv6Addr>().is_err() {
+            return false;
         }
-    } else if host.matches(':').count() > 1 {
-        return false;
+        (inner, port)
     } else {
-        host.rsplit_once(':').map_or(host, |(name, _)| name)
+        match host.split_once(':') {
+            Some((_, port)) if port.contains(':') => return false,
+            Some((name, port)) => (name, Some(port)),
+            None => (host, None),
+        }
     };
-    let name = name.trim_end_matches('.');
+    if let Some(port) = port
+        && (port.is_empty()
+            || !port.bytes().all(|b| b.is_ascii_digit())
+            || port.parse::<u16>().is_err())
+    {
+        return false;
+    }
+    let name = name.strip_suffix('.').unwrap_or(name);
     if name.is_empty() {
         return false;
     }
@@ -339,7 +371,7 @@ fn host_allowed(host: &str, loopback_only: bool) -> bool {
         || !name.contains('.')
         || [".localhost", ".ts.net", ".local", ".lan", ".home.arpa"]
             .iter()
-            .any(|suffix| name.ends_with(suffix))
+            .any(|suffix| name.len() > suffix.len() && name.ends_with(suffix))
 }
 
 /// State-changing requests must come from this page itself.
@@ -353,9 +385,23 @@ fn same_origin(request: &Request) -> bool {
     }
     match (&request.origin, &request.host) {
         (None, _) => true,
-        (Some(origin), Some(host)) => origin
-            .split_once("://")
-            .is_some_and(|(_, origin_host)| origin_host == host),
+        (Some(origin), Some(host)) => {
+            let Some((scheme, origin_host)) = origin.split_once("://") else {
+                return false;
+            };
+            let default_port = match scheme {
+                "http" => ":80",
+                "https" => ":443",
+                _ => return false,
+            };
+            let bare = |value: &str| {
+                value
+                    .strip_suffix(default_port)
+                    .unwrap_or(value)
+                    .to_string()
+            };
+            bare(origin_host) == bare(host)
+        }
         (Some(_), None) => false,
     }
 }
@@ -561,12 +607,22 @@ async fn refresh(shared: &Arc<Shared>, request: &Request) -> Response {
             let elapsed = at.elapsed();
             if elapsed < REFRESH_COOLDOWN {
                 let mut response = Response::error(429, "refreshed recently");
-                response.retry_after = Some(REFRESH_COOLDOWN.saturating_sub(elapsed).as_secs() + 1);
+                response.retry_after = Some(
+                    REFRESH_COOLDOWN
+                        .saturating_sub(elapsed)
+                        .as_secs_f64()
+                        .ceil()
+                        .max(1.0) as u64,
+                );
                 return response;
             }
         }
         *last = Some(Instant::now());
     }
+    if shared.refresh_busy.swap(true, Ordering::AcqRel) {
+        return Response::error(429, "a refresh is already running");
+    }
+    let _busy = RefreshBusyGuard(Arc::clone(shared));
     // Free providers only: billable AWS Cost Explorer is never force-polled here.
     let result = fetch(
         &shared.source,
@@ -576,7 +632,9 @@ async fn refresh(shared: &Arc<Shared>, request: &Request) -> Response {
         }),
     )
     .await;
-    *shared.status.write().await = None;
+    // Retire any cached status, including one a concurrent request is still building.
+    shared.allow_gen.fetch_add(1, Ordering::AcqRel);
+    *shared.last_refresh.lock().await = Some(Instant::now());
     match result {
         Ok(value) => {
             let refreshed = value
@@ -776,6 +834,15 @@ fn spawn_insights_refresh(shared: &Arc<Shared>) {
     });
 }
 
+/// Clears the refresh-in-progress flag when the request ends for any reason.
+struct RefreshBusyGuard(Arc<Shared>);
+
+impl Drop for RefreshBusyGuard {
+    fn drop(&mut self) {
+        self.0.refresh_busy.store(false, Ordering::Release);
+    }
+}
+
 /// Clears the single-flight flag even if the task is aborted or panics.
 struct InflightGuard(Arc<Shared>);
 
@@ -848,7 +915,10 @@ fn web_insights(report: LocalUsageReport) -> WebInsights {
         total_month_output_tokens: report.total_month_output_tokens,
         total_month_cache_read_tokens: report.total_month_cache_read_tokens,
         total_month_cache_creation_tokens: report.total_month_cache_creation_tokens,
-        combined_daily: report.combined_daily,
+        combined_daily: {
+            let skip = report.combined_daily.len().saturating_sub(14);
+            report.combined_daily.into_iter().skip(skip).collect()
+        },
         providers: report
             .providers
             .into_iter()
@@ -1264,7 +1334,7 @@ mod tests {
     fn test_server(
         bind: [u8; 4],
         allow_refresh: bool,
-    ) -> (tokio::runtime::Runtime, WebServerHandle) {
+    ) -> (tempfile::TempDir, tokio::runtime::Runtime, WebServerHandle) {
         let dir = tempfile::tempdir().unwrap();
         let store = ConfigStore::open_at(
             dir.path().join("burnrate.sqlite"),
@@ -1272,8 +1342,6 @@ mod tests {
         )
         .unwrap();
         let state = AppState::from_store_for_tests(Arc::new(store)).unwrap();
-        // Keep the temp dir alive for the server's lifetime.
-        std::mem::forget(dir);
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let handle = start_server(
             &runtime,
@@ -1287,12 +1355,12 @@ mod tests {
             },
         )
         .unwrap();
-        (runtime, handle)
+        (dir, runtime, handle)
     }
 
     #[test]
     fn rejects_foreign_hosts_and_serves_tailscale_names() {
-        let (_runtime, handle) = test_server([127, 0, 0, 1], true);
+        let (_dir, _runtime, handle) = test_server([127, 0, 0, 1], true);
         let addr = handle.addr();
         let get = |host: &str| {
             http(
@@ -1305,7 +1373,7 @@ mod tests {
         assert_eq!(get("evil.example"), 403);
         assert_eq!(get("halcyon.tail3acca.ts.net"), 403);
 
-        let (_runtime, open) = test_server([0, 0, 0, 0], true);
+        let (_dir, _runtime, open) = test_server([0, 0, 0, 0], true);
         let addr = open.addr();
         let port = addr.port();
         let get = |host: &str| {
@@ -1322,7 +1390,7 @@ mod tests {
 
     #[test]
     fn refresh_rejects_cross_origin_requests() {
-        let (_runtime, handle) = test_server([127, 0, 0, 1], true);
+        let (_dir, _runtime, handle) = test_server([127, 0, 0, 1], true);
         let addr = handle.addr();
         let host = format!("127.0.0.1:{}", addr.port());
         let post = |extra: &str| {
@@ -1346,7 +1414,7 @@ mod tests {
 
     #[test]
     fn page_csp_pins_the_inline_script_by_hash() {
-        let (_runtime, handle) = test_server([127, 0, 0, 1], true);
+        let (_dir, _runtime, handle) = test_server([127, 0, 0, 1], true);
         let (_, head, _) = http(handle.addr(), "GET / HTTP/1.1\r\n\r\n");
         assert!(head.contains("script-src 'sha256-"), "{head}");
         assert!(!head.contains("script-src 'self'"));
@@ -1389,6 +1457,55 @@ mod tests {
         ];
         for text in bad {
             assert!(parse(text).is_err(), "{text}");
+        }
+    }
+
+    #[test]
+    fn host_allowed_rejects_malformed_and_bare_suffix_hosts() {
+        for bad in [
+            "[::1]evil.example",
+            "[::1]:notaport",
+            "[127.0.0.1]:8765",
+            "127.0.0.1:notaport",
+            "localhost:99999",
+            "localhost:",
+            "localhost..",
+        ] {
+            assert!(!host_allowed(bad, true), "{bad}");
+        }
+        for bad in [".ts.net", ".local", "x..ts.net.evil.example"] {
+            assert!(!host_allowed(bad, false), "{bad}");
+        }
+        assert!(host_allowed("localhost.", true));
+        assert!(host_allowed("mac.local.:8765", false));
+    }
+
+    #[test]
+    fn same_origin_checks_scheme_and_default_ports() {
+        let req = |origin: &str, host: &str| Request {
+            method: "POST".into(),
+            path: "/api/refresh".into(),
+            action_header: true,
+            host: Some(host.into()),
+            origin: Some(origin.into()),
+            sec_fetch_site: None,
+        };
+        assert!(same_origin(&req("http://127.0.0.1:8765", "127.0.0.1:8765")));
+        assert!(same_origin(&req("http://mac.local", "mac.local:80")));
+        assert!(!same_origin(&req("ftp://127.0.0.1:8765", "127.0.0.1:8765")));
+        assert!(!same_origin(&req("http://evil.example", "127.0.0.1:8765")));
+        assert!(!same_origin(&req("http://127.0.0.1:1", "127.0.0.1:8765")));
+    }
+
+    #[test]
+    fn parser_rejects_duplicate_security_headers() {
+        for dup in [
+            "GET / HTTP/1.1\r\nHost: a\r\nHost: b",
+            "GET / HTTP/1.1\r\nOrigin: a\r\nOrigin: b",
+            "GET / HTTP/1.1\r\nSec-Fetch-Site: a\r\nSec-Fetch-Site: b",
+            "POST / HTTP/1.1\r\nX-Burnrate-Action: 1\r\nX-Burnrate-Action: 1",
+        ] {
+            assert_eq!(parse(dup), Err(HttpError(400)), "{dup}");
         }
     }
 }
