@@ -360,8 +360,8 @@ fn general(
             if cfg!(target_os = "macos") {
                 changed |= toggle(
                     &mut child,
-                    "Hide Dock icon",
-                    "Keep Burnrate out of the Dock and app switcher",
+                    "Hide Dock icon when closed",
+                    "Show in Dock only while the dashboard is open",
                     &mut draft.hide_from_dock,
                 );
             }
@@ -570,7 +570,15 @@ fn web_server(
         label(&clip, x, y + 12., err, 13., c.red);
         click(ui, area(x, y, right - x, 30.), "web-error").on_hover_text(err);
     } else if let Some(url) = &web.display_url {
-        label(ui.painter(), x, y + 12., url, 13.5, c.mint);
+        let url_rect = area(x, y, (right - 66. - 8. - 72. - 12. - x).max(40.), 30.);
+        let clip = ui.painter().with_clip_rect(url_rect);
+        label(&clip, x, y + 12., url, 13.5, c.mint);
+        if click(ui, url_rect, "web-url")
+            .on_hover_text(format!("{url}\nClick to copy"))
+            .clicked()
+        {
+            actions.push(SettingsAction::CopyWebUrl(url.clone()));
+        }
         if pill_button(
             ui,
             area(right - 66., y - 15., 66., 30.),

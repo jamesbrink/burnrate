@@ -208,6 +208,18 @@ impl BurnrateApp {
             });
         }
 
+        {
+            let reopen_tx = tray_tx.clone();
+            let reopen_wake = Arc::clone(&wake_ui);
+            tray::install_macos_reopen_handler(move || {
+                #[cfg(target_os = "macos")]
+                let _ = reopen_tx.send(TrayAction::ReopenMainWindow);
+                #[cfg(not(target_os = "macos"))]
+                let _ = &reopen_tx;
+                reopen_wake();
+            });
+        }
+
         let tray_handle = match TrayHandle::install(tray_tx, {
             let wake = wake_ui.clone();
             move || wake()
@@ -224,7 +236,11 @@ impl BurnrateApp {
 
         // Only stay hidden at launch if the system tray icon actually installed.
         let start_hidden = requested_start_hidden && tray_handle.is_some();
-        let hide_dock = (start_hidden || initial.settings.hide_from_dock) && tray_handle.is_some();
+        let hide_dock = tray::should_hide_from_dock(
+            !start_hidden,
+            initial.settings.hide_from_dock,
+            tray_handle.is_some(),
+        );
         tray::apply_activation_policy(hide_dock);
         if !hide_dock {
             tray::set_dock_icon_if_unbundled();
@@ -296,7 +312,7 @@ impl BurnrateApp {
             active_tab: NavTab::Dashboard,
             workspace: Default::default(),
             main_visible: !start_hidden,
-            main_focus_frames: 0,
+            main_focus_frames: if start_hidden { 0 } else { 2 },
             hud_open: false,
             hud_had_focus: false,
             hud_window_configured: false,
@@ -743,7 +759,30 @@ impl BurnrateApp {
                     copied_url: false,
                 };
                 self.web_server_target = Some(target);
+                let resolve_addr = handle.addr();
                 self.web_server = Some(handle);
+                // Swap the raw IP for the Tailscale hostname once reverse DNS answers.
+                let tx = self.event_tx.clone();
+                let wake = Arc::clone(&self.wake_ui);
+                self.runtime.spawn(async move {
+                    let resolved = tokio::time::timeout(
+                        Duration::from_millis(750),
+                        tokio::task::spawn_blocking(move || {
+                            crate::web::resolve_display_url(resolve_addr)
+                        }),
+                    )
+                    .await
+                    .ok()
+                    .and_then(|joined| joined.ok())
+                    .flatten();
+                    if let Some(url) = resolved {
+                        let _ = tx.send(BackendEvent::WebDisplayUrlResolved {
+                            addr: resolve_addr,
+                            url,
+                        });
+                        wake();
+                    }
+                });
             }
             Err(err) => {
                 self.web_server_target = None;
@@ -776,12 +815,7 @@ impl BurnrateApp {
                     );
                     tray.update_summary(&summary);
                 }
-                let hide_dock = (!self.main_visible || self.settings.hide_from_dock)
-                    && self.tray_handle.is_some();
-                tray::apply_activation_policy(hide_dock);
-                if !hide_dock {
-                    tray::set_dock_icon_if_unbundled();
-                }
+                self.sync_activation_policy();
                 if insights_turned_off {
                     self.local_usage = None;
                     self.insights_stale = false;
@@ -1155,12 +1189,7 @@ impl BurnrateApp {
         self.workspace.reset_navigation();
         self.main_visible = true;
         self.main_focus_frames = 3;
-        let hide_dock =
-            (!self.main_visible || self.settings.hide_from_dock) && self.tray_handle.is_some();
-        tray::apply_activation_policy(hide_dock);
-        if !hide_dock {
-            tray::set_dock_icon_if_unbundled();
-        }
+        self.sync_activation_policy();
         ctx.send_viewport_cmd(ViewportCommand::Visible(true));
         ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
         ctx.send_viewport_cmd(ViewportCommand::Focus);
@@ -1169,9 +1198,23 @@ impl BurnrateApp {
         ctx.request_repaint();
     }
 
+    /// Dock / Command-Tab visibility: always shown while the Dashboard is open;
+    /// hidden after it closes only when "Hide Dock icon when closed" is on.
+    fn sync_activation_policy(&self) {
+        let hide_dock = tray::should_hide_from_dock(
+            self.main_visible,
+            self.settings.hide_from_dock,
+            self.tray_handle.is_some(),
+        );
+        tray::apply_activation_policy(hide_dock);
+        if !hide_dock {
+            tray::set_dock_icon_if_unbundled();
+        }
+    }
+
     fn hide_main_window(&mut self, ctx: &egui::Context) {
         self.main_visible = false;
-        tray::apply_activation_policy(true);
+        self.sync_activation_policy();
         self.main_focus_frames = 0;
         self.workspace.release_transient_caches();
         ctx.send_viewport_cmd(ViewportCommand::Visible(false));
@@ -1255,6 +1298,22 @@ impl BurnrateApp {
                 TrayAction::ToggleHud { anchor } => self.toggle_hud(ctx, anchor),
                 #[cfg(target_os = "macos")]
                 TrayAction::DismissHud => self.close_hud(ctx),
+                #[cfg(target_os = "macos")]
+                TrayAction::ReopenMainWindow => {
+                    self.close_hud(ctx);
+                    if !self.main_visible {
+                        self.show_main_window(ctx, None);
+                    } else {
+                        // Already open (minimized or behind other windows): just
+                        // bring it forward and keep the current tab and state.
+                        self.main_focus_frames = 3;
+                        ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+                        ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
+                        ctx.send_viewport_cmd(ViewportCommand::Focus);
+                        tray::activate_app();
+                        ctx.request_repaint();
+                    }
+                }
                 TrayAction::OpenDashboard => {
                     self.close_hud(ctx);
                     self.show_main_window(ctx, None);
@@ -1346,12 +1405,7 @@ impl BurnrateApp {
                     }
 
                     if dock_changed {
-                        let hide_dock = (!self.main_visible || self.settings.hide_from_dock)
-                            && self.tray_handle.is_some();
-                        tray::apply_activation_policy(hide_dock);
-                        if !hide_dock {
-                            tray::set_dock_icon_if_unbundled();
-                        }
+                        self.sync_activation_policy();
                     }
                     if !self.settings.local_insights {
                         self.local_usage = None;
@@ -1575,6 +1629,11 @@ impl BurnrateApp {
                     self.sending_test_notif = false;
                     self.test_notif_feedback =
                         Some(result.map(|()| "Test notification delivered.".to_string()));
+                }
+                BackendEvent::WebDisplayUrlResolved { addr, url } => {
+                    if self.web_server_ui.listening_addr == Some(addr) {
+                        self.web_server_ui.display_url = Some(url);
+                    }
                 }
                 BackendEvent::StatusError(err) => {
                     // Never clear unrelated in-flight `fetching_accounts` here (could allow double-clicking a billable AWS fetch).

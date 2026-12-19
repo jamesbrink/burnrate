@@ -950,15 +950,146 @@ fn web_insights(report: LocalUsageReport) -> WebInsights {
 /// A URL a person can open. A wildcard listen address is replaced by the address
 /// this machine uses to reach the network (the Tailscale address when it is up).
 pub(crate) fn display_url(addr: SocketAddr) -> String {
-    let ip = if addr.ip().is_unspecified() {
-        preferred_local_ip().unwrap_or_else(|| [127, 0, 0, 1].into())
-    } else {
-        addr.ip()
-    };
+    let ip = display_target_ip(addr);
     match ip {
         IpAddr::V6(v6) => format!("http://[{v6}]:{}", addr.port()),
         IpAddr::V4(v4) => format!("http://{v4}:{}", addr.port()),
     }
+}
+
+fn display_target_ip(addr: SocketAddr) -> IpAddr {
+    if addr.ip().is_unspecified() {
+        preferred_local_ip().unwrap_or_else(|| [127, 0, 0, 1].into())
+    } else {
+        addr.ip()
+    }
+}
+
+/// Whether `ip` is a Tailscale address (CGNAT `100.64.0.0/10` or `fd7a:115c:a1e0::/48`).
+fn is_tailscale_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let [a, b, ..] = v4.octets();
+            a == 100 && (64..=127).contains(&b)
+        }
+        IpAddr::V6(v6) => {
+            let s = v6.segments();
+            s[0] == 0xfd7a && s[1] == 0x115c && s[2] == 0xa1e0
+        }
+    }
+}
+
+/// Normalises a reverse-DNS name and keeps it only if our own `Host` allowlist
+/// would accept it, so the app never advertises a URL it would answer with 403.
+fn sanitize_tailscale_hostname(raw: &str) -> Option<String> {
+    let name = raw.trim().trim_end_matches('.').to_ascii_lowercase();
+    if name.is_empty()
+        || name.len() > 253
+        || name.starts_with(['.', '-'])
+        || name.ends_with(['.', '-'])
+        || name.contains("..")
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'.' || b == b'-')
+        || name.parse::<IpAddr>().is_ok()
+        || !host_allowed(&name, false)
+    {
+        return None;
+    }
+    Some(name)
+}
+
+#[cfg(unix)]
+fn reverse_lookup_hostname(ip: IpAddr) -> Option<String> {
+    use std::ffi::CStr;
+
+    let mut host = [0 as libc::c_char; 1025];
+    let rc = match ip {
+        IpAddr::V4(v4) => {
+            // SAFETY: zeroed `sockaddr_in` is a valid initial value; fields are set below.
+            let mut sa: libc::sockaddr_in = unsafe { std::mem::zeroed() };
+            sa.sin_family = libc::AF_INET as libc::sa_family_t;
+            sa.sin_addr = libc::in_addr {
+                s_addr: u32::from_ne_bytes(v4.octets()),
+            };
+            #[cfg(any(
+                target_os = "macos",
+                target_os = "ios",
+                target_os = "freebsd",
+                target_os = "openbsd",
+                target_os = "netbsd",
+                target_os = "dragonfly"
+            ))]
+            {
+                sa.sin_len = std::mem::size_of::<libc::sockaddr_in>() as u8;
+            }
+            // SAFETY: `sa` and `host` are valid for the sizes passed.
+            unsafe {
+                libc::getnameinfo(
+                    (&raw const sa).cast::<libc::sockaddr>(),
+                    std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
+                    host.as_mut_ptr(),
+                    host.len() as libc::socklen_t,
+                    std::ptr::null_mut(),
+                    0,
+                    libc::NI_NAMEREQD,
+                )
+            }
+        }
+        IpAddr::V6(v6) => {
+            // SAFETY: zeroed `sockaddr_in6` is a valid initial value; fields are set below.
+            let mut sa: libc::sockaddr_in6 = unsafe { std::mem::zeroed() };
+            sa.sin6_family = libc::AF_INET6 as libc::sa_family_t;
+            sa.sin6_addr = libc::in6_addr {
+                s6_addr: v6.octets(),
+            };
+            #[cfg(any(
+                target_os = "macos",
+                target_os = "ios",
+                target_os = "freebsd",
+                target_os = "openbsd",
+                target_os = "netbsd",
+                target_os = "dragonfly"
+            ))]
+            {
+                sa.sin6_len = std::mem::size_of::<libc::sockaddr_in6>() as u8;
+            }
+            // SAFETY: `sa` and `host` are valid for the sizes passed.
+            unsafe {
+                libc::getnameinfo(
+                    (&raw const sa).cast::<libc::sockaddr>(),
+                    std::mem::size_of::<libc::sockaddr_in6>() as libc::socklen_t,
+                    host.as_mut_ptr(),
+                    host.len() as libc::socklen_t,
+                    std::ptr::null_mut(),
+                    0,
+                    libc::NI_NAMEREQD,
+                )
+            }
+        }
+    };
+    if rc != 0 {
+        return None;
+    }
+    // SAFETY: on success `getnameinfo` wrote a NUL-terminated string into `host`.
+    let name = unsafe { CStr::from_ptr(host.as_ptr()) }.to_str().ok()?;
+    sanitize_tailscale_hostname(name)
+}
+
+#[cfg(not(unix))]
+fn reverse_lookup_hostname(_ip: IpAddr) -> Option<String> {
+    None
+}
+
+/// A friendlier URL using the Tailscale MagicDNS hostname, when this machine is
+/// reachable on a Tailscale address. Does reverse DNS, so call it off the UI thread.
+/// Returns `None` (with no DNS traffic) for loopback and ordinary LAN addresses.
+pub(crate) fn resolve_display_url(addr: SocketAddr) -> Option<String> {
+    let ip = display_target_ip(addr);
+    if !is_tailscale_ip(ip) {
+        return None;
+    }
+    reverse_lookup_hostname(ip).map(|host| format!("http://{host}:{}", addr.port()))
 }
 
 fn preferred_local_ip() -> Option<IpAddr> {
@@ -1054,10 +1185,22 @@ pub(crate) fn run_cli(args: &[String]) -> i32 {
             return 1;
         }
     };
-    println!(
-        "Burnrate web view listening on {}",
-        display_url(handle.addr())
-    );
+    let shown = runtime
+        .block_on(async {
+            tokio::time::timeout(
+                Duration::from_millis(750),
+                tokio::task::spawn_blocking({
+                    let addr = handle.addr();
+                    move || resolve_display_url(addr)
+                }),
+            )
+            .await
+        })
+        .ok()
+        .and_then(|joined| joined.ok())
+        .flatten()
+        .unwrap_or_else(|| display_url(handle.addr()));
+    println!("Burnrate web view listening on {shown}");
     if ip.is_unspecified() {
         println!("Reachable on every network interface (for example your Tailscale address).");
     }
@@ -1073,6 +1216,59 @@ mod tests {
 
     use super::*;
     use crate::storage::ConfigStore;
+
+    #[test]
+    fn recognises_tailscale_addresses() {
+        for yes in [
+            "100.64.0.1",
+            "100.80.133.72",
+            "100.127.255.254",
+            "fd7a:115c:a1e0::1",
+        ] {
+            assert!(is_tailscale_ip(yes.parse().unwrap()), "{yes}");
+        }
+        for no in [
+            "100.63.255.255",
+            "100.128.0.1",
+            "127.0.0.1",
+            "192.168.1.1",
+            "::1",
+            "fe80::1",
+        ] {
+            assert!(!is_tailscale_ip(no.parse().unwrap()), "{no}");
+        }
+    }
+
+    #[test]
+    fn sanitizes_reverse_dns_names() {
+        assert_eq!(
+            sanitize_tailscale_hostname("Halcyon.tail3acca.ts.net.").as_deref(),
+            Some("halcyon.tail3acca.ts.net")
+        );
+        assert_eq!(
+            sanitize_tailscale_hostname("halcyon").as_deref(),
+            Some("halcyon")
+        );
+        for bad in [
+            "100.80.133.72",
+            "evil.example.com",
+            ".ts.net",
+            "",
+            "a..ts.net",
+            "bad_name.ts.net",
+        ] {
+            assert_eq!(sanitize_tailscale_hostname(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn no_dns_lookup_for_non_tailscale_addresses() {
+        assert_eq!(resolve_display_url("127.0.0.1:8765".parse().unwrap()), None);
+        assert_eq!(
+            resolve_display_url("192.168.1.5:8765".parse().unwrap()),
+            None
+        );
+    }
 
     fn parse(text: &str) -> std::result::Result<Request, HttpError> {
         parse_request(text.as_bytes())

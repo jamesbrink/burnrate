@@ -49,7 +49,7 @@ Use **Settings → Alerts** to control notifications and status colors.
 - **Appearance**: System, Light, or Dark (Obsidian Ember / Clean Slate).
 - **Menu bar indicator**: `Icon Only`, `Status Badge` (`!1` / `⚠2` / `~`), or `Worst Quota` (`71%`).
 - **Open at Login**: creates a macOS LaunchAgent or Linux XDG autostart `.desktop` entry.
-- **Hide Dock icon (macOS)**: keeps Burnrate in menu-bar-only mode (`NSApplicationActivationPolicy::Accessory`) even while the Dashboard is open.
+- **Hide Dock icon when closed (macOS)**: hides Burnrate from the Dock and app switcher while it runs in the menu bar, and shows it automatically whenever the Dashboard window is open, so Command-Tab and the Dock always bring you back. Turn it off to keep Burnrate in the Dock even after you close the window. Clicking the Dock icon reopens the Dashboard.
 
 ## Mobile web view (optional)
 

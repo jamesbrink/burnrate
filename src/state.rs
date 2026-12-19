@@ -39,6 +39,11 @@ use crate::{
 pub(crate) enum BackendEvent {
     DashboardUpdated(DashboardState),
     ExternalStateSync(DashboardState),
+    /// Reverse-DNS (Tailscale MagicDNS) name for the running web view's URL.
+    WebDisplayUrlResolved {
+        addr: std::net::SocketAddr,
+        url: String,
+    },
     AccountsMutated(Vec<AccountView>),
     AccountSnapshotUpdated {
         snapshot: UsageSnapshot,
