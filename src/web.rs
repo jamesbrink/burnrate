@@ -1188,7 +1188,7 @@ pub(crate) fn run_cli(args: &[String]) -> i32 {
     let shown = runtime
         .block_on(async {
             tokio::time::timeout(
-                Duration::from_millis(750),
+                Duration::from_millis(1500),
                 tokio::task::spawn_blocking({
                     let addr = handle.addr();
                     move || resolve_display_url(addr)

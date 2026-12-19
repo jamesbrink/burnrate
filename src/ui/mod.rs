@@ -766,7 +766,7 @@ impl BurnrateApp {
                 let wake = Arc::clone(&self.wake_ui);
                 self.runtime.spawn(async move {
                     let resolved = tokio::time::timeout(
-                        Duration::from_millis(750),
+                        Duration::from_millis(3000),
                         tokio::task::spawn_blocking(move || {
                             crate::web::resolve_display_url(resolve_addr)
                         }),
