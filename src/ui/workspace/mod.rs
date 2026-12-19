@@ -82,6 +82,8 @@ pub(super) struct Workspace {
     pub(super) update_available: bool,
     action: Option<Action>,
     navigate: bool,
+    /// A source sync finished while no window was showing history; reload on next show.
+    history_dirty: bool,
 }
 pub(super) fn logo(ui: &Ui, center: Pos2, size: f32) {
     let id = Id::unique("workspace-icon");
@@ -144,12 +146,25 @@ impl Workspace {
     pub(super) fn set_theme(&self, dark: bool) {
         use_dark(dark);
     }
+    pub(super) fn mark_history_dirty(&mut self) {
+        self.history_dirty = true;
+    }
+    /// Drop per-view query results that are cheap to rebuild when the dashboard hides.
+    /// An open project/model drill-down keeps its state, filters and return path.
+    pub(super) fn release_transient_caches(&mut self) {
+        if !self.details.browsing() {
+            self.details.invalidate();
+        }
+    }
     // Runs in App::logic even when the only visible UI is the menu bar icon.
-    pub(super) fn poll_history(&mut self, ctx: &Context, enabled: bool) {
+    // The index is only read while a window can show it; syncs that finish
+    // while hidden mark the history dirty and reload on the next show.
+    pub(super) fn poll_history(&mut self, ctx: &Context, enabled: bool, ui_visible: bool) {
         if !enabled {
             self.history_state = HistoryState::Paused;
             self.pending = None;
             self.read_again = false;
+            self.history_dirty = false;
             self.history = None;
             self.source = None;
             self.details.invalidate();
@@ -158,7 +173,11 @@ impl Workspace {
         }
         // Use the existing index immediately, including on re-enable. A second
         // read follows LocalUsageUpdated once the slower source sync finishes.
-        if self.history_state == HistoryState::Paused && self.pending.is_none() {
+        if ui_visible
+            && self.pending.is_none()
+            && (self.history_state == HistoryState::Paused
+                || std::mem::take(&mut self.history_dirty))
+        {
             self.request_history(ctx);
         }
         if let Some(rx) = &self.pending {
@@ -406,7 +425,7 @@ mod history_tests {
             pending: Some(rx),
             ..Default::default()
         };
-        workspace.poll_history(&ctx, true);
+        workspace.poll_history(&ctx, true, true);
         assert_eq!(workspace.history_state, HistoryState::Reading);
         tx.send(Some(History {
             providers: vec![],
@@ -414,7 +433,7 @@ mod history_tests {
             combined: Default::default(),
         }))
         .unwrap();
-        workspace.poll_history(&ctx, true);
+        workspace.poll_history(&ctx, true, true);
         assert_eq!(workspace.history_state, HistoryState::Ready);
         assert!(workspace.history.is_some() && workspace.syncing);
 
@@ -422,10 +441,10 @@ mod history_tests {
         let (tx, rx) = mpsc::channel();
         workspace.pending = Some(rx);
         tx.send(None).unwrap();
-        workspace.poll_history(&ctx, true);
+        workspace.poll_history(&ctx, true, true);
         assert_eq!(workspace.history_state, HistoryState::Failed);
         assert!(workspace.history.is_some());
-        workspace.poll_history(&ctx, false);
+        workspace.poll_history(&ctx, false, true);
         assert_eq!(workspace.history_state, HistoryState::Paused);
         assert!(workspace.history.is_none());
     }
@@ -441,9 +460,31 @@ mod history_tests {
         let ctx = Context::default();
         workspace.request_history(&ctx);
         assert!(workspace.read_again);
-        workspace.poll_history(&ctx, false);
+        workspace.poll_history(&ctx, false, true);
         assert!(!workspace.read_again);
         assert!(tx.send(None).is_err());
         assert_eq!(workspace.history_state, HistoryState::Paused);
+    }
+
+    #[test]
+    fn hidden_windows_defer_history_reads_until_shown() {
+        let ctx = Context::default();
+        let mut workspace = Workspace::default();
+        workspace.poll_history(&ctx, true, false);
+        assert!(workspace.pending.is_none());
+        assert_eq!(workspace.history_state, HistoryState::Paused);
+
+        workspace.poll_history(&ctx, true, true);
+        assert!(workspace.pending.is_some());
+        assert_eq!(workspace.history_state, HistoryState::Reading);
+
+        // A sync that finishes while hidden reloads once, on the next show.
+        workspace.pending = None;
+        workspace.history_state = HistoryState::Ready;
+        workspace.mark_history_dirty();
+        workspace.poll_history(&ctx, true, false);
+        assert!(workspace.pending.is_none() && workspace.history_dirty);
+        workspace.poll_history(&ctx, true, true);
+        assert!(workspace.pending.is_some() && !workspace.history_dirty);
     }
 }

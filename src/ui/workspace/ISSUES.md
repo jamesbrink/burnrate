@@ -3,7 +3,7 @@
 | Area | Finding | Status |
 | --- | --- | --- |
 | Scriber 0.18.1 | An absent cache-write counter and an explicit zero both become zero in the index. | Fixed in [Scriber 0.18.2](https://github.com/utensils/scriber/pull/116). Burnrate reads coverage from the index and marks partial and legacy totals. |
-| Scriber legacy usage | Earlier indexes can retain duplicate counts. A reparse with lower totals fails the compatibility check and may be retried on later syncs. | Open upstream concern. Keep history intact and show unknown coverage. Avoid rebuilding. |
+| Scriber legacy usage | Earlier indexes can retain duplicate counts. A reparse with lower totals fails the compatibility check and used to be retried on every sync. | Fixed in [Scriber 0.18.3](https://github.com/utensils/scriber/pull/119) ([#118](https://github.com/utensils/scriber/issues/118)): each unchanged transcript is backfilled at most once. Keep history intact and show unknown coverage. Avoid rebuilding. |
 | Codex | The investigated token-count stream explicitly recorded zero writes. Deduplicated totals agree with Scriber. The separate usage stream can have different totals. | Verified. Keep the streams separate and label recorded values. Server-side cache creation cannot be inferred. |
 | Antigravity | The sampled records contain reads without writes. | Use the same coverage checks as every other provider. Omitted counters show “Not reported”. |
 | Claude | The sampled records contain both reads and writes and match Scriber after deduplication. | Verified. |

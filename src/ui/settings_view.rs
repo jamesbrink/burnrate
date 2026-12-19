@@ -1071,7 +1071,7 @@ fn updates(
                     ui.vertical(|ui| {
                         ui.spacing_mut().item_spacing.y = 6.0;
                         ui.horizontal(|ui| {
-                            ui.spinner();
+                            widgets::throttled_spinner(ui);
                             ui.label(
                                 RichText::new(phase.label(&version_display))
                                     .strong()

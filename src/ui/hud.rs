@@ -345,7 +345,7 @@ pub(crate) fn render_hud_with_height(
                                 ui.add_space(8.0);
                                 if enabled_count > 0 {
                                     ui.horizontal(|ui| {
-                                        ui.spinner();
+                                        widgets::throttled_spinner(ui);
                                         ui.label(
                                             RichText::new(format!(
                                                 "Checking usage for {enabled_count} account{}…",

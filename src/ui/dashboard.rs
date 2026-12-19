@@ -541,7 +541,7 @@ pub(crate) fn render_dashboard(
                 ui.set_width(ui.available_width());
                 if snapshots.is_empty() && enabled_accounts > 0 {
                     ui.horizontal(|ui| {
-                        ui.spinner();
+                        widgets::throttled_spinner(ui);
                         ui.label(
                             RichText::new(format!(
                                 "Found {enabled_accounts} enabled account{} — fetching live usage…",

@@ -59,12 +59,35 @@ fn show_fatal_alert(message: &str) {
     alert.runModal();
 }
 
+/// A menu-bar monitor does not need a high-throughput GPU setup: prefer the
+/// integrated GPU, the driver's memory-saving allocation strategy and a single
+/// frame of latency (already eframe's default, kept explicit).
+fn low_memory_wgpu() -> eframe::egui_wgpu::WgpuConfiguration {
+    use eframe::egui_wgpu::{SurfaceConfig, WgpuConfiguration, WgpuSetup, WgpuSetupCreateNew};
+    use eframe::wgpu;
+
+    let mut setup = WgpuSetupCreateNew::without_display_handle();
+    setup.power_preference =
+        wgpu::PowerPreference::from_env().unwrap_or(wgpu::PowerPreference::LowPower);
+    let base = setup.device_descriptor.clone();
+    setup.device_descriptor = Arc::new(move |adapter| wgpu::DeviceDescriptor {
+        memory_hints: wgpu::MemoryHints::MemoryUsage,
+        ..base(adapter)
+    });
+    WgpuConfiguration {
+        surface: SurfaceConfig::LOW_LATENCY,
+        wgpu_setup: WgpuSetup::CreateNew(setup),
+        ..Default::default()
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if let Some(code) = cli::maybe_run(&args) {
         std::process::exit(code);
     }
 
+    insights::remember_launch_binary();
     let state = match AppState::load() {
         Ok(state) => state,
         Err(error) => fail_startup(&error),
@@ -72,6 +95,8 @@ fn main() {
 
     let runtime = Arc::new(
         tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .max_blocking_threads(4)
             .enable_all()
             .build()
             .expect("failed to build Tokio runtime"),
@@ -95,6 +120,7 @@ fn main() {
 
     let native_options = eframe::NativeOptions {
         viewport,
+        wgpu_options: low_memory_wgpu(),
         ..Default::default()
     };
 

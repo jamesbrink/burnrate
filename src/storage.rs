@@ -68,6 +68,9 @@ impl ConfigStore {
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
+        // The config database is a few dozen KB: keep its page cache and WAL tiny.
+        conn.pragma_update(None, "cache_size", -256)?;
+        conn.pragma_update(None, "wal_autocheckpoint", 64)?;
 
         let schema_version: i64 =
             conn.pragma_query_value(None, "user_version", |row| row.get(0))?;

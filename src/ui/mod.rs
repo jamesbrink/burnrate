@@ -158,6 +158,13 @@ pub(crate) struct BurnrateApp {
     // Scheduler bookkeeping
     last_background_tick: Instant,
     last_insights_tick: Instant,
+    /// Local insights are due but no window is showing them; refresh on next show.
+    insights_stale: bool,
+    /// The dashboard window is covered by other windows or minimized.
+    root_occluded: bool,
+    /// Frames left in which a freshly opened HUD or dialog needs its (hidden)
+    /// parent window to run once. Afterwards eframe keeps child viewports alive.
+    child_viewport_wake_frames: u8,
     #[cfg(feature = "updater")]
     last_update_check: Instant,
     applied_dark_mode: Option<bool>,
@@ -322,6 +329,9 @@ impl BurnrateApp {
             update_check_seq: 0,
             last_background_tick: Instant::now(),
             last_insights_tick: Instant::now(),
+            insights_stale: false,
+            root_occluded: false,
+            child_viewport_wake_frames: 0,
             #[cfg(feature = "updater")]
             last_update_check: Instant::now(),
             applied_dark_mode: None,
@@ -334,7 +344,12 @@ impl BurnrateApp {
         // Kick off initial scheduled refresh (respects AWS Daily cache & cap!) + detached insights + optional update check.
         app.trigger_dashboard_refresh(FetchMode::Scheduled);
         if app.settings.local_insights {
-            app.trigger_insights_refresh();
+            if start_hidden {
+                // Stay light while parked in the tray; refresh when a window opens.
+                app.insights_stale = true;
+            } else {
+                app.trigger_insights_refresh();
+            }
         }
         #[cfg(feature = "updater")]
         if app.settings.auto_check_updates && std::env::var_os("BURNRATE_NO_UPDATE_CHECK").is_none()
@@ -399,11 +414,58 @@ impl BurnrateApp {
         }
     }
 
+    /// How long a hidden app can sleep: until the next scheduled refresh or update
+    /// check, but never longer than five minutes nor shorter than 15 seconds.
+    fn hidden_wakeup_delay(&self) -> Duration {
+        let refresh = Duration::from_secs(self.settings.default_refresh_secs.max(60))
+            .saturating_sub(self.last_background_tick.elapsed());
+        #[cfg(feature = "updater")]
+        let refresh = if self.update_state.pending_relaunch.is_some() {
+            // Retry the idle check for the pending relaunch soon.
+            Duration::from_secs(15)
+        } else if self.settings.auto_check_updates
+            && std::env::var_os("BURNRATE_NO_UPDATE_CHECK").is_none()
+        {
+            refresh.min(UPDATE_CHECK_INTERVAL.saturating_sub(self.last_update_check.elapsed()))
+        } else {
+            refresh
+        };
+        refresh.clamp(Duration::from_secs(15), Duration::from_secs(300))
+    }
+
+    /// Whether a window is on screen that can show local insights.
+    fn insights_ui_visible(&self) -> bool {
+        self.hud_open || (self.main_visible && !self.root_occluded)
+    }
+
+    /// Refresh now if a window can show the result, otherwise on the next show.
+    fn refresh_insights_when_visible(&mut self) {
+        if self.insights_ui_visible() {
+            self.trigger_insights_refresh();
+        } else {
+            self.insights_stale = true;
+        }
+    }
+
+    /// Run a refresh that was deferred while nothing could display it.
+    fn refresh_stale_insights(&mut self) {
+        if self.insights_stale
+            && self.settings.local_insights
+            && !self.busy_insights
+            && self.insights_ui_visible()
+        {
+            self.insights_stale = false;
+            self.last_insights_tick = Instant::now();
+            self.trigger_insights_refresh();
+        }
+    }
+
     fn trigger_insights_refresh(&mut self) {
         if self.busy_insights {
             return;
         }
         self.busy_insights = true;
+        self.insights_stale = false;
         let state = Arc::clone(&self.state);
         let tx = self.event_tx.clone();
         let wake = Arc::clone(&self.wake_ui);
@@ -629,8 +691,9 @@ impl BurnrateApp {
                 }
                 if insights_turned_off {
                     self.local_usage = None;
+                    self.insights_stale = false;
                 } else if insights_turned_on {
-                    self.trigger_insights_refresh();
+                    self.refresh_insights_when_visible();
                 }
                 #[cfg(feature = "updater")]
                 if channel_changed {
@@ -705,6 +768,7 @@ impl BurnrateApp {
             ));
             self.editor_focus_frames = 3;
             self.editor_activate_app = activate_app;
+            self.child_viewport_wake_frames = 2;
         }
     }
 
@@ -719,6 +783,7 @@ impl BurnrateApp {
         ));
         self.editor_focus_frames = 3;
         self.editor_activate_app = false;
+        self.child_viewport_wake_frames = 2;
     }
 
     fn handle_accounts_action(&mut self, action: AccountsAction, ctx: &egui::Context) {
@@ -1015,6 +1080,7 @@ impl BurnrateApp {
         self.main_visible = false;
         tray::apply_activation_policy(true);
         self.main_focus_frames = 0;
+        self.workspace.release_transient_caches();
         ctx.send_viewport_cmd(ViewportCommand::Visible(false));
     }
 
@@ -1048,6 +1114,7 @@ impl BurnrateApp {
         self.hud_window_configured = false;
         self.hud_needs_close_pass = false;
         self.hud_open = true;
+        self.child_viewport_wake_frames = 2;
         tray::set_hud_open_flag(true);
         ctx.send_viewport_cmd(ViewportCommand::RequestPaintWhileHidden);
         ctx.request_repaint();
@@ -1193,8 +1260,9 @@ impl BurnrateApp {
                     }
                     if !self.settings.local_insights {
                         self.local_usage = None;
+                        self.insights_stale = false;
                     } else if insights_enabled_now {
-                        self.trigger_insights_refresh();
+                        self.refresh_insights_when_visible();
                     }
                     #[cfg(feature = "updater")]
                     if channel_changed {
@@ -1247,7 +1315,11 @@ impl BurnrateApp {
                 BackendEvent::LocalUsageUpdated(report) => {
                     self.busy_insights = false;
                     if self.settings.local_insights {
-                        self.workspace.request_history(ctx);
+                        if self.insights_ui_visible() {
+                            self.workspace.request_history(ctx);
+                        } else {
+                            self.workspace.mark_history_dirty();
+                        }
                         self.local_usage = Some(report);
                     } else {
                         self.local_usage = None;
@@ -1273,6 +1345,7 @@ impl BurnrateApp {
                     });
                     self.login_focus_frames = 3;
                     self.login_activate_app = activate_app;
+                    self.child_viewport_wake_frames = 2;
                     ctx.send_viewport_cmd(ViewportCommand::RequestPaintWhileHidden);
                     ctx.request_repaint();
                 }
@@ -1424,8 +1497,13 @@ impl BurnrateApp {
         let insights_interval = Duration::from_secs(self.settings.insights_refresh_secs.max(60));
         if self.settings.local_insights && self.last_insights_tick.elapsed() >= insights_interval {
             self.last_insights_tick = Instant::now();
-            self.trigger_insights_refresh();
+            if self.insights_ui_visible() {
+                self.trigger_insights_refresh();
+            } else {
+                self.insights_stale = true;
+            }
         }
+        self.refresh_stale_insights();
         #[cfg(feature = "updater")]
         {
             if !self.is_busy_for_auto_reload()
@@ -1666,17 +1744,24 @@ impl eframe::App for BurnrateApp {
     }
 
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.root_occluded = ctx.input(|i| {
+            let viewport = i.viewport();
+            viewport.occluded == Some(true) || viewport.minimized == Some(true)
+        });
         self.drain_events(ctx);
-        self.workspace
-            .poll_history(ctx, self.settings.local_insights);
+        self.workspace.poll_history(
+            ctx,
+            self.settings.local_insights,
+            self.insights_ui_visible(),
+        );
 
-        // Always request a paint pass while any child viewport (HUD or native
-        // Account/Login dialog) is open OR closing — even when `main_visible == true` —
-        // because Alt-Tabbing away occludes the root Dashboard window on macOS.
-        if self.hud_open
+        // A newly opened HUD or native dialog needs its hidden parent window to run
+        // once so the child viewport is created. After that, eframe keeps running the
+        // parent's UI for as long as a descendant viewport is visible, so painting the
+        // (hidden or occluded) parent on every tick is unnecessary. On macOS that
+        // keeps Metal command buffers and drawables piling up for a window nobody sees.
+        if self.child_viewport_wake_frames > 0
             || self.hud_needs_close_pass
-            || self.account_editor.is_some()
-            || self.login_ui.is_some()
             || self.dialog_needs_close_pass
             || self.main_focus_frames > 0
         {
@@ -1684,14 +1769,16 @@ impl eframe::App for BurnrateApp {
         }
 
         // Schedule periodic wakeup so countdowns and scheduled refreshes stay alive.
-        if self.main_visible || self.hud_open {
+        // While nothing is on screen, sleep until the next scheduled job instead.
+        if self.main_visible && !self.root_occluded || self.hud_open {
             ctx.request_repaint_after(Duration::from_secs(15));
         } else {
-            ctx.request_repaint_after(Duration::from_secs(60));
+            ctx.request_repaint_after(self.hidden_wakeup_delay());
         }
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.child_viewport_wake_frames = self.child_viewport_wake_frames.saturating_sub(1);
         self.hud_needs_close_pass = false;
         self.dialog_needs_close_pass = false;
         let ctx = ui.ctx().clone();
@@ -2265,6 +2352,7 @@ impl eframe::App for BurnrateApp {
                             kind,
                         ));
                     }
+                    self.child_viewport_wake_frames = 2;
                     self.editor_focus_frames = 3;
                     self.editor_activate_app = false;
                 }

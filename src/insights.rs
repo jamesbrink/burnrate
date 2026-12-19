@@ -13,12 +13,18 @@
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::process::Stdio;
+use std::time::Duration;
 
 use anyhow::Result;
 use chrono::{DateTime, Datelike, Local, NaiveDate, Utc};
 use scriber::api::{Filter, Provider, Scriber, ScriberConfig};
-use scriber::index::{ModelUsageRow, ProjectSummaryRow, TimelineRow, ToolRow};
+use scriber::filter::ResolvedFilter;
+use scriber::index::{
+    CostSummary, ModelUsageRow, ProjectSummaryRow, SummaryData, TimelineRow, ToolRow,
+};
 use scriber::stats::canonical_tool_name;
+use serde::de::DeserializeOwned;
 
 use crate::models::{
     LocalDailyUsage, LocalModelUsage, LocalProjectCost, LocalToolUsage, LocalUsageReport,
@@ -28,6 +34,14 @@ use crate::models::{
 const TIMELINE_DAYS: usize = 14;
 const TOP_LIMIT: usize = 5;
 const TOOL_QUERY_LIMIT: usize = 256;
+
+/// Hidden CLI subcommand that runs one scriber pass and prints JSON on stdout.
+pub(crate) const WORKER_COMMAND: &str = "__internal-insights-worker";
+/// Set on the worker so it can never spawn another worker.
+const IN_PROCESS_ENV: &str = "BURNRATE_INSIGHTS_IN_PROCESS";
+/// A first sync of a very large history can legitimately take a while.
+const WORKER_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+const NO_PROVIDER_MATCH: &str = "__scriber_no_provider_match__";
 
 /// Every Burnrate provider backed by local session transcripts in `scriber 0.18`.
 pub(crate) const ALL_LOCAL_INSIGHT_PROVIDERS: &[ProviderKind] = &[
@@ -89,10 +103,155 @@ pub(crate) fn scriber_kinds(provider: ProviderKind) -> Option<Vec<Provider>> {
 /// Runs scriber on a blocking thread and never errors — failures degrade to
 /// `available: false` so a broken index can never take down the UI.
 pub(crate) async fn collect_local_usage(providers: Vec<ProviderKind>) -> LocalUsageReport {
+    // Scriber parses transcripts with many threads and large transient
+    // allocations. Running that in a short-lived child keeps the long-lived
+    // tray process small: the allocator arenas die with the child.
+    if providers.as_slice() == ALL_LOCAL_INSIGHT_PROVIDERS {
+        match run_worker::<LocalUsageReport>(&[]).await {
+            Worker::Done(report) => return report,
+            Worker::Failed(message) => return unavailable(message),
+            Worker::Skipped => {}
+        }
+    }
     match tokio::task::spawn_blocking(move || collect_blocking(None, Vec::new(), &providers)).await
     {
         Ok(report) => report,
         Err(error) => unavailable(format!("local insights task failed: {error}")),
+    }
+}
+
+enum Worker<T> {
+    Done(T),
+    Failed(String),
+    /// Workers are disabled (tests, or we are the worker) or could not start.
+    Skipped,
+}
+
+async fn run_worker<T: DeserializeOwned>(args: &[&str]) -> Worker<T> {
+    if cfg!(test) || std::env::var_os(IN_PROCESS_ENV).is_some() {
+        return Worker::Skipped;
+    }
+    let Ok(exe) = std::env::current_exe() else {
+        return Worker::Skipped;
+    };
+    // An update may have replaced the binary on disk while this process keeps
+    // running; the new version's worker protocol is not ours to assume.
+    if let Some(Some(launched)) = LAUNCH_BINARY.get()
+        && binary_identity().as_ref() != Some(launched)
+    {
+        return Worker::Skipped;
+    }
+    let child = tokio::process::Command::new(exe)
+        .arg(WORKER_COMMAND)
+        .args(args)
+        .env(IN_PROCESS_ENV, "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn();
+    let Ok(child) = child else {
+        return Worker::Skipped;
+    };
+    match tokio::time::timeout(WORKER_TIMEOUT, child.wait_with_output()).await {
+        Err(_) => Worker::Failed("local insights worker timed out".to_string()),
+        Ok(Err(error)) => Worker::Failed(format!("local insights worker failed: {error}")),
+        Ok(Ok(output)) if !output.status.success() => {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let reason = stderr
+                .trim()
+                .lines()
+                .last()
+                .map_or_else(|| output.status.to_string(), str::to_string);
+            Worker::Failed(format!("local insights worker failed: {reason}"))
+        }
+        Ok(Ok(output)) => match serde_json::from_slice(&output.stdout) {
+            Ok(value) => Worker::Done(value),
+            Err(error) => Worker::Failed(format!("local insights worker output invalid: {error}")),
+        },
+    }
+}
+
+static LAUNCH_BINARY: std::sync::OnceLock<Option<(u64, u64)>> = std::sync::OnceLock::new();
+
+#[cfg(unix)]
+fn binary_identity() -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = std::fs::metadata(std::env::current_exe().ok()?).ok()?;
+    Some((meta.dev(), meta.ino()))
+}
+
+#[cfg(not(unix))]
+fn binary_identity() -> Option<(u64, u64)> {
+    None
+}
+
+/// Remember which file this process was launched from so workers are never
+/// spawned from a different binary that an update swapped into the same path.
+pub(crate) fn remember_launch_binary() {
+    LAUNCH_BINARY.get_or_init(binary_identity);
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct WorkerArgs {
+    provider: Option<String>,
+    copilot_premium: bool,
+}
+
+fn parse_worker_args(args: &[String]) -> std::result::Result<WorkerArgs, String> {
+    let mut parsed = WorkerArgs::default();
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "--provider" => {
+                parsed.provider = Some(
+                    iter.next()
+                        .cloned()
+                        .ok_or_else(|| "`--provider` needs a value".to_string())?,
+                );
+            }
+            "--copilot-premium" => parsed.copilot_premium = true,
+            other => return Err(format!("unknown worker argument `{other}`")),
+        }
+    }
+    if parsed.copilot_premium && parsed.provider.is_some() {
+        return Err("`--copilot-premium` cannot be combined with `--provider`".to_string());
+    }
+    Ok(parsed)
+}
+
+/// Entry point of the hidden `__internal-insights-worker` subcommand. Runs
+/// synchronously (no Tokio runtime) and prints one JSON document.
+pub(crate) fn run_worker_main(args: &[String]) -> i32 {
+    let WorkerArgs {
+        provider,
+        copilot_premium,
+    } = match parse_worker_args(args) {
+        Ok(parsed) => parsed,
+        Err(message) => {
+            eprintln!("{message}");
+            return 2;
+        }
+    };
+    let json = if copilot_premium {
+        premium_requests_blocking(None).and_then(|n| Ok(serde_json::to_string(&n)?))
+    } else if let Some(raw) = provider {
+        crate::agent_api::parse_provider_kind(&raw)
+            .and_then(collect_single_provider_blocking)
+            .and_then(|usage| Ok(serde_json::to_string(&usage)?))
+    } else {
+        let report = collect_blocking(None, Vec::new(), ALL_LOCAL_INSIGHT_PROVIDERS);
+        serde_json::to_string(&report).map_err(Into::into)
+    };
+    match json {
+        Ok(json) => {
+            println!("{json}");
+            0
+        }
+        Err(error) => {
+            eprintln!("{error:#}");
+            1
+        }
     }
 }
 
@@ -101,26 +260,136 @@ pub(crate) async fn collect_local_usage(providers: Vec<ProviderKind>) -> LocalUs
 pub(crate) async fn collect_single_provider_usage(
     provider: ProviderKind,
 ) -> Result<Option<ProviderLocalUsage>> {
+    if scriber_kinds(provider).is_none() {
+        return Ok(None);
+    }
+    match run_worker::<Option<ProviderLocalUsage>>(&["--provider", provider.as_str()]).await {
+        Worker::Done(usage) => return Ok(usage),
+        Worker::Failed(message) => return Err(anyhow::anyhow!(message)),
+        Worker::Skipped => {}
+    }
+    tokio::task::spawn_blocking(move || collect_single_provider_blocking(provider))
+        .await
+        .map_err(|error| anyhow::anyhow!("local provider scan task failed: {error}"))?
+}
+
+fn collect_single_provider_blocking(provider: ProviderKind) -> Result<Option<ProviderLocalUsage>> {
     let Some(kinds) = scriber_kinds(provider) else {
         return Ok(None);
     };
-    tokio::task::spawn_blocking(move || {
+    let queries = Queries::open(None, &kinds)?;
+    harness_usage(
+        &queries,
+        Some(provider),
+        provider.as_str(),
+        provider.display_name(),
+        &kinds,
+        Local::now(),
+        // Local-harness account cards only need costs, sessions and top model.
+        Detail::Basic,
+    )
+}
+
+/// Scriber queries against one already-synchronized index.
+///
+/// `Scriber`'s own query methods re-check every provider's staleness before
+/// each call (~100 times per report). Sync once, then query the index
+/// directly with the same provider scoping `Scriber` applies.
+struct Queries {
+    client: Scriber,
+    scope: Vec<String>,
+}
+
+impl Queries {
+    fn open(state_dir: Option<PathBuf>, scope: &[Provider]) -> Result<Self> {
         let mut client = Scriber::with_config(ScriberConfig {
-            state_dir: None,
-            providers: kinds.clone(),
+            state_dir,
+            providers: scope.to_vec(),
             ..ScriberConfig::default()
         })?;
-        harness_usage(
-            &mut client,
-            Some(provider),
-            provider.as_str(),
-            provider.display_name(),
-            &kinds,
-            Local::now(),
-        )
-    })
-    .await
-    .map_err(|error| anyhow::anyhow!("local provider scan task failed: {error}"))?
+        client.ensure_fresh()?;
+        Ok(Self {
+            client,
+            scope: scope_ids(scope)?,
+        })
+    }
+
+    fn resolve(&self, filter: &Filter) -> Result<ResolvedFilter> {
+        let mut resolved = filter.resolve()?;
+        if self.scope.is_empty() {
+            return Ok(resolved);
+        }
+        if resolved.providers.is_empty() {
+            resolved.providers = self.scope.clone();
+            return Ok(resolved);
+        }
+        resolved.providers.retain(|id| self.scope.contains(id));
+        if resolved.providers.is_empty() {
+            resolved.providers.push(NO_PROVIDER_MATCH.to_string());
+        }
+        Ok(resolved)
+    }
+
+    fn cost_summary(&self, filter: Filter) -> Result<CostSummary> {
+        self.client
+            .index()
+            .query_cost_summary(None, &self.resolve(&filter)?)
+    }
+
+    fn timeline(&self, filter: Filter, limit: usize) -> Result<Vec<TimelineRow>> {
+        self.client
+            .index()
+            .query_timeline(&self.resolve(&filter)?, false, limit)
+    }
+
+    fn models(&self, filter: Filter) -> Result<Vec<ModelUsageRow>> {
+        self.client
+            .index()
+            .query_model_usage(None, &self.resolve(&filter)?)
+    }
+
+    fn projects(&self, filter: Filter, limit: usize) -> Result<Vec<ProjectSummaryRow>> {
+        self.client
+            .index()
+            .query_projects(None, &self.resolve(&filter)?, limit)
+    }
+
+    fn summary(&self, filter: Filter) -> Result<SummaryData> {
+        self.client.index().query_summary(&self.resolve(&filter)?)
+    }
+
+    fn tools(&self, filter: Filter, limit: usize) -> Result<Vec<ToolRow>> {
+        self.client
+            .index()
+            .query_tools_aggregate(None, &self.resolve(&filter)?, limit)
+    }
+}
+
+/// The provider ids `Scriber::with_config` would scope its queries to.
+fn scope_ids(kinds: &[Provider]) -> Result<Vec<String>> {
+    let sources = scriber::config::source_config()?;
+    let mut providers = if kinds.is_empty() {
+        scriber::providers::configured(&sources)?
+    } else {
+        scriber::providers::all_configured(&sources)?
+    };
+    if !kinds.is_empty() {
+        providers.retain(|provider| kinds.iter().any(|kind| kind.id() == provider.id()));
+    }
+    let mut ids: Vec<String> = providers
+        .iter()
+        .map(|provider| provider.id().to_string())
+        .collect();
+    ids.sort();
+    ids.dedup();
+    Ok(ids)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Detail {
+    Full,
+    /// Skip project, tool and summary breakdowns nobody reads.
+    Basic,
 }
 
 fn unavailable(message: String) -> LocalUsageReport {
@@ -164,11 +433,7 @@ fn try_collect(
     providers: &[ProviderKind],
 ) -> Result<LocalUsageReport> {
     let include_extra = scope.is_empty();
-    let mut client = Scriber::with_config(ScriberConfig {
-        state_dir,
-        providers: scope.clone(),
-        ..ScriberConfig::default()
-    })?;
+    let queries = Queries::open(state_dir, &scope)?;
     let now = Local::now();
 
     let mut rows = Vec::new();
@@ -184,12 +449,13 @@ fn try_collect(
             continue;
         };
         if let Some(usage) = harness_usage(
-            &mut client,
+            &queries,
             Some(provider),
             provider.as_str(),
             provider.display_name(),
             &kinds,
             now,
+            Detail::Full,
         )? {
             active_kinds.extend(kinds);
             rows.push(usage);
@@ -198,9 +464,15 @@ fn try_collect(
 
     if include_extra {
         for &(kind, source_id, display_name) in EXTRA_SCRIBER_HARNESSES {
-            if let Some(usage) =
-                harness_usage(&mut client, None, source_id, display_name, &[kind], now)?
-            {
+            if let Some(usage) = harness_usage(
+                &queries,
+                None,
+                source_id,
+                display_name,
+                &[kind],
+                now,
+                Detail::Full,
+            )? {
                 active_kinds.push(kind);
                 rows.push(usage);
             }
@@ -229,13 +501,13 @@ fn try_collect(
                 since: Some(start_of_month(now)),
                 ..Filter::default()
             };
-            let summary = client.summary(overall_month_filter.clone()).ok();
-            let top_tools = client
-                .tools(None, overall_month_filter.clone(), TOOL_QUERY_LIMIT)
+            let summary = queries.summary(overall_month_filter.clone()).ok();
+            let top_tools = queries
+                .tools(overall_month_filter.clone(), TOOL_QUERY_LIMIT)
                 .map(canonical_tool_breakdown)
                 .unwrap_or_default();
-            let top_projects = client
-                .projects(None, overall_month_filter, TOP_LIMIT)
+            let top_projects = queries
+                .projects(overall_month_filter, TOP_LIMIT)
                 .map(project_breakdown)
                 .unwrap_or_default();
             match summary {
@@ -304,12 +576,13 @@ fn merge_daily_series(rows: &[ProviderLocalUsage], today: NaiveDate) -> Vec<Loca
 }
 
 fn harness_usage(
-    client: &mut Scriber,
+    client: &Queries,
     provider: Option<ProviderKind>,
     source_id: &str,
     display_name: &str,
     kinds: &[Provider],
     now: DateTime<Local>,
+    detail: Detail,
 ) -> Result<Option<ProviderLocalUsage>> {
     let since = |value: String| Filter {
         providers: kinds.to_vec(),
@@ -318,9 +591,9 @@ fn harness_usage(
     };
 
     let month_filter = since(start_of_month(now));
-    let month = client.cost_summary(None, month_filter.clone())?;
-    let week = client.cost_summary(None, since("7d".to_string()))?;
-    let timeline = client.timeline(since(format!("{TIMELINE_DAYS}d")), false, TIMELINE_DAYS)?;
+    let month = client.cost_summary(month_filter.clone())?;
+    let week = client.cost_summary(since("7d".to_string()))?;
+    let timeline = client.timeline(since(format!("{TIMELINE_DAYS}d")), TIMELINE_DAYS)?;
     let has_timeline_activity = timeline
         .iter()
         .any(|row| row.session_count > 0 || row.cost_usd > 0.0);
@@ -332,15 +605,20 @@ fn harness_usage(
         return Ok(None);
     }
 
-    let today = client.cost_summary(None, since(start_of_day(now)))?;
-    let (top_model, model_distribution) =
-        model_breakdown(client.models(None, month_filter.clone())?);
-    let top_projects = project_breakdown(client.projects(None, month_filter.clone(), TOP_LIMIT)?);
-    let summary = client.summary(month_filter.clone()).ok();
-    let top_tools = client
-        .tools(None, month_filter, TOOL_QUERY_LIMIT)
-        .map(canonical_tool_breakdown)
-        .unwrap_or_default();
+    let today = client.cost_summary(since(start_of_day(now)))?;
+    let (top_model, model_distribution) = model_breakdown(client.models(month_filter.clone())?);
+    let (summary, top_projects, top_tools) = if detail == Detail::Full {
+        (
+            client.summary(month_filter.clone()).ok(),
+            project_breakdown(client.projects(month_filter.clone(), TOP_LIMIT)?),
+            client
+                .tools(month_filter, TOOL_QUERY_LIMIT)
+                .map(canonical_tool_breakdown)
+                .unwrap_or_default(),
+        )
+    } else {
+        (None, Vec::new(), Vec::new())
+    };
 
     Ok(Some(ProviderLocalUsage {
         provider,
@@ -499,6 +777,11 @@ fn local_midnight(date: NaiveDate) -> DateTime<Utc> {
 }
 
 pub(crate) async fn copilot_premium_requests_mtd() -> Result<u64> {
+    match run_worker::<u64>(&["--copilot-premium"]).await {
+        Worker::Done(count) => return Ok(count),
+        Worker::Failed(message) => return Err(anyhow::anyhow!(message)),
+        Worker::Skipped => {}
+    }
     match tokio::task::spawn_blocking(|| premium_requests_blocking(None)).await {
         Ok(result) => result,
         Err(error) => Err(anyhow::anyhow!("premium request scan task failed: {error}")),
@@ -606,6 +889,30 @@ mod tests {
 
     use super::test_support::{with_scriber_env, write_copilot_fixture};
     use super::*;
+
+    #[test]
+    fn worker_arguments_are_validated() {
+        let args = |a: &[&str]| a.iter().map(ToString::to_string).collect::<Vec<_>>();
+        assert_eq!(parse_worker_args(&[]), Ok(WorkerArgs::default()));
+        assert_eq!(
+            parse_worker_args(&args(&["--provider", "pi"])),
+            Ok(WorkerArgs {
+                provider: Some("pi".into()),
+                copilot_premium: false
+            })
+        );
+        assert!(parse_worker_args(&args(&["--provider"])).is_err());
+        assert!(parse_worker_args(&args(&["--copilot-premium", "--provider", "pi"])).is_err());
+        assert!(parse_worker_args(&args(&["--bogus"])).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn launch_binary_identity_matches_the_running_test_binary() {
+        let identity = binary_identity();
+        assert!(identity.is_some());
+        assert_eq!(identity, binary_identity());
+    }
 
     #[test]
     fn maps_all_local_harnesses_and_antigravity_to_scriber_kinds() {
