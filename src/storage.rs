@@ -16,11 +16,12 @@ use crate::{
     config::{self, AppConfig},
     models::{
         AccountConfig, AccountNotificationConfig, AppSettings, AwsApiUsageStats, AwsCategoryConfig,
-        AwsCostFilter, AwsGroupBy, RefreshPolicy, UsageSnapshot,
+        AwsCostFilter, AwsGroupBy, DEFAULT_WEB_SERVER_BIND, DEFAULT_WEB_SERVER_PORT, RefreshPolicy,
+        UsageSnapshot,
     },
 };
 
-const LATEST_SCHEMA_VERSION: i64 = 8;
+const LATEST_SCHEMA_VERSION: i64 = 9;
 
 #[derive(Debug, Clone)]
 pub(crate) struct PersistedSnapshot {
@@ -538,6 +539,23 @@ fn run_migrations(conn: &mut Connection) -> Result<()> {
         )?;
         tx.commit()?;
     }
+    if version < 9 {
+        let tx = conn.transaction()?;
+        tx.execute_batch(
+            r#"
+            ALTER TABLE app_settings ADD COLUMN web_server_enabled INTEGER NOT NULL DEFAULT 0
+                CHECK (web_server_enabled IN (0, 1));
+            ALTER TABLE app_settings ADD COLUMN web_server_bind TEXT NOT NULL DEFAULT '127.0.0.1';
+            ALTER TABLE app_settings ADD COLUMN web_server_port INTEGER NOT NULL DEFAULT 8765
+                CHECK (web_server_port BETWEEN 1 AND 65535);
+            ALTER TABLE app_settings ADD COLUMN web_server_allow_refresh INTEGER NOT NULL DEFAULT 1
+                CHECK (web_server_allow_refresh IN (0, 1));
+
+            PRAGMA user_version = 9;
+            "#,
+        )?;
+        tx.commit()?;
+    }
     Ok(())
 }
 
@@ -602,7 +620,11 @@ fn load_settings(conn: &Connection) -> Result<AppSettings> {
                 menubar_display,
                 auto_check_updates,
                 auto_install_updates,
-                compact_hud
+                compact_hud,
+                web_server_enabled,
+                web_server_bind,
+                web_server_port,
+                web_server_allow_refresh
             FROM app_settings
             WHERE id = 1
             "#,
@@ -628,6 +650,10 @@ fn load_settings(conn: &Connection) -> Result<AppSettings> {
                     row.get::<_, i64>(16)?,
                     row.get::<_, i64>(17)?,
                     row.get::<_, i64>(18)?,
+                    row.get::<_, i64>(19)?,
+                    row.get::<_, String>(20)?,
+                    row.get::<_, i64>(21)?,
+                    row.get::<_, i64>(22)?,
                 ))
             },
         )
@@ -653,6 +679,10 @@ fn load_settings(conn: &Connection) -> Result<AppSettings> {
         auto_check_updates,
         auto_install_updates,
         compact_hud,
+        web_server_enabled,
+        web_server_bind,
+        web_server_port,
+        web_server_allow_refresh,
     )) = row
     else {
         return Ok(AppSettings::default());
@@ -679,6 +709,17 @@ fn load_settings(conn: &Connection) -> Result<AppSettings> {
         auto_install_updates: int_to_bool(auto_install_updates),
         menubar_display: from_wire(&menubar_display).unwrap_or_default(),
         compact_hud: int_to_bool(compact_hud),
+        web_server_enabled: int_to_bool(web_server_enabled),
+        web_server_bind: if web_server_bind.parse::<std::net::IpAddr>().is_ok() {
+            web_server_bind
+        } else {
+            DEFAULT_WEB_SERVER_BIND.to_string()
+        },
+        web_server_port: u16::try_from(web_server_port)
+            .ok()
+            .filter(|port| *port > 0)
+            .unwrap_or(DEFAULT_WEB_SERVER_PORT),
+        web_server_allow_refresh: int_to_bool(web_server_allow_refresh),
     })
 }
 
@@ -819,9 +860,13 @@ fn save_config_tx(tx: &Transaction<'_>, config: &AppConfig) -> Result<()> {
             menubar_display,
             auto_check_updates,
             auto_install_updates,
-            compact_hud
+            compact_hud,
+            web_server_enabled,
+            web_server_bind,
+            web_server_port,
+            web_server_allow_refresh
         )
-        VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)
+        VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23)
         ON CONFLICT(id) DO UPDATE SET
             hide_from_dock = excluded.hide_from_dock,
             start_in_tray = excluded.start_in_tray,
@@ -841,7 +886,11 @@ fn save_config_tx(tx: &Transaction<'_>, config: &AppConfig) -> Result<()> {
             menubar_display = excluded.menubar_display,
             auto_check_updates = excluded.auto_check_updates,
             auto_install_updates = excluded.auto_install_updates,
-            compact_hud = excluded.compact_hud
+            compact_hud = excluded.compact_hud,
+            web_server_enabled = excluded.web_server_enabled,
+            web_server_bind = excluded.web_server_bind,
+            web_server_port = excluded.web_server_port,
+            web_server_allow_refresh = excluded.web_server_allow_refresh
         "#,
         params![
             bool_to_int(config.settings.hide_from_dock),
@@ -863,6 +912,10 @@ fn save_config_tx(tx: &Transaction<'_>, config: &AppConfig) -> Result<()> {
             bool_to_int(config.settings.auto_check_updates),
             bool_to_int(config.settings.auto_install_updates),
             bool_to_int(config.settings.compact_hud),
+            bool_to_int(config.settings.web_server_enabled),
+            config.settings.web_server_bind,
+            i64::from(config.settings.web_server_port),
+            bool_to_int(config.settings.web_server_allow_refresh),
         ],
     )?;
 
@@ -1449,7 +1502,7 @@ mod tests {
             .unwrap()
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 8);
+        assert_eq!(version, LATEST_SCHEMA_VERSION);
         let mut cfg = store.load_config().unwrap();
         assert!(!cfg.settings.compact_hud);
 
@@ -1459,5 +1512,119 @@ mod tests {
 
         let reopened = ConfigStore::open_at(db_path, legacy).unwrap();
         assert!(reopened.load_config().unwrap().settings.compact_hud);
+    }
+
+    #[test]
+    fn migrates_v8_database_to_v9_and_round_trips_web_server_settings() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("burnrate-v8.sqlite");
+        let legacy = dir.path().join("accounts.json");
+
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                r#"
+                CREATE TABLE app_settings (
+                    id INTEGER PRIMARY KEY CHECK (id = 1),
+                    hide_from_dock INTEGER NOT NULL,
+                    update_channel TEXT NOT NULL,
+                    tray_scale REAL NOT NULL,
+                    local_insights INTEGER NOT NULL DEFAULT 1,
+                    start_in_tray INTEGER NOT NULL DEFAULT 1,
+                    theme TEXT NOT NULL DEFAULT 'system',
+                    default_refresh_secs INTEGER NOT NULL DEFAULT 300,
+                    insights_refresh_secs INTEGER NOT NULL DEFAULT 600,
+                    aws_default_policy_json TEXT NOT NULL DEFAULT '{"mode":"interval","seconds":86400}',
+                    aws_monthly_request_cap INTEGER NOT NULL DEFAULT 60,
+                    warning_threshold_pct REAL NOT NULL DEFAULT 20.0,
+                    critical_threshold_pct REAL NOT NULL DEFAULT 5.0,
+                    notifications_enabled INTEGER NOT NULL DEFAULT 1,
+                    default_notification_threshold_pct REAL NOT NULL DEFAULT 80.0,
+                    notify_on_errors INTEGER NOT NULL DEFAULT 1,
+                    menubar_display TEXT NOT NULL DEFAULT 'status-badge',
+                    auto_check_updates INTEGER NOT NULL DEFAULT 1,
+                    auto_install_updates INTEGER NOT NULL DEFAULT 1,
+                    compact_hud INTEGER NOT NULL DEFAULT 0
+                );
+                INSERT INTO app_settings (id, hide_from_dock, update_channel, tray_scale)
+                VALUES (1, 1, 'stable', 1.0);
+                CREATE TABLE accounts (
+                    id TEXT PRIMARY KEY,
+                    provider TEXT NOT NULL,
+                    label TEXT NOT NULL,
+                    enabled INTEGER NOT NULL,
+                    auto_detected INTEGER NOT NULL,
+                    credential_path TEXT,
+                    endpoint_override TEXT,
+                    secret_storage TEXT NOT NULL,
+                    keyring_account TEXT,
+                    plaintext_secret TEXT,
+                    email TEXT,
+                    config_dir TEXT,
+                    aws_profile TEXT,
+                    aws_region TEXT,
+                    aws_monthly_budget_usd REAL,
+                    order_index INTEGER,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    copilot_plan TEXT,
+                    copilot_custom_limit REAL,
+                    refresh_policy_json TEXT NOT NULL DEFAULT '{"mode":"inherit"}',
+                    monthly_budget_usd REAL,
+                    notification_config_json TEXT NOT NULL DEFAULT '{}'
+                );
+                CREATE TABLE aws_categories (
+                    account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+                    position INTEGER NOT NULL,
+                    id TEXT NOT NULL,
+                    label TEXT NOT NULL,
+                    enabled INTEGER NOT NULL,
+                    filter_json TEXT NOT NULL,
+                    group_by_json TEXT,
+                    PRIMARY KEY (account_id, id)
+                );
+                CREATE TABLE snapshot_cache (
+                    account_id TEXT PRIMARY KEY,
+                    snapshot_json TEXT NOT NULL,
+                    fetched_at_ms INTEGER NOT NULL,
+                    account_revision_ms INTEGER NOT NULL
+                );
+                CREATE TABLE aws_api_usage (
+                    month_key TEXT PRIMARY KEY,
+                    request_count INTEGER NOT NULL DEFAULT 0
+                );
+                PRAGMA user_version = 8;
+                "#,
+            )
+            .unwrap();
+        }
+
+        let store = ConfigStore::open_at(db_path.clone(), legacy.clone()).unwrap();
+        let version: i64 = store
+            .conn
+            .lock()
+            .unwrap()
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, 9);
+        let mut cfg = store.load_config().unwrap();
+        assert!(!cfg.settings.web_server_enabled);
+        assert_eq!(cfg.settings.web_server_bind, "127.0.0.1");
+        assert_eq!(cfg.settings.web_server_port, 8765);
+        assert!(cfg.settings.web_server_allow_refresh);
+
+        cfg.settings.web_server_enabled = true;
+        cfg.settings.web_server_bind = "0.0.0.0".into();
+        cfg.settings.web_server_port = 9090;
+        cfg.settings.web_server_allow_refresh = false;
+        store.save_config(&cfg).unwrap();
+        drop(store);
+
+        let reopened = ConfigStore::open_at(db_path, legacy).unwrap();
+        let loaded = reopened.load_config().unwrap().settings;
+        assert!(loaded.web_server_enabled);
+        assert_eq!(loaded.web_server_bind, "0.0.0.0");
+        assert_eq!(loaded.web_server_port, 9090);
+        assert!(!loaded.web_server_allow_refresh);
     }
 }

@@ -48,7 +48,7 @@ use self::{
     dashboard::{DashboardAction, DashboardFilter},
     hud::HudAction,
     insights_view::InsightsAction,
-    settings_view::{AgentIntegrationUiState, SettingsAction, UpdateUiState},
+    settings_view::{AgentIntegrationUiState, SettingsAction, UpdateUiState, WebServerUiState},
     theme::Palette,
 };
 
@@ -147,6 +147,10 @@ pub(crate) struct BurnrateApp {
     settings_section: settings_view::Section,
     agent_state: AgentIntegrationUiState,
     _ipc_server: Option<ipc::IpcServerHandle>,
+    /// Optional mobile web view, running only while enabled in Settings.
+    web_server: Option<crate::web::WebServerHandle>,
+    web_server_target: Option<std::net::SocketAddr>,
+    web_server_ui: WebServerUiState,
     update_state: UpdateUiState,
     #[cfg(feature = "updater")]
     update_capability: updater::SelfUpdateCapability,
@@ -320,6 +324,9 @@ impl BurnrateApp {
             settings_section: Default::default(),
             agent_state,
             _ipc_server: ipc_server,
+            web_server: None,
+            web_server_target: None,
+            web_server_ui: WebServerUiState::default(),
             update_state: initial_update_state,
             #[cfg(feature = "updater")]
             update_capability,
@@ -342,6 +349,7 @@ impl BurnrateApp {
         };
 
         app.workspace.set_compact(app.settings.compact_hud);
+        app.reconcile_web_server();
 
         // Kick off initial scheduled refresh (respects AWS Daily cache & cap!) + detached insights + optional update check.
         app.trigger_dashboard_refresh(FetchMode::Scheduled);
@@ -377,7 +385,7 @@ impl BurnrateApp {
         let wake = Arc::clone(&self.wake_ui);
         self.runtime.spawn(async move {
             let dashboard = state.dashboard(mode).await;
-            let _ = tx.send(BackendEvent::DashboardUpdated(dashboard));
+            let _ = tx.send(BackendEvent::ExternalStateSync(dashboard));
             wake();
         });
     }
@@ -675,6 +683,68 @@ impl BurnrateApp {
         }
     }
 
+    /// Start, stop or retarget the optional web view to match the saved settings.
+    /// Does nothing (no socket, no task) while the feature is off.
+    fn reconcile_web_server(&mut self) {
+        use std::net::{IpAddr, SocketAddr};
+
+        if !self.settings.web_server_enabled {
+            if let Some(handle) = self.web_server.take() {
+                handle.stop(&self.runtime);
+            }
+            self.web_server_target = None;
+            self.web_server_ui = WebServerUiState::default();
+            return;
+        }
+        let Ok(ip) = self.settings.web_server_bind.parse::<IpAddr>() else {
+            self.web_server_ui.error = Some("The listen address is not a valid IP.".to_string());
+            return;
+        };
+        let target = SocketAddr::new(ip, self.settings.web_server_port);
+        if self.web_server_target == Some(target)
+            && let Some(handle) = &self.web_server
+        {
+            handle.set_allow_refresh(self.settings.web_server_allow_refresh);
+            return;
+        }
+        if let Some(handle) = self.web_server.take() {
+            handle.stop(&self.runtime);
+        }
+        let tx = self.event_tx.clone();
+        let wake = Arc::clone(&self.wake_ui);
+        let on_sync: crate::web::SyncCallback = Arc::new(move |dashboard| {
+            let _ = tx.send(BackendEvent::ExternalStateSync(dashboard));
+            wake();
+        });
+        let config = crate::web::WebServerConfig {
+            bind: target,
+            allow_refresh: self.settings.web_server_allow_refresh,
+        };
+        let source = crate::web::WebDataSource::Direct {
+            state: Arc::clone(&self.state),
+            on_sync: Some(on_sync),
+        };
+        match crate::web::start_server(&self.runtime, config, source) {
+            Ok(handle) => {
+                self.web_server_ui = WebServerUiState {
+                    listening_addr: Some(handle.addr()),
+                    display_url: Some(crate::web::display_url(handle.addr())),
+                    error: None,
+                    copied_url: false,
+                };
+                self.web_server_target = Some(target);
+                self.web_server = Some(handle);
+            }
+            Err(err) => {
+                self.web_server_target = None;
+                self.web_server_ui = WebServerUiState {
+                    error: Some(format!("Could not start on {target}: {err:#}")),
+                    ..WebServerUiState::default()
+                };
+            }
+        }
+    }
+
     fn handle_save_settings(&mut self, next: AppSettings) {
         match self.state.save_settings(next) {
             Ok(saved) => {
@@ -687,6 +757,7 @@ impl BurnrateApp {
                     !self.settings.auto_install_updates && saved.auto_install_updates;
                 self.settings = saved;
                 self.sync_compact_hud();
+                self.reconcile_web_server();
                 self.aws_api_usage = self.state.aws_api_usage();
                 if let Some(ref tray) = self.tray_handle {
                     let summary = tray::summarize_with_display(
@@ -1236,6 +1307,7 @@ impl BurnrateApp {
                     self.snapshots = dashboard.snapshots;
                     self.settings = dashboard.settings;
                     self.sync_compact_hud();
+                    self.reconcile_web_server();
                     self.aws_api_usage = dashboard.aws_api_usage;
                     self.open_at_login = crate::autostart::is_enabled();
 
@@ -2154,6 +2226,7 @@ impl eframe::App for BurnrateApp {
                                 self.open_at_login,
                                 self.sending_test_notif,
                                 self.test_notif_feedback.as_ref(),
+                                &self.web_server_ui,
                                 &mut self.settings_section,
                             ) {
                                 match action {
@@ -2314,6 +2387,13 @@ impl eframe::App for BurnrateApp {
                                         {
                                             self.execute_update_reload(prepared, &ctx);
                                         }
+                                    }
+                                    SettingsAction::CopyWebUrl(url) => {
+                                        ctx.copy_text(url);
+                                        self.web_server_ui.copied_url = true;
+                                    }
+                                    SettingsAction::OpenWebUrl(url) => {
+                                        let _ = open::that(url);
                                     }
                                     SettingsAction::SendTestNotification => {
                                         if !self.sending_test_notif {

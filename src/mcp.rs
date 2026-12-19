@@ -814,6 +814,11 @@ fn build_tool_request(name: &str, args: &Value) -> Result<AgentRequest> {
                 local_insights: opt_bool(args, "localInsights")?,
                 theme,
                 menubar_display,
+                // An MCP client must never open a listening network port.
+                web_server_enabled: None,
+                web_server_bind: None,
+                web_server_port: None,
+                web_server_allow_refresh: None,
             };
             Ok(AgentRequest::SettingsUpdate(patch))
         }

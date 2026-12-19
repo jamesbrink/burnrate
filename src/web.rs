@@ -34,7 +34,7 @@ use crate::{
         self, AgentRequest, AwsBudgetResponse, RefreshParams, StatusParams, StatusResponse,
     },
     ipc,
-    models::{ProviderCategory, SnapshotStatus, TraySummary, UsageSnapshot},
+    models::{DashboardState, ProviderCategory, SnapshotStatus, TraySummary, UsageSnapshot},
     state::AppState,
     ui::{provider_icons, theme},
 };
@@ -72,35 +72,70 @@ impl Default for WebServerConfig {
     }
 }
 
+/// Called with the new dashboard after a request changed shared state, so an
+/// embedding app can update its own UI and tray.
+pub(crate) type SyncCallback = Arc<dyn Fn(DashboardState) + Send + Sync>;
+
 /// Where the server gets its data.
 #[derive(Clone)]
 pub(crate) enum WebDataSource {
     /// Ask the running Burnrate app over local IPC (falls back to SQLite).
     Ipc,
     /// Read straight from an in-process `AppState`, for embedding in the desktop app.
-    #[allow(dead_code)]
-    Direct(Arc<AppState>),
+    Direct {
+        state: Arc<AppState>,
+        on_sync: Option<SyncCallback>,
+    },
 }
 
 async fn fetch(source: &WebDataSource, request: AgentRequest) -> Result<Value> {
     match source {
         WebDataSource::Ipc => ipc::dispatch_request(request).await,
-        WebDataSource::Direct(state) => Ok(agent_api::execute_with_effects(state, request, "web")
-            .await?
-            .value),
+        WebDataSource::Direct { state, on_sync } => {
+            let outcome = agent_api::execute_with_effects(state, request, "web").await?;
+            if let Some(dashboard) = outcome.sync_dashboard
+                && let Some(on_sync) = on_sync
+            {
+                on_sync(dashboard);
+            }
+            Ok(outcome.value)
+        }
     }
 }
 
 /// Stops the server when dropped.
 pub(crate) struct WebServerHandle {
     addr: SocketAddr,
+    shared: Arc<Shared>,
     shutdown_tx: watch::Sender<bool>,
     abort_handle: tokio::task::AbortHandle,
+    task: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl WebServerHandle {
     pub(crate) fn addr(&self) -> SocketAddr {
         self.addr
+    }
+
+    /// Toggle the Refresh button live, without rebinding the socket.
+    pub(crate) fn set_allow_refresh(&self, allow: bool) {
+        self.shared.allow_refresh.store(allow, Ordering::Relaxed);
+        // The cached status carries the flag; if the lock is busy it expires within seconds.
+        if let Ok(mut cache) = self.shared.status.try_write() {
+            *cache = None;
+        }
+    }
+
+    /// Stop accepting and wait briefly until the listening socket is closed, so
+    /// the same address can be bound again straight away.
+    pub(crate) fn stop(mut self, runtime: &tokio::runtime::Runtime) {
+        let _ = self.shutdown_tx.send(true);
+        if let Some(task) = self.task.take() {
+            task.abort();
+            runtime.block_on(async {
+                let _ = tokio::time::timeout(Duration::from_millis(500), task).await;
+            });
+        }
     }
 }
 
@@ -114,7 +149,7 @@ impl Drop for WebServerHandle {
 type Cached = RwLock<Option<(Instant, Arc<Vec<u8>>)>>;
 
 struct Shared {
-    config: WebServerConfig,
+    allow_refresh: AtomicBool,
     source: WebDataSource,
     status: Cached,
     status_lock: Mutex<()>,
@@ -136,7 +171,7 @@ pub(crate) fn start_server(
     let listener = TcpListener::from_std(std_listener)?;
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let shared = Arc::new(Shared {
-        config,
+        allow_refresh: AtomicBool::new(config.allow_refresh),
         source,
         status: RwLock::new(None),
         status_lock: Mutex::new(()),
@@ -144,11 +179,13 @@ pub(crate) fn start_server(
         insights_inflight: AtomicBool::new(false),
         last_refresh: Mutex::new(None),
     });
-    let task = runtime.spawn(accept_loop(listener, shared, shutdown_rx));
+    let task = runtime.spawn(accept_loop(listener, Arc::clone(&shared), shutdown_rx));
     Ok(WebServerHandle {
         addr,
+        shared,
         shutdown_tx,
         abort_handle: task.abort_handle(),
+        task: Some(task),
     })
 }
 
@@ -404,7 +441,7 @@ async fn route(shared: &Arc<Shared>, request: Request) -> Response {
 }
 
 async fn refresh(shared: &Arc<Shared>, request: &Request) -> Response {
-    if !shared.config.allow_refresh {
+    if !shared.allow_refresh.load(Ordering::Relaxed) {
         return Response::error(403, "refresh is disabled");
     }
     if !request.action_header {
@@ -575,7 +612,7 @@ async fn status_bytes(shared: &Arc<Shared>) -> Result<Arc<Vec<u8>>> {
     let body = Arc::new(serde_json::to_vec(&web_status(
         status,
         theme_name,
-        shared.config.allow_refresh,
+        shared.allow_refresh.load(Ordering::Relaxed),
     ))?);
     *shared.status.write().await = Some((Instant::now(), Arc::clone(&body)));
     Ok(body)
@@ -622,6 +659,33 @@ fn spawn_insights_refresh(shared: &Arc<Shared>) {
         }
         shared.insights_inflight.store(false, Ordering::Release);
     });
+}
+
+/// A URL a person can open. A wildcard listen address is replaced by the address
+/// this machine uses to reach the network (the Tailscale address when it is up).
+pub(crate) fn display_url(addr: SocketAddr) -> String {
+    let ip = if addr.ip().is_unspecified() {
+        preferred_local_ip().unwrap_or_else(|| [127, 0, 0, 1].into())
+    } else {
+        addr.ip()
+    };
+    match ip {
+        IpAddr::V6(v6) => format!("http://[{v6}]:{}", addr.port()),
+        IpAddr::V4(v4) => format!("http://{v4}:{}", addr.port()),
+    }
+}
+
+fn preferred_local_ip() -> Option<IpAddr> {
+    // Connecting a UDP socket sends nothing; it only picks the outgoing interface.
+    // 100.100.100.100 is Tailscale's resolver, so the Tailscale address wins when up.
+    ["100.100.100.100:80", "8.8.8.8:80"]
+        .iter()
+        .find_map(|probe| {
+            let socket = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+            socket.connect(probe).ok()?;
+            let ip = socket.local_addr().ok()?.ip();
+            (!ip.is_unspecified()).then_some(ip)
+        })
 }
 
 // ---------------------------------------------------------------------------
@@ -704,7 +768,10 @@ pub(crate) fn run_cli(args: &[String]) -> i32 {
             return 1;
         }
     };
-    println!("Burnrate web view listening on http://{}", handle.addr());
+    println!(
+        "Burnrate web view listening on {}",
+        display_url(handle.addr())
+    );
     if ip.is_unspecified() {
         println!("Reachable on every network interface (for example your Tailscale address).");
     }
@@ -820,7 +887,10 @@ mod tests {
                 bind: SocketAddr::from(([127, 0, 0, 1], 0)),
                 allow_refresh: true,
             },
-            WebDataSource::Direct(state),
+            WebDataSource::Direct {
+                state,
+                on_sync: None,
+            },
         )
         .unwrap();
         let addr = handle.addr();
@@ -885,10 +955,70 @@ mod tests {
                 bind: SocketAddr::from(([127, 0, 0, 1], 0)),
                 allow_refresh: false,
             },
-            WebDataSource::Direct(state),
+            WebDataSource::Direct {
+                state,
+                on_sync: None,
+            },
         )
         .unwrap();
         let post = "POST /api/refresh HTTP/1.1\r\nX-Burnrate-Action: 1\r\n\r\n";
         assert_eq!(http(handle.addr(), post).0, 403);
+    }
+
+    #[test]
+    fn refresh_toggle_applies_live_and_stop_releases_the_port() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ConfigStore::open_at(
+            dir.path().join("burnrate.sqlite"),
+            dir.path().join("accounts.json"),
+        )
+        .unwrap();
+        let state = AppState::from_store_for_tests(Arc::new(store)).unwrap();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let config = WebServerConfig {
+            bind: SocketAddr::from(([127, 0, 0, 1], 0)),
+            allow_refresh: false,
+        };
+        let source = WebDataSource::Direct {
+            state,
+            on_sync: None,
+        };
+        let handle = start_server(&runtime, config.clone(), source.clone()).unwrap();
+        let addr = handle.addr();
+        let post = "POST /api/refresh HTTP/1.1\r\nX-Burnrate-Action: 1\r\n\r\n";
+        assert_eq!(http(addr, post).0, 403);
+        handle.set_allow_refresh(true);
+        assert_eq!(http(addr, post).0, 200);
+        let (_, _, body) = http(addr, "GET /api/status HTTP/1.1\r\n\r\n");
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["allowRefresh"], true);
+
+        handle.stop(&runtime);
+        let again = start_server(
+            &runtime,
+            WebServerConfig {
+                bind: addr,
+                ..config
+            },
+            source,
+        )
+        .expect("the port is free right after stop()");
+        assert_eq!(
+            http(again.addr(), "GET /api/health HTTP/1.1\r\n\r\n").0,
+            200
+        );
+    }
+
+    #[test]
+    fn display_url_formats_explicit_addresses() {
+        assert_eq!(
+            display_url(SocketAddr::from(([127, 0, 0, 1], 8765))),
+            "http://127.0.0.1:8765"
+        );
+        assert_eq!(
+            display_url("[::1]:9000".parse().unwrap()),
+            "http://[::1]:9000"
+        );
+        assert!(display_url(SocketAddr::from(([0, 0, 0, 0], 8765))).ends_with(":8765"));
     }
 }

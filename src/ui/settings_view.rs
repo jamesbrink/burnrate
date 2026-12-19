@@ -37,6 +37,17 @@ pub(crate) enum SettingsAction {
     InstallCliLink,
     UninstallCliLink,
     CopyMcpConfig,
+    CopyWebUrl(String),
+    OpenWebUrl(String),
+}
+
+/// What the running in-app web server looks like, for the Settings card.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct WebServerUiState {
+    pub listening_addr: Option<std::net::SocketAddr>,
+    pub display_url: Option<String>,
+    pub error: Option<String>,
+    pub copied_url: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -191,6 +202,7 @@ fn general(
     ui: &mut Ui,
     draft: &mut AppSettings,
     open_at_login: bool,
+    web: &WebServerUiState,
     actions: &mut Vec<SettingsAction>,
 ) -> bool {
     let c = paint::palette();
@@ -451,6 +463,257 @@ fn general(
         draft.menubar_display = modes[selection];
         changed = true;
     }
+    ui.add_space(8.);
+    changed |= web_server(ui, draft, web, actions);
+    changed
+}
+
+fn pill_button(ui: &Ui, r: Rect, id: &str, text: &str, primary: bool) -> bool {
+    let c = paint::palette();
+    let resp = click(ui, r, id);
+    resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, text));
+    let fill = if primary {
+        if resp.hovered() {
+            c.peach.lerp_to_gamma(c.text, 0.15)
+        } else {
+            c.peach
+        }
+    } else if resp.hovered() {
+        c.control
+    } else {
+        c.hover
+    };
+    ui.painter().rect_filled(r, 9, fill);
+    centered(
+        ui.painter(),
+        r.center(),
+        text,
+        13.5,
+        if primary { c.bg } else { c.text },
+    );
+    resp.clicked()
+}
+
+/// Optional mobile web view: a switch, then (when on) address, access scope,
+/// port and the mobile Refresh button.
+fn web_server(
+    ui: &mut Ui,
+    draft: &mut AppSettings,
+    web: &WebServerUiState,
+    actions: &mut Vec<SettingsAction>,
+) -> bool {
+    let c = paint::palette();
+    let mut changed = false;
+    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 82.), Sense::hover());
+    let y = r.center().y;
+    box_fill(ui.painter(), r, 15, c.panel);
+    bold(
+        ui.painter(),
+        r.left() + 22.,
+        y - 11.,
+        "Mobile web view",
+        16.,
+        c.text,
+    );
+    label(
+        ui.painter(),
+        r.left() + 22.,
+        y + 12.,
+        "A phone-friendly page, handy over Tailscale",
+        13.,
+        c.soft,
+    );
+    let (pill, color) = if draft.web_server_enabled && web.error.is_some() {
+        ("Error", c.red)
+    } else if web.listening_addr.is_some() {
+        ("Running", c.mint)
+    } else {
+        ("Off", c.soft)
+    };
+    let pill_rect = area(r.right() - 22. - 40. - 14. - 70., y - 12., 70., 24.);
+    ui.painter()
+        .rect_filled(pill_rect, 12, color.gamma_multiply(0.16));
+    centered(ui.painter(), pill_rect.center(), pill, 12.5, color);
+    if switch(
+        ui,
+        pos2(r.right() - 43., y),
+        "Enable web server",
+        draft.web_server_enabled,
+    ) {
+        draft.web_server_enabled = !draft.web_server_enabled;
+        changed = true;
+    }
+    if !draft.web_server_enabled {
+        return changed;
+    }
+
+    ui.add_space(8.);
+    let (b, _) = ui.allocate_exact_size(vec2(ui.available_width(), 258.), Sense::hover());
+    box_fill(ui.painter(), b, 15, c.panel);
+    let x = b.left() + 22.;
+    let right = b.right() - 22.;
+
+    // Address
+    let y = b.top() + 32.;
+    bold(
+        ui.painter(),
+        x,
+        y - 9.,
+        "Open it on your phone",
+        14.5,
+        c.text,
+    );
+    if let Some(err) = &web.error {
+        label(ui.painter(), x, y + 12., err, 13., c.red);
+    } else if let Some(url) = &web.display_url {
+        label(ui.painter(), x, y + 12., url, 13.5, c.mint);
+        if pill_button(
+            ui,
+            area(right - 66., y - 15., 66., 30.),
+            "web-open",
+            "Open",
+            true,
+        ) {
+            actions.push(SettingsAction::OpenWebUrl(url.clone()));
+        }
+        let copy = if web.copied_url { "Copied" } else { "Copy" };
+        if pill_button(
+            ui,
+            area(right - 66. - 8. - 72., y - 15., 72., 30.),
+            "web-copy",
+            copy,
+            false,
+        ) {
+            actions.push(SettingsAction::CopyWebUrl(url.clone()));
+        }
+    } else {
+        label(ui.painter(), x, y + 12., "Starting…", 13., c.soft);
+    }
+    line(ui.painter(), pos2(x, y + 33.), pos2(right, y + 33.), c.rule);
+
+    // Who can connect
+    let y = b.top() + 98.;
+    bold(ui.painter(), x, y - 9., "Who can connect", 14.5, c.text);
+    let open_net = draft.web_server_bind != "127.0.0.1";
+    if open_net {
+        label(
+            ui.painter(),
+            x,
+            y + 12.,
+            "No login. Use it only on a trusted network such as Tailscale.",
+            13.,
+            c.gold,
+        );
+    } else {
+        label(ui.painter(), x, y + 12., "Only this computer.", 13., c.soft);
+    }
+    let width = 290_f32.min(b.width() - 440.).max(220.);
+    let scope = ["This device", "Network & Tailscale"];
+    let active = match draft.web_server_bind.as_str() {
+        "127.0.0.1" => 0,
+        "0.0.0.0" => 1,
+        _ => scope.len(),
+    };
+    if active == scope.len() {
+        paint::right(
+            ui.painter(),
+            right - width - 14.,
+            y,
+            format!("Custom · {}", draft.web_server_bind),
+            13.,
+            c.soft,
+        );
+    }
+    let pick = segment(
+        ui,
+        area(right - width, y - 18., width, 36.),
+        "web-scope",
+        &scope,
+        active,
+    );
+    if pick != active {
+        draft.web_server_bind = ["127.0.0.1", "0.0.0.0"][pick].to_string();
+        changed = true;
+    }
+    line(ui.painter(), pos2(x, y + 33.), pos2(right, y + 33.), c.rule);
+
+    // Port
+    let y = b.top() + 163.;
+    bold(ui.painter(), x, y - 9., "Port", 14.5, c.text);
+    let bad_id = ui.make_persistent_id("web-port-bad");
+    let bad = ui.data(|d| d.get_temp::<bool>(bad_id)).unwrap_or(false);
+    if bad {
+        label(
+            ui.painter(),
+            x,
+            y + 12.,
+            "Enter a port from 1 to 65535.",
+            13.,
+            c.red,
+        );
+    } else {
+        label(
+            ui.painter(),
+            x,
+            y + 12.,
+            "Changing it restarts the web view.",
+            13.,
+            c.soft,
+        );
+    }
+    let buf_id = ui.make_persistent_id("web-port-buffer");
+    let (mut text, seen) = ui
+        .data(|d| d.get_temp::<(String, u16)>(buf_id))
+        .unwrap_or_else(|| (draft.web_server_port.to_string(), draft.web_server_port));
+    if seen != draft.web_server_port {
+        text = draft.web_server_port.to_string();
+    }
+    let apply = pill_button(
+        ui,
+        area(right - 72., y - 16., 72., 32.),
+        "web-port-apply",
+        "Apply",
+        false,
+    );
+    let field = area(right - 72. - 8. - 96., y - 16., 96., 32.);
+    let resp = ui.put(
+        field,
+        egui::TextEdit::singleline(&mut text)
+            .align(egui::Align2::CENTER_CENTER)
+            .char_limit(5),
+    );
+    let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+    let mut now_bad = bad;
+    if apply || enter {
+        match text.trim().parse::<u16>() {
+            Ok(port) if port > 0 => {
+                now_bad = false;
+                text = port.to_string();
+                if port != draft.web_server_port {
+                    draft.web_server_port = port;
+                    changed = true;
+                }
+            }
+            _ => now_bad = true,
+        }
+    } else if resp.changed() {
+        now_bad = false;
+    }
+    ui.data_mut(|d| {
+        d.insert_temp(bad_id, now_bad);
+        d.insert_temp(buf_id, (text, draft.web_server_port));
+    });
+    line(ui.painter(), pos2(x, y + 33.), pos2(right, y + 33.), c.rule);
+
+    // Mobile refresh
+    let row = area(x, b.top() + 202., right - x, 52.);
+    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(row));
+    changed |= toggle(
+        &mut child,
+        "Allow refresh from the phone",
+        "Refreshes free providers only. AWS is never polled.",
+        &mut draft.web_server_allow_refresh,
+    );
     changed
 }
 
@@ -466,6 +729,7 @@ pub(crate) fn render_settings(
     open_at_login: bool,
     sending_test_notif: bool,
     test_notif_feedback: Option<&Result<String, String>>,
+    web_server_state: &WebServerUiState,
     section: &mut Section,
 ) -> Vec<SettingsAction> {
     let mut actions: Vec<SettingsAction> = Vec::new();
@@ -509,7 +773,13 @@ pub(crate) fn render_settings(
                     ui.set_width(ui.available_width());
                     match *section {
                         Section::General => {
-                            changed = general(ui, &mut draft, open_at_login, &mut actions)
+                            changed = general(
+                                ui,
+                                &mut draft,
+                                open_at_login,
+                                web_server_state,
+                                &mut actions,
+                            )
                         }
                         Section::Refresh => {
                             changed = refresh(ui, palette, &mut draft, accounts, aws_usage)
