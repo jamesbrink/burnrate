@@ -51,6 +51,29 @@ Use **Settings → Alerts** to control notifications and status colors.
 - **Open at Login**: creates a macOS LaunchAgent or Linux XDG autostart `.desktop` entry.
 - **Hide Dock icon (macOS)**: keeps Burnrate in menu-bar-only mode (`NSApplicationActivationPolicy::Accessory`) even while the Dashboard is open.
 
+## Mobile web view (optional)
+
+Burnrate can serve a small, phone-friendly page that shows the same accounts, quotas, reset countdowns and local insights as the app, in the same dark and light theme. It is **off by default**. While it is off, Burnrate opens no network port and runs no extra task.
+
+Turn it on under **Settings → General → Mobile web view**:
+
+- **Who can connect**: `This device` listens on `127.0.0.1` only. `Network & Tailscale` listens on every IPv4 interface (`0.0.0.0`), so a phone on your tailnet can open it.
+- **Address**: the card shows the URL to open, with **Open** and **Copy** buttons. Add the page to your phone's home screen for an app-like launcher.
+- **Port**: `8765` by default. Changing it restarts the web view.
+- **Allow refresh from the phone**: lets the page refresh free providers. Billable AWS Cost Explorer is never polled from the page, and refreshes are limited to one every 15 seconds.
+
+You can also run it without the desktop app, or from a script:
+
+```sh
+burnrate serve --bind 0.0.0.0 --port 8765          # all interfaces, e.g. over Tailscale
+burnrate serve --bind 127.0.0.1 --no-refresh       # this device only, read-only
+burnrate settings set --web-server on --web-bind 0.0.0.0 --web-port 8765
+```
+
+::: warning There is no login
+Anyone who can reach the port can read your usage numbers. Only expose it on a network you trust, such as Tailscale, and prefer binding to your Tailscale address. The page hides credential paths, e-mail addresses, cloud account details and raw provider error text. It rejects requests whose `Host` is not a local or tailnet name, which blocks DNS-rebinding attacks. Agents using the MCP server cannot switch the web view on.
+:::
+
 ## Agent integration & local IPC
 
 Under **Settings → Agents**, you can optionally symlink `~/.local/bin/burnrate`, install the standard `SKILL.md` into `~/.agents/skills/burnrate/` and your detected coding agents, or copy a `burnrate mcp` config snippet. When the GUI app is running, it hosts a `0600` peer-UID-verified Unix socket at `<config_dir>/burnrate.sock` so CLI and MCP commands stay live-synced with the open app. See [Agent Integration & CLI](/guide/agent-integration).

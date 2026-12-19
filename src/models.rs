@@ -496,6 +496,17 @@ pub struct AppSettings {
     /// Whether the menu-bar popover opens in its compact layout. Default: false.
     #[serde(default)]
     pub compact_hud: bool,
+    /// Serve the lightweight mobile web view from inside the app. Default: off.
+    #[serde(default)]
+    pub web_server_enabled: bool,
+    /// IP address the web view listens on. `127.0.0.1` is this device only.
+    #[serde(default = "default_web_server_bind")]
+    pub web_server_bind: String,
+    #[serde(default = "default_web_server_port")]
+    pub web_server_port: u16,
+    /// Let the web view refresh free providers (billable AWS is never polled).
+    #[serde(default = "default_true")]
+    pub web_server_allow_refresh: bool,
 }
 
 impl Default for AppSettings {
@@ -520,6 +531,10 @@ impl Default for AppSettings {
             auto_install_updates: true,
             menubar_display: MenuBarDisplay::default(),
             compact_hud: false,
+            web_server_enabled: false,
+            web_server_bind: default_web_server_bind(),
+            web_server_port: default_web_server_port(),
+            web_server_allow_refresh: true,
         }
     }
 }
@@ -798,6 +813,17 @@ impl AwsApiUsageStats {
     pub fn cap_reached(&self) -> bool {
         self.monthly_cap > 0 && self.requests_used >= self.monthly_cap
     }
+}
+
+pub const DEFAULT_WEB_SERVER_BIND: &str = "127.0.0.1";
+pub const DEFAULT_WEB_SERVER_PORT: u16 = 8765;
+
+fn default_web_server_bind() -> String {
+    DEFAULT_WEB_SERVER_BIND.to_string()
+}
+
+fn default_web_server_port() -> u16 {
+    DEFAULT_WEB_SERVER_PORT
 }
 
 fn default_true() -> bool {

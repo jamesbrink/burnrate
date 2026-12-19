@@ -1411,6 +1411,7 @@ fn insights_and_settings_views_have_no_overlaps_or_overflow() {
                 false,
                 false,
                 None,
+                &settings_view::WebServerUiState::default(),
                 &mut settings_view::Section::Alerts,
             );
         });
@@ -1458,6 +1459,7 @@ fn insights_and_settings_views_have_no_overlaps_or_overflow() {
             false,
             false,
             None,
+            &settings_view::WebServerUiState::default(),
             &mut settings_view::Section::General,
         );
     });
@@ -1505,6 +1507,7 @@ fn insights_and_settings_views_have_no_overlaps_or_overflow() {
                     false,
                     false,
                     None,
+                    &settings_view::WebServerUiState::default(),
                     &mut active,
                 );
             });
@@ -1940,6 +1943,7 @@ fn settings_updater_card_renders_self_update_states_cleanly() {
                 false,
                 false,
                 None,
+                &settings_view::WebServerUiState::default(),
                 &mut settings_view::Section::Updates,
             );
         });
@@ -1984,6 +1988,7 @@ fn settings_updater_card_renders_self_update_states_cleanly() {
             false,
             false,
             None,
+            &settings_view::WebServerUiState::default(),
             &mut settings_view::Section::Updates,
         );
     });
@@ -2019,6 +2024,7 @@ fn settings_updater_card_renders_self_update_states_cleanly() {
             false,
             false,
             None,
+            &settings_view::WebServerUiState::default(),
             &mut settings_view::Section::Updates,
         );
     });
@@ -2119,6 +2125,7 @@ fn settings_agent_integration_card_renders_cleanly_across_themes_and_widths() {
                 false,
                 false,
                 None,
+                &settings_view::WebServerUiState::default(),
                 &mut settings_view::Section::Agents,
             );
         });
@@ -2151,6 +2158,7 @@ fn settings_agent_integration_card_renders_cleanly_across_themes_and_widths() {
                 false,
                 false,
                 None,
+                &settings_view::WebServerUiState::default(),
                 &mut settings_view::Section::Updates,
             );
         });
@@ -2227,4 +2235,96 @@ fn full_dropdown_header_exposes_dashboard_icon_without_overlaps() {
             assert_eq!(text.contains("Update"), update, "[{tag}] Update button");
         }
     }
+}
+
+#[test]
+fn settings_web_server_card_has_no_overlaps() {
+    let (accounts, _) = sample_accounts_and_snapshots();
+    let aws_usage = AwsApiUsageStats {
+        month_key: "2026-12".to_string(),
+        requests_used: 0,
+        monthly_cap: 60,
+    };
+    let update_state = UpdateUiState::default();
+    let mut agent_state = AgentIntegrationUiState::default();
+    let running = settings_view::WebServerUiState {
+        listening_addr: Some("0.0.0.0:8765".parse().unwrap()),
+        display_url: Some("http://100.80.133.72:8765".to_string()),
+        error: None,
+        copied_url: true,
+    };
+    let failed = settings_view::WebServerUiState {
+        error: Some("Could not start on 0.0.0.0:8765: Address already in use".to_string()),
+        ..Default::default()
+    };
+    for dark in [true, false] {
+        for (width, bind, web) in [
+            (980.0, "0.0.0.0", &running),
+            (1040.0, "127.0.0.1", &running),
+            (980.0, "100.80.133.72", &running),
+            (980.0, "0.0.0.0", &failed),
+        ] {
+            let settings = AppSettings {
+                web_server_enabled: true,
+                web_server_bind: bind.to_string(),
+                ..AppSettings::default()
+            };
+            let tag = format!("settings-web-{width}-{bind}-dark={dark}");
+            let out = render_settled(width, 1700.0, dark, |ui, palette| {
+                let _ = settings_view::render_settings(
+                    ui,
+                    palette,
+                    &accounts,
+                    &settings,
+                    &aws_usage,
+                    &update_state,
+                    &mut agent_state,
+                    false,
+                    false,
+                    None,
+                    web,
+                    &mut settings_view::Section::General,
+                );
+            });
+            assert_no_overlapping_text(&out, &tag);
+            assert_no_horizontal_overflow(&out, width, &tag);
+            let text = all_visible_text_joined(&out);
+            for expected in [
+                "Mobile web view",
+                "Who can connect",
+                "Port",
+                "Allow refresh from the phone",
+            ] {
+                assert!(text.contains(expected), "[{tag}] missing {expected:?}");
+            }
+            if web.error.is_none() {
+                assert!(text.contains("http://100.80.133.72:8765"), "[{tag}] URL");
+                assert!(
+                    text.contains("Open") && text.contains("Copied"),
+                    "[{tag}] buttons"
+                );
+            } else {
+                assert!(text.contains("Address already in use"), "[{tag}] error");
+            }
+        }
+    }
+    let disabled = AppSettings::default();
+    let out = render_settled(980.0, 1700.0, true, |ui, palette| {
+        let _ = settings_view::render_settings(
+            ui,
+            palette,
+            &accounts,
+            &disabled,
+            &aws_usage,
+            &update_state,
+            &mut agent_state,
+            false,
+            false,
+            None,
+            &settings_view::WebServerUiState::default(),
+            &mut settings_view::Section::General,
+        );
+    });
+    let text = all_visible_text_joined(&out);
+    assert!(text.contains("Mobile web view") && !text.contains("Who can connect"));
 }
