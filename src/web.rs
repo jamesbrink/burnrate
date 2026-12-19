@@ -950,11 +950,18 @@ fn web_insights(report: LocalUsageReport) -> WebInsights {
 /// A URL a person can open. A wildcard listen address is replaced by the address
 /// this machine uses to reach the network (the Tailscale address when it is up).
 pub(crate) fn display_url(addr: SocketAddr) -> String {
+    display_url_and_tailscale_ip(addr).0
+}
+
+/// The raw-IP display URL plus, when it points at a Tailscale address, that IP
+/// (so callers can look up a friendlier MagicDNS name without recomputing it).
+pub(crate) fn display_url_and_tailscale_ip(addr: SocketAddr) -> (String, Option<IpAddr>) {
     let ip = display_target_ip(addr);
-    match ip {
+    let url = match ip {
         IpAddr::V6(v6) => format!("http://[{v6}]:{}", addr.port()),
         IpAddr::V4(v4) => format!("http://{v4}:{}", addr.port()),
-    }
+    };
+    (url, is_tailscale_ip(ip).then_some(ip))
 }
 
 fn display_target_ip(addr: SocketAddr) -> IpAddr {
@@ -988,6 +995,14 @@ fn sanitize_tailscale_hostname(raw: &str) -> Option<String> {
         || name.starts_with(['.', '-'])
         || name.ends_with(['.', '-'])
         || name.contains("..")
+        || name == "localhost"
+        || name.ends_with(".localhost")
+        || !name.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+        })
         || !name
             .bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'.' || b == b'-')
@@ -1029,7 +1044,7 @@ fn reverse_lookup_hostname(ip: IpAddr) -> Option<String> {
                     (&raw const sa).cast::<libc::sockaddr>(),
                     std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
                     host.as_mut_ptr(),
-                    host.len() as libc::socklen_t,
+                    host.len() as _,
                     std::ptr::null_mut(),
                     0,
                     libc::NI_NAMEREQD,
@@ -1060,7 +1075,7 @@ fn reverse_lookup_hostname(ip: IpAddr) -> Option<String> {
                     (&raw const sa).cast::<libc::sockaddr>(),
                     std::mem::size_of::<libc::sockaddr_in6>() as libc::socklen_t,
                     host.as_mut_ptr(),
-                    host.len() as libc::socklen_t,
+                    host.len() as _,
                     std::ptr::null_mut(),
                     0,
                     libc::NI_NAMEREQD,
@@ -1081,15 +1096,54 @@ fn reverse_lookup_hostname(_ip: IpAddr) -> Option<String> {
     None
 }
 
-/// A friendlier URL using the Tailscale MagicDNS hostname, when this machine is
-/// reachable on a Tailscale address. Does reverse DNS, so call it off the UI thread.
-/// Returns `None` (with no DNS traffic) for loopback and ordinary LAN addresses.
-pub(crate) fn resolve_display_url(addr: SocketAddr) -> Option<String> {
-    let ip = display_target_ip(addr);
+/// A friendlier URL using the Tailscale MagicDNS hostname for `ip`. Does reverse
+/// DNS, so call it off the UI thread. Returns `None` (with no DNS traffic) unless
+/// `ip` is a Tailscale address.
+pub(crate) fn resolve_tailscale_url(ip: IpAddr, port: u16) -> Option<String> {
     if !is_tailscale_ip(ip) {
         return None;
     }
-    reverse_lookup_hostname(ip).map(|host| format!("http://{host}:{}", addr.port()))
+    reverse_lookup_hostname(ip).map(|host| format!("http://{host}:{port}"))
+}
+
+#[cfg(test)]
+fn resolve_display_url(addr: SocketAddr) -> Option<String> {
+    resolve_tailscale_url(display_target_ip(addr), addr.port())
+}
+
+/// Looks up the Tailscale hostname on a detached thread so a slow resolver can
+/// never occupy Tokio's small blocking pool or delay runtime shutdown. At most
+/// two lookups run at once; extra requests are dropped (the raw IP URL still works).
+pub(crate) fn spawn_tailscale_url_lookup(
+    ip: IpAddr,
+    port: u16,
+    on_done: impl FnOnce(String) + Send + 'static,
+) {
+    use std::sync::atomic::AtomicUsize;
+
+    static IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
+    struct Slot;
+    impl Drop for Slot {
+        fn drop(&mut self) {
+            IN_FLIGHT.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    if IN_FLIGHT.fetch_add(1, Ordering::SeqCst) >= 2 {
+        IN_FLIGHT.fetch_sub(1, Ordering::SeqCst);
+        return;
+    }
+    let spawned = std::thread::Builder::new()
+        .name("burnrate-web-rdns".to_string())
+        .spawn(move || {
+            let _slot = Slot;
+            if let Some(url) = resolve_tailscale_url(ip, port) {
+                on_done(url);
+            }
+        });
+    if spawned.is_err() {
+        IN_FLIGHT.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 fn preferred_local_ip() -> Option<IpAddr> {
@@ -1185,21 +1239,18 @@ pub(crate) fn run_cli(args: &[String]) -> i32 {
             return 1;
         }
     };
-    let shown = runtime
-        .block_on(async {
-            tokio::time::timeout(
-                Duration::from_millis(1500),
-                tokio::task::spawn_blocking({
-                    let addr = handle.addr();
-                    move || resolve_display_url(addr)
-                }),
-            )
-            .await
-        })
-        .ok()
-        .and_then(|joined| joined.ok())
-        .flatten()
-        .unwrap_or_else(|| display_url(handle.addr()));
+    let (fallback_url, tailscale_ip) = display_url_and_tailscale_ip(handle.addr());
+    let shown = match tailscale_ip {
+        Some(ip) => {
+            let (tx, rx) = std::sync::mpsc::channel();
+            spawn_tailscale_url_lookup(ip, handle.addr().port(), move |url| {
+                let _ = tx.send(url);
+            });
+            rx.recv_timeout(Duration::from_millis(1500))
+                .unwrap_or(fallback_url)
+        }
+        None => fallback_url,
+    };
     println!("Burnrate web view listening on {shown}");
     if ip.is_unspecified() {
         println!("Reachable on every network interface (for example your Tailscale address).");

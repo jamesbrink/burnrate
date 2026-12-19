@@ -835,6 +835,8 @@ mod tests {
         assert!(md.starts_with("---\nname: burnrate\n"));
         assert!(md.contains("description:"));
         assert!(md.contains(MANAGED_MARKER));
+        assert!(md.contains("--web-server"));
+        assert!(md.contains("burnrate serve"));
         assert_eq!(
             extract_frontmatter_version(&md).as_deref(),
             Some(env!("CARGO_PKG_VERSION"))

@@ -460,6 +460,9 @@ pub(crate) fn install_macos_reopen_handler(on_reopen: impl Fn() + Send + Sync + 
                 return;
             }
             let handler = ptr as *mut AnyObject;
+            if handler.is_null() {
+                return;
+            }
             let _: () = msg_send![
                 manager,
                 setEventHandler: handler,
@@ -472,7 +475,6 @@ pub(crate) fn install_macos_reopen_handler(on_reopen: impl Fn() + Send + Sync + 
 }
 
 #[cfg(not(target_os = "macos"))]
-#[allow(dead_code)]
 pub(crate) fn install_macos_reopen_handler(_on_reopen: impl Fn() + Send + Sync + 'static) {}
 
 #[cfg(target_os = "macos")]

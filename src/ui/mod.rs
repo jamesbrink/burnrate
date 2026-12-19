@@ -762,27 +762,17 @@ impl BurnrateApp {
                 let resolve_addr = handle.addr();
                 self.web_server = Some(handle);
                 // Swap the raw IP for the Tailscale hostname once reverse DNS answers.
-                let tx = self.event_tx.clone();
-                let wake = Arc::clone(&self.wake_ui);
-                self.runtime.spawn(async move {
-                    let resolved = tokio::time::timeout(
-                        Duration::from_millis(3000),
-                        tokio::task::spawn_blocking(move || {
-                            crate::web::resolve_display_url(resolve_addr)
-                        }),
-                    )
-                    .await
-                    .ok()
-                    .and_then(|joined| joined.ok())
-                    .flatten();
-                    if let Some(url) = resolved {
+                if let Some(ip) = crate::web::display_url_and_tailscale_ip(resolve_addr).1 {
+                    let tx = self.event_tx.clone();
+                    let wake = Arc::clone(&self.wake_ui);
+                    crate::web::spawn_tailscale_url_lookup(ip, resolve_addr.port(), move |url| {
                         let _ = tx.send(BackendEvent::WebDisplayUrlResolved {
                             addr: resolve_addr,
                             url,
                         });
                         wake();
-                    }
-                });
+                    });
+                }
             }
             Err(err) => {
                 self.web_server_target = None;
@@ -1303,6 +1293,11 @@ impl BurnrateApp {
                     self.close_hud(ctx);
                     if !self.main_visible {
                         self.show_main_window(ctx, None);
+                    } else if self.account_editor.is_some() || self.login_ui.is_some() {
+                        // A dialog is open: activate the app without pulling the
+                        // dashboard in front of it.
+                        tray::activate_app();
+                        ctx.request_repaint();
                     } else {
                         // Already open (minimized or behind other windows): just
                         // bring it forward and keep the current tab and state.
@@ -1631,7 +1626,11 @@ impl BurnrateApp {
                         Some(result.map(|()| "Test notification delivered.".to_string()));
                 }
                 BackendEvent::WebDisplayUrlResolved { addr, url } => {
-                    if self.web_server_ui.listening_addr == Some(addr) {
+                    if self.web_server_ui.listening_addr == Some(addr)
+                        && self.web_server_ui.display_url.as_deref() != Some(url.as_str())
+                    {
+                        self.web_server_ui.copied_url = false;
+                        self.web_url_copied_at = None;
                         self.web_server_ui.display_url = Some(url);
                     }
                 }

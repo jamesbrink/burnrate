@@ -573,7 +573,9 @@ fn web_server(
         let url_rect = area(x, y, (right - 66. - 8. - 72. - 12. - x).max(40.), 30.);
         let clip = ui.painter().with_clip_rect(url_rect);
         label(&clip, x, y + 12., url, 13.5, c.mint);
-        if click(ui, url_rect, "web-url")
+        let url_resp = click(ui, url_rect, "web-url");
+        url_resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, "Copy web address"));
+        if url_resp
             .on_hover_text(format!("{url}\nClick to copy"))
             .clicked()
         {

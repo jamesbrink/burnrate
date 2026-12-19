@@ -1,6 +1,6 @@
 ---
 name: burnrate
-description: Inspect and manage live AI coding harness quotas, reset windows, API credit balances, AWS Cost Explorer spend, budgets, alerts, and local usage insights via the Burnrate CLI. Use when asked about remaining Claude Code/Codex/Antigravity/Copilot quotas, API or cloud spend, budget alerts, or Burnrate accounts and settings.
+description: Inspect and manage live AI coding harness quotas, reset windows, API credit balances, AWS Cost Explorer spend, budgets, alerts, and local usage insights, and the optional mobile web view via the Burnrate CLI. Use when asked about remaining Claude Code/Codex/Antigravity/Copilot quotas, API or cloud spend, budget alerts, or Burnrate accounts and settings.
 license: MIT
 compatibility: Requires the burnrate CLI on PATH (or /Applications/Burnrate.app/Contents/MacOS/burnrate on macOS).
 metadata:
@@ -40,6 +40,21 @@ burnrate update check --json            # Check for a newer signed Burnrate rele
 burnrate update install --json          # Download, verify SHA-256 + signature, swap, and relaunch
 # After updating, refresh the installed SKILL.md to the new version:
 burnrate skill install --json
+```
+
+### Mobile Web View (Embedded or Standalone)
+A small, phone-friendly page that shows the same quotas and spend. It is **off by default** and has **no login**.
+```bash
+# Embedded in the running desktop app (live-synced over IPC; no app restart)
+burnrate settings set --web-server on --web-bind 127.0.0.1 --web-port 8765 --json   # this device only
+burnrate settings set --web-server on --web-bind 0.0.0.0 --web-port 8765 --json     # all interfaces, e.g. Tailscale
+burnrate settings set --web-server on --web-allow-refresh off --json                # read-only (no Refresh button)
+burnrate settings set --web-server off --json                                       # stop the embedded server
+burnrate settings get --json                                                        # shows webServerEnabled, webServerBind, webServerPort
+
+# Standalone, without the desktop app (Ctrl+C or kill the process to stop it)
+burnrate serve --bind 127.0.0.1 --port 8765
+burnrate serve --bind 0.0.0.0 --port 8765 --no-refresh
 ```
 
 ### Refresh Usage
@@ -116,3 +131,4 @@ Common `--bucket-rule` keys (shorthands `5h`/`7d` also accepted): `claude-code`:
 2. **Secret Hygiene:** Never pass raw API keys or OAuth tokens on the command line. Use `--secret-env VAR_NAME` (or `--secret-stdin` in a secure shell pipe). Interactive OAuth logins (`claude-code`, `codex`, `antigravity`) should be completed by the user in Burnrate's UI.
 3. **Destructive Actions:** Confirm with the user before running `burnrate accounts remove <id>`.
 4. **Deep Transcript Search:** For searching past coding-agent transcripts, PR links, or session logs, prefer the `scriber` CLI/skill directly; use Burnrate for live quotas, balances, budgets, and alerts.
+5. **Mobile Web View:** It has no login. Default to `--web-bind 127.0.0.1`, and confirm with the user before binding `0.0.0.0` (for example on Tailscale). Stop the server (`--web-server off`, or end the `burnrate serve` process) when the user is done. The MCP server cannot enable or reconfigure it; use the CLI.
