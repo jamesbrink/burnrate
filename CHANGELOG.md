@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.13](https://github.com/jamesbrink/burnrate/compare/v0.2.12...v0.2.13) - 2026-12-19
+
+### Added
+
+- *(web)* add optional embedded mobile web view and burnrate serve ([#91](https://github.com/jamesbrink/burnrate/pull/91))
+
 ## [0.2.12](https://github.com/jamesbrink/burnrate/compare/v0.2.11...v0.2.12) - 2026-12-19
 
 ### Fixed
