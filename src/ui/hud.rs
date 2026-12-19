@@ -38,6 +38,8 @@ pub(crate) enum HudAction {
     OpenAccounts,
     OpenSettings,
     OpenUpdates,
+    /// Switch the menu-bar popover between its compact and full layouts.
+    SetCompact(bool),
 }
 
 /// Computes the ideal HUD viewport height so all accounts fit tightly with zero
@@ -156,7 +158,7 @@ pub(crate) fn render_hud_with_height(
             ui.set_width(ui.available_width());
             let content_top = ui.cursor().top();
 
-            // 1. Compact Header Row (visual left-to-right: Burnrate [status] ... [Refresh] [Dashboard] [⚙])
+            // 1. Compact Header Row (visual left-to-right: Burnrate [status] ... [Full] [Refresh] [Dashboard] [⚙])
             let (left_action, right_action) = Sides::new().shrink_left().show(
                 ui,
                 |ui| {
@@ -206,7 +208,7 @@ pub(crate) fn render_hud_with_height(
                 },
                 |ui| {
                     // Sides lays out the right slot right-to-left, so add rightmost button first
-                    // to render visually left-to-right as: [Refresh] [Dashboard] [⚙].
+                    // to render visually left-to-right as: [Full] [Refresh] [Dashboard] [⚙].
                     let mut right = None;
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 4.0;
@@ -233,6 +235,12 @@ pub(crate) fn render_hud_with_height(
                             .clicked()
                         {
                             right = Some(HudAction::RefreshAllFree);
+                        }
+                        if compact_header_btn(ui, palette, "Full", true)
+                            .on_hover_text("Switch to the full menu bar dropdown")
+                            .clicked()
+                        {
+                            right = Some(HudAction::SetCompact(false));
                         }
                     });
                     right

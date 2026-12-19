@@ -341,6 +341,8 @@ impl BurnrateApp {
             macos_main_window_opaque: false,
         };
 
+        app.workspace.set_compact(app.settings.compact_hud);
+
         // Kick off initial scheduled refresh (respects AWS Daily cache & cap!) + detached insights + optional update check.
         app.trigger_dashboard_refresh(FetchMode::Scheduled);
         if app.settings.local_insights {
@@ -664,6 +666,15 @@ impl BurnrateApp {
         }
     }
 
+    /// Adopt the persisted popover layout; resize the open HUD when it changed.
+    fn sync_compact_hud(&mut self) {
+        if self.workspace.compact() != self.settings.compact_hud {
+            self.workspace.set_compact(self.settings.compact_hud);
+            self.hud_measured_height = None;
+            self.hud_expanded_id = None;
+        }
+    }
+
     fn handle_save_settings(&mut self, next: AppSettings) {
         match self.state.save_settings(next) {
             Ok(saved) => {
@@ -675,6 +686,7 @@ impl BurnrateApp {
                 let auto_install_turned_on =
                     !self.settings.auto_install_updates && saved.auto_install_updates;
                 self.settings = saved;
+                self.sync_compact_hud();
                 self.aws_api_usage = self.state.aws_api_usage();
                 if let Some(ref tray) = self.tray_handle {
                     let summary = tray::summarize_with_display(
@@ -1223,6 +1235,7 @@ impl BurnrateApp {
                     self.accounts = dashboard.accounts;
                     self.snapshots = dashboard.snapshots;
                     self.settings = dashboard.settings;
+                    self.sync_compact_hud();
                     self.aws_api_usage = dashboard.aws_api_usage;
                     self.open_at_login = crate::autostart::is_enabled();
 
@@ -1732,6 +1745,22 @@ impl BurnrateApp {
                     self.selected_account_id = None;
                     self.settings_section = settings_view::Section::Updates;
                     self.show_main_window(ctx, Some(NavTab::Settings));
+                }
+                HudAction::SetCompact(compact) => {
+                    self.workspace.set_compact(compact);
+                    self.hud_measured_height = None;
+                    self.hud_expanded_id = None;
+                    // Persist only this field: switching layouts must not trigger
+                    // a provider refresh or clobber concurrent settings edits.
+                    match self.state.set_compact_hud(compact) {
+                        Ok(saved) => self.settings = saved,
+                        Err(err) => {
+                            eprintln!("Burnrate: failed to save popover layout: {err:#}");
+                            self.status_error = Some(err.to_string());
+                        }
+                    }
+                    self.sync_compact_hud();
+                    ctx.request_repaint();
                 }
             }
         }

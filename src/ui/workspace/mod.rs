@@ -286,8 +286,15 @@ impl Workspace {
     pub(super) fn compact(&self) -> bool {
         self.dropdown.compact
     }
+    pub(super) fn set_compact(&mut self, compact: bool) {
+        self.dropdown.compact = compact;
+    }
+    /// Clears transient dropdown state (filter, expanded row) but keeps the
+    /// user's compact/full layout choice.
     pub(super) fn reset_dropdown(&mut self) {
+        let compact = self.dropdown.compact;
         self.dropdown = Default::default();
+        self.dropdown.compact = compact;
     }
     pub(super) fn dropdown(
         &mut self,
@@ -486,5 +493,20 @@ mod history_tests {
         assert!(workspace.pending.is_none() && workspace.history_dirty);
         workspace.poll_history(&ctx, true, true);
         assert!(workspace.pending.is_some() && !workspace.history_dirty);
+    }
+
+    #[test]
+    fn reset_dropdown_keeps_compact_choice_but_clears_transient_state() {
+        let mut workspace = Workspace::default();
+        workspace.set_compact(true);
+        workspace.dropdown.filter = 2;
+        workspace.dropdown.expanded = Some("account".into());
+        workspace.reset_dropdown();
+        assert!(workspace.compact());
+        assert_eq!(workspace.dropdown.filter, 0);
+        assert!(workspace.dropdown.expanded.is_none());
+        workspace.set_compact(false);
+        workspace.reset_dropdown();
+        assert!(!workspace.compact());
     }
 }

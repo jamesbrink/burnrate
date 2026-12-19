@@ -2,8 +2,8 @@ use super::*;
 use accounts::{meter, reading, scroll, tint, until};
 #[derive(Default)]
 pub(super) struct Dropdown {
-    filter: usize,
-    expanded: Option<String>,
+    pub(super) filter: usize,
+    pub(super) expanded: Option<String>,
     pub compact: bool,
 }
 impl Dropdown {
@@ -24,32 +24,30 @@ impl Dropdown {
         logo(ui, pos2(x + 13., 29.), 34.);
         bold(&p, x + 38., 29., "Burnrate", 19., palette().text);
 
-        if update && manage::button(ui, area(r.right() - 304., 13., 76., 32.), "Update", true) {
+        if update && manage::button(ui, area(r.right() - 280., 14., 62., 30.), "Update", true) {
             return Some(HudAction::OpenUpdates);
         }
-        if manage::button(ui, area(r.right() - 221., 13., 86., 32.), "Compact", false) {
-            self.compact = true;
-            ui.ctx().request_repaint();
+        if manage::button(ui, area(r.right() - 212., 14., 68., 30.), "Compact", false) {
+            return Some(HudAction::SetCompact(true));
         }
-        for (offset, kind, page, name) in [(128., 7, 3, "Manage accounts"), (89., 8, 4, "Settings")]
-        {
-            let r = area(r.right() - offset, 13., 32., 32.);
-            let resp = click(ui, r, name);
+        for (offset, kind, name, act) in [
+            (138., 0, "Open dashboard", HudAction::OpenDashboard),
+            (106., 7, "Manage accounts", HudAction::OpenAccounts),
+            (74., 8, "Settings", HudAction::OpenSettings),
+        ] {
+            let r = area(r.right() - offset, 14., 30., 30.);
+            let resp = click(ui, r, ("dropdown-header", name));
             resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, name));
             if resp.hovered() {
                 p.rect_filled(r, 8, palette().hover);
             }
             glyph(&p, r.center(), kind, palette().soft);
             if resp.clicked() {
-                return Some(if page == 3 {
-                    HudAction::OpenAccounts
-                } else {
-                    HudAction::OpenSettings
-                });
+                return Some(act);
             }
             resp.on_hover_text(name);
         }
-        let reload = area(r.right() - 50., 13., 32., 32.);
+        let reload = area(r.right() - 42., 14., 30., 30.);
         let resp =
             click(ui, reload, "reload-dropdown").on_hover_text("Refresh usage except billable AWS");
         if resp.hovered() {

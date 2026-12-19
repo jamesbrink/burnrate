@@ -1068,6 +1068,10 @@ fn hud_collapsed_and_expanded_have_no_overlaps_or_overflow() {
                 .x
         };
         assert!(
+            x_of("Full") < x_of("Refresh"),
+            "[{tag}] compact HUD must offer a Full layout switch left of Refresh"
+        );
+        assert!(
             x_of("Refresh") < x_of("Dashboard") && x_of("Dashboard") < x_of("⚙"),
             "[{tag}] header buttons must read left-to-right: Refresh ({:.1}) < Dashboard ({:.1}) < ⚙ ({:.1})",
             x_of("Refresh"),
@@ -2156,5 +2160,71 @@ fn settings_agent_integration_card_renders_cleanly_across_themes_and_widths() {
             scrolled_txt.contains("Updates") && scrolled_txt.contains("Check for Updates"),
             "expected Updates to fit a 720px viewport, got:\n{scrolled_txt}"
         );
+    }
+}
+
+fn sample_update_info() -> crate::models::UpdateInfo {
+    crate::models::UpdateInfo {
+        version: "0.3.0".to_string(),
+        release_id: "v0.3.0".to_string(),
+        current_version: "0.2.2".to_string(),
+        body: None,
+        date: None,
+        release_url: "https://github.com/jamesbrink/burnrate/releases/tag/v0.3.0".to_string(),
+        download_url: None,
+        asset_name: None,
+        asset_size: None,
+        sha256: None,
+        sha256_url: None,
+    }
+}
+
+#[test]
+fn compact_hud_header_with_update_has_no_overlaps() {
+    let (accounts, snapshots) = sample_accounts_and_snapshots();
+    let local_usage = sample_local_usage();
+    let fetching = HashSet::new();
+    let update = sample_update_info();
+    for dark in [true, false] {
+        let mut expanded: Option<String> = None;
+        let out = render_settled_raw(hud::HUD_WIDTH, 460.0, dark, |ui, palette| {
+            let _ = hud::render_hud(
+                ui,
+                palette,
+                None,
+                &accounts,
+                &snapshots,
+                Some(&local_usage),
+                Some(&update),
+                false,
+                &fetching,
+                &mut expanded,
+            );
+        });
+        let tag = format!("compact-hud-update-dark={dark}");
+        assert_no_overlapping_text(&out, &tag);
+        assert_no_horizontal_overflow(&out, hud::HUD_WIDTH, &tag);
+    }
+}
+
+#[test]
+fn full_dropdown_header_exposes_dashboard_icon_without_overlaps() {
+    let (accounts, snapshots) = sample_accounts_and_snapshots();
+    for dark in [true, false] {
+        for update in [false, true] {
+            let mut workspace = super::workspace::Workspace::default();
+            workspace.update_available = update;
+            workspace.set_theme(dark);
+            let out = render_settled_raw(hud::HUD_WIDTH, 703.0, dark, |ui, _| {
+                let _ = workspace.dropdown(ui, &accounts, &snapshots);
+            });
+            let tag = format!("full-dropdown-dark={dark}-update={update}");
+            assert_no_overlapping_text(&out, &tag);
+            assert_no_horizontal_overflow(&out, hud::HUD_WIDTH, &tag);
+            let text = all_visible_text_joined(&out);
+            assert!(text.contains("Compact"), "[{tag}] missing Compact button");
+            assert!(text.contains("Open dashboard"), "[{tag}] missing footer");
+            assert_eq!(text.contains("Update"), update, "[{tag}] Update button");
+        }
     }
 }
