@@ -31,7 +31,7 @@ pub struct Item {
 }
 
 pub fn load(f: &ResolvedFilter) -> anyhow::Result<Catalog> {
-    // Scriber 0.18's scriber_dir() can migrate legacy state or create a
+    // Scriber 0.19's scriber_dir() can migrate legacy state or create a
     // directory. Follow its search order without changing the filesystem.
     let dir = ["SCRIBER_DIR", "CLAUDEX_DIR"]
         .into_iter()
@@ -54,7 +54,7 @@ pub fn load(f: &ResolvedFilter) -> anyhow::Result<Catalog> {
     aggregate(&db, f, Local::now().date_naive())
 }
 
-// Keep Codex copy ranking ahead of the date filter, as in Scriber 0.18's
+// Keep Codex copy ranking ahead of the date filter, as in Scriber 0.19's
 // query_model_usage. A losing copy or tokenless session can count towards
 // project activity but contributes no usage or model. DENSE_RANK gives us
 // ordered, query-local identities without passing transcript paths or session

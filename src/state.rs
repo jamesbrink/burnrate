@@ -698,7 +698,7 @@ impl AppState {
         }
     }
 
-    /// Collect scriber 0.18 local usage across ALL 21 local harnesses (not just
+    /// Collect scriber 0.19 local usage across ALL 21 local harnesses (not just
     /// manually-added accounts, so Insights shows every installed coding agent!).
     pub(crate) async fn local_usage(&self) -> LocalUsageReport {
         if !self.settings().local_insights {

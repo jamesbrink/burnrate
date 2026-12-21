@@ -4336,9 +4336,9 @@ checksum = "94143f37725109f92c262ed2cf5e59bce7498c01bcc1502d7b9afe439a4e9f49"
 
 [[package]]
 name = "scriber"
-version = "0.18.3"
+version = "0.19.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7fdcd9f5c2e32fc1deba671fc776613bfe240afc918e764d3396395e4cf3043a"
+checksum = "6ea808b99ed49c7a3da9ea11fb00f1b1bb2797872f493b69846c32bf116b08d3"
 dependencies = [
  "anyhow",
  "chrono",
