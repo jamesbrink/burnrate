@@ -1,4 +1,4 @@
-//! Daily totals by local session start. Scriber 0.18's timeline groups by last
+//! Daily totals by local session start. Scriber 0.19's timeline groups by last
 //! activity in UTC, whereas project, model and session queries filter by start.
 //! Use a read-only aggregate to keep the chart and those queries on one basis.
 use super::*;
@@ -141,7 +141,7 @@ fn provider_id(id: &str) -> &str {
     }
 }
 
-// Match Scriber 0.18's ranked_usage_sessions logic. Rank Codex rollout copies
+// Match Scriber 0.19's ranked_usage_sessions logic. Rank Codex rollout copies
 // before filtering by day. Forks have their own source keys and remain billable.
 // Only date, provider, count and sum leave SQLite.
 const DAILY: &str = r#"
