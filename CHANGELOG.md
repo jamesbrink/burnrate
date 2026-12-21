@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.14](https://github.com/jamesbrink/burnrate/compare/v0.2.13...v0.2.14) - 2026-12-21
+
+### Added
+
+- *(insights)* update scriber to 0.19.0 for Claude Opus 5.6 and Sonnet 5.6 pricing ([#93](https://github.com/jamesbrink/burnrate/pull/93))
+
 ## [0.2.13](https://github.com/jamesbrink/burnrate/compare/v0.2.12...v0.2.13) - 2026-12-19
 
 ### Added
