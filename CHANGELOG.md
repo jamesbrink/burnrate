@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.15](https://github.com/jamesbrink/burnrate/compare/v0.2.14...v0.2.15) - 2026-12-22
+
+### Fixed
+
+- *(web)* prevent mobile refresh timeouts and scriber lock stalls ([#95](https://github.com/jamesbrink/burnrate/pull/95))
+
 ## [0.2.14](https://github.com/jamesbrink/burnrate/compare/v0.2.13...v0.2.14) - 2026-12-21
 
 ### Added
