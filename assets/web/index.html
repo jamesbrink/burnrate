@@ -412,8 +412,10 @@ function toast(msg){const t=$("#toast");t.textContent=msg;t.classList.add("show"
 $("#refreshBtn").onclick=async()=>{
   if(S.busy)return;S.busy=true;$("#refreshBtn").classList.add("spin");
   try{
-    const r=await timed("/api/refresh",{method:"POST",headers:{"X-Burnrate-Action":"1"}},25000);
+    const r=await timed("/api/refresh",{method:"POST",headers:{"X-Burnrate-Action":"1"}},35000);
     if(r.status===429)toast("Refreshed a moment ago");
+    else if(r.status===504)toast("Refresh timed out, try again");
+    else if(r.status===403)toast("Refresh is turned off");
     else if(!r.ok)toast("Refresh failed");
     else{toast("Refreshed free providers");await loadStatus()}
   }catch{toast("Can't reach Burnrate")}

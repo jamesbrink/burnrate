@@ -68,6 +68,8 @@ const DEFAULT_PORT: u16 = 8765;
 const STATUS_TTL: Duration = Duration::from_secs(5);
 const INSIGHTS_TTL: Duration = Duration::from_secs(60);
 const REFRESH_COOLDOWN: Duration = Duration::from_secs(15);
+/// A refresh polls every free provider, so it gets longer than an ordinary route.
+const REFRESH_TIMEOUT: Duration = Duration::from_secs(30);
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
 const ROUTE_TIMEOUT: Duration = Duration::from_secs(20);
 const MAX_HEADER_BYTES: usize = 8192;
@@ -518,7 +520,12 @@ async fn handle_connection(shared: Arc<Shared>, mut stream: TcpStream) {
         Err(_) => return,
     };
     let response = if host_allowed(request.host.as_deref().unwrap_or(""), shared.loopback_only) {
-        match tokio::time::timeout(ROUTE_TIMEOUT, route(&shared, request)).await {
+        let timeout = if request.method == "POST" && request.path == "/api/refresh" {
+            REFRESH_TIMEOUT
+        } else {
+            ROUTE_TIMEOUT
+        };
+        match tokio::time::timeout(timeout, route(&shared, request)).await {
             Ok(response) => response,
             Err(_) => Response::error(504, "Burnrate took too long to answer"),
         }
@@ -594,6 +601,12 @@ async fn route(shared: &Arc<Shared>, request: Request) -> Response {
     }
 }
 
+/// How much of the refresh cooldown is left, if any.
+fn cooldown_remaining(last: Option<Instant>, now: Instant) -> Option<Duration> {
+    let elapsed = now.saturating_duration_since(last?);
+    (elapsed < REFRESH_COOLDOWN).then(|| REFRESH_COOLDOWN - elapsed)
+}
+
 async fn refresh(shared: &Arc<Shared>, request: &Request) -> Response {
     if !shared.allow_refresh.load(Ordering::Relaxed) {
         return Response::error(403, "refresh is disabled");
@@ -601,28 +614,15 @@ async fn refresh(shared: &Arc<Shared>, request: &Request) -> Response {
     if !request.action_header || !same_origin(request) {
         return Response::error(403, "request not allowed");
     }
-    {
-        let mut last = shared.last_refresh.lock().await;
-        if let Some(at) = *last {
-            let elapsed = at.elapsed();
-            if elapsed < REFRESH_COOLDOWN {
-                let mut response = Response::error(429, "refreshed recently");
-                response.retry_after = Some(
-                    REFRESH_COOLDOWN
-                        .saturating_sub(elapsed)
-                        .as_secs_f64()
-                        .ceil()
-                        .max(1.0) as u64,
-                );
-                return response;
-            }
-        }
-        *last = Some(Instant::now());
-    }
     if shared.refresh_busy.swap(true, Ordering::AcqRel) {
         return Response::error(429, "a refresh is already running");
     }
     let _busy = RefreshBusyGuard(Arc::clone(shared));
+    if let Some(left) = cooldown_remaining(*shared.last_refresh.lock().await, Instant::now()) {
+        let mut response = Response::error(429, "refreshed recently");
+        response.retry_after = Some(left.as_secs_f64().ceil().max(1.0) as u64);
+        return response;
+    }
     // Free providers only: billable AWS Cost Explorer is never force-polled here.
     let result = fetch(
         &shared.source,
@@ -632,11 +632,12 @@ async fn refresh(shared: &Arc<Shared>, request: &Request) -> Response {
         }),
     )
     .await;
-    // Retire any cached status, including one a concurrent request is still building.
-    shared.allow_gen.fetch_add(1, Ordering::AcqRel);
-    *shared.last_refresh.lock().await = Some(Instant::now());
     match result {
         Ok(value) => {
+            // Retire any cached status, including one a concurrent request is still building.
+            shared.allow_gen.fetch_add(1, Ordering::AcqRel);
+            // Only a refresh that worked starts the cooldown, so a failed one can be retried at once.
+            *shared.last_refresh.lock().await = Some(Instant::now());
             let refreshed = value
                 .get("snapshots")
                 .and_then(Value::as_array)
@@ -652,6 +653,7 @@ async fn refresh(shared: &Arc<Shared>, request: &Request) -> Response {
         }
         Err(err) => {
             eprintln!("Burnrate web: refresh failed: {err:#}");
+            shared.allow_gen.fetch_add(1, Ordering::AcqRel);
             Response::error(502, "refresh failed")
         }
     }
@@ -1406,8 +1408,19 @@ mod tests {
         (status, head, raw[split + 4..].to_vec())
     }
 
+    /// The insights route runs a real scriber sync, so keep it away from the
+    /// developer's own `~/.scriber` index (and any sync already holding its lock).
     #[test]
     fn serves_routes_over_loopback() {
+        let scriber = tempfile::tempdir().unwrap();
+        crate::insights::test_support::with_scriber_env(
+            Some(scriber.path()),
+            Some(scriber.path()),
+            serves_routes_over_loopback_body,
+        );
+    }
+
+    fn serves_routes_over_loopback_body() {
         let dir = tempfile::tempdir().unwrap();
         let store = ConfigStore::open_at(
             dir.path().join("burnrate.sqlite"),
@@ -1546,6 +1559,24 @@ mod tests {
             http(again.addr(), "GET /api/health HTTP/1.1\r\n\r\n").0,
             200
         );
+    }
+
+    #[test]
+    fn cooldown_only_applies_after_a_completed_refresh() {
+        let now = Instant::now();
+        assert_eq!(cooldown_remaining(None, now), None);
+        assert_eq!(cooldown_remaining(Some(now), now), Some(REFRESH_COOLDOWN));
+        assert!(cooldown_remaining(Some(now), now + Duration::from_secs(5)).is_some());
+        assert_eq!(cooldown_remaining(Some(now), now + REFRESH_COOLDOWN), None);
+        assert_eq!(
+            cooldown_remaining(Some(now + Duration::from_secs(1)), now),
+            Some(REFRESH_COOLDOWN)
+        );
+    }
+
+    #[test]
+    fn refresh_gets_longer_than_ordinary_routes() {
+        assert!(REFRESH_TIMEOUT > ROUTE_TIMEOUT);
     }
 
     #[test]

@@ -35,6 +35,32 @@ use crate::{
     tray,
 };
 
+/// Aborts the wrapped task when dropped without being awaited, so a cancelled
+/// refresh (an HTTP or IPC timeout, or shutdown) never leaves provider fetches
+/// and their child processes running in the background.
+struct AbortOnDrop<T>(Option<tokio::task::JoinHandle<T>>);
+
+impl<T> AbortOnDrop<T> {
+    fn new(handle: tokio::task::JoinHandle<T>) -> Self {
+        Self(Some(handle))
+    }
+
+    async fn join(mut self) -> std::result::Result<T, tokio::task::JoinError> {
+        match self.0.take() {
+            Some(handle) => handle.await,
+            None => unreachable!("AbortOnDrop is only joined once"),
+        }
+    }
+}
+
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        if let Some(handle) = &self.0 {
+            handle.abort();
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(crate) enum BackendEvent {
     DashboardUpdated(DashboardState),
@@ -582,17 +608,17 @@ impl AppState {
             let store = self.config_store.clone();
             let settings = settings.clone();
             let task_account = account.clone();
-            let handle = tokio::spawn(async move {
+            let handle = AbortOnDrop::new(tokio::spawn(async move {
                 provider_client
                     .refresh_account(&task_account, &settings, &store, mode)
                     .await
-            });
+            }));
             tasks.push((index, account, handle));
         }
 
         let mut snapshots = Vec::with_capacity(tasks.len());
         for (index, account, handle) in tasks {
-            match handle.await {
+            match handle.join().await {
                 Ok(snapshot) => snapshots.push((index, snapshot)),
                 Err(error) => snapshots.push((
                     index,
@@ -1120,6 +1146,21 @@ mod tests {
 
     use super::*;
     use crate::models::{SnapshotStatus, UsageBucketSnapshot};
+
+    #[tokio::test]
+    async fn dropping_the_guard_aborts_the_task_but_joining_does_not() {
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let task = AbortOnDrop::new(tokio::spawn(async move {
+            let _tx = tx;
+            std::future::pending::<()>().await;
+        }));
+        drop(task);
+        // The sender lived inside the aborted task, so the receiver sees it close.
+        assert!(rx.await.is_err());
+
+        let done = AbortOnDrop::new(tokio::spawn(async { 7 }));
+        assert_eq!(done.join().await.unwrap(), 7);
+    }
 
     fn test_state() -> (tempfile::TempDir, Arc<AppState>) {
         let dir = tempdir().unwrap();
