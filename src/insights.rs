@@ -40,7 +40,10 @@ pub(crate) const WORKER_COMMAND: &str = "__internal-insights-worker";
 /// Set on the worker so it can never spawn another worker.
 const IN_PROCESS_ENV: &str = "BURNRATE_INSIGHTS_IN_PROCESS";
 /// A first sync of a very large history can legitimately take a while.
-const WORKER_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+const FULL_INSIGHTS_WORKER_TIMEOUT: Duration = Duration::from_secs(180);
+/// Per-card refreshes only read the already-built index, so they must stay short:
+/// the mobile web view and IPC callers wait on them.
+const PROVIDER_WORKER_TIMEOUT: Duration = Duration::from_secs(12);
 const NO_PROVIDER_MATCH: &str = "__scriber_no_provider_match__";
 
 /// Every Burnrate provider backed by local session transcripts in `scriber 0.19`.
@@ -107,7 +110,7 @@ pub(crate) async fn collect_local_usage(providers: Vec<ProviderKind>) -> LocalUs
     // allocations. Running that in a short-lived child keeps the long-lived
     // tray process small: the allocator arenas die with the child.
     if providers.as_slice() == ALL_LOCAL_INSIGHT_PROVIDERS {
-        match run_worker::<LocalUsageReport>(&[]).await {
+        match run_worker::<LocalUsageReport>(&[], FULL_INSIGHTS_WORKER_TIMEOUT).await {
             Worker::Done(report) => return report,
             Worker::Failed(message) => return unavailable(message),
             Worker::Skipped => {}
@@ -127,7 +130,7 @@ enum Worker<T> {
     Skipped,
 }
 
-async fn run_worker<T: DeserializeOwned>(args: &[&str]) -> Worker<T> {
+async fn run_worker<T: DeserializeOwned>(args: &[&str], timeout: Duration) -> Worker<T> {
     if cfg!(test) || std::env::var_os(IN_PROCESS_ENV).is_some() {
         return Worker::Skipped;
     }
@@ -153,7 +156,7 @@ async fn run_worker<T: DeserializeOwned>(args: &[&str]) -> Worker<T> {
     let Ok(child) = child else {
         return Worker::Skipped;
     };
-    match tokio::time::timeout(WORKER_TIMEOUT, child.wait_with_output()).await {
+    match tokio::time::timeout(timeout, child.wait_with_output()).await {
         Err(_) => Worker::Failed("local insights worker timed out".to_string()),
         Ok(Err(error)) => Worker::Failed(format!("local insights worker failed: {error}")),
         Ok(Ok(output)) if !output.status.success() => {
@@ -263,7 +266,12 @@ pub(crate) async fn collect_single_provider_usage(
     if scriber_kinds(provider).is_none() {
         return Ok(None);
     }
-    match run_worker::<Option<ProviderLocalUsage>>(&["--provider", provider.as_str()]).await {
+    match run_worker::<Option<ProviderLocalUsage>>(
+        &["--provider", provider.as_str()],
+        PROVIDER_WORKER_TIMEOUT,
+    )
+    .await
+    {
         Worker::Done(usage) => return Ok(usage),
         Worker::Failed(message) => return Err(anyhow::anyhow!(message)),
         Worker::Skipped => {}
@@ -274,10 +282,19 @@ pub(crate) async fn collect_single_provider_usage(
 }
 
 fn collect_single_provider_blocking(provider: ProviderKind) -> Result<Option<ProviderLocalUsage>> {
+    collect_single_provider_at(None, provider)
+}
+
+fn collect_single_provider_at(
+    state_dir: Option<PathBuf>,
+    provider: ProviderKind,
+) -> Result<Option<ProviderLocalUsage>> {
     let Some(kinds) = scriber_kinds(provider) else {
         return Ok(None);
     };
-    let queries = Queries::open(None, &kinds)?;
+    // A per-card refresh must never queue behind a long full sync that holds the
+    // index lock: read the index as it is instead.
+    let queries = Queries::open(state_dir, &kinds, true)?;
     harness_usage(
         &queries,
         Some(provider),
@@ -301,13 +318,23 @@ struct Queries {
 }
 
 impl Queries {
-    fn open(state_dir: Option<PathBuf>, scope: &[Provider]) -> Result<Self> {
+    /// With `skip_sync_if_locked`, an index that another process is already
+    /// syncing is read as-is (it is WAL-mode, so readers never block) instead of
+    /// waiting for that sync to finish.
+    fn open(
+        state_dir: Option<PathBuf>,
+        scope: &[Provider],
+        skip_sync_if_locked: bool,
+    ) -> Result<Self> {
+        let lock_busy = skip_sync_if_locked && index_lock_busy(state_dir.as_deref());
         let mut client = Scriber::with_config(ScriberConfig {
             state_dir,
             providers: scope.to_vec(),
             ..ScriberConfig::default()
         })?;
-        client.ensure_fresh()?;
+        if !lock_busy {
+            client.ensure_fresh()?;
+        }
         Ok(Self {
             client,
             scope: scope_ids(scope)?,
@@ -328,6 +355,16 @@ impl Queries {
             resolved.providers.push(NO_PROVIDER_MATCH.to_string());
         }
         Ok(resolved)
+    }
+
+    fn sessions(
+        &self,
+        filter: Filter,
+        limit: usize,
+    ) -> Result<Vec<scriber::index::IndexedSession>> {
+        self.client
+            .index()
+            .query_sessions(None, None, &self.resolve(&filter)?, limit)
     }
 
     fn cost_summary(&self, filter: Filter) -> Result<CostSummary> {
@@ -363,6 +400,32 @@ impl Queries {
             .index()
             .query_tools_aggregate(None, &self.resolve(&filter)?, limit)
     }
+}
+
+/// Is another process holding scriber's index lock (a sync in progress)?
+/// Only answers `true` for an index that already has data, so a cold start still
+/// initializes normally.
+fn index_lock_busy(state_dir: Option<&std::path::Path>) -> bool {
+    let dir = match state_dir {
+        Some(dir) => dir.to_path_buf(),
+        None => match scriber::scriber_dir() {
+            Ok(dir) => dir,
+            Err(_) => return false,
+        },
+    };
+    let has_data = std::fs::metadata(dir.join("index.db")).is_ok_and(|meta| meta.len() > 0);
+    if !has_data {
+        return false;
+    }
+    let Ok(file) = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(dir.join("index.db.lock"))
+    else {
+        return false;
+    };
+    // Dropping `file` releases the probe lock straight away when it was free.
+    matches!(file.try_lock(), Err(std::fs::TryLockError::WouldBlock))
 }
 
 /// The provider ids `Scriber::with_config` would scope its queries to.
@@ -433,7 +496,7 @@ fn try_collect(
     providers: &[ProviderKind],
 ) -> Result<LocalUsageReport> {
     let include_extra = scope.is_empty();
-    let queries = Queries::open(state_dir, &scope)?;
+    let queries = Queries::open(state_dir, &scope, false)?;
     let now = Local::now();
 
     let mut rows = Vec::new();
@@ -777,7 +840,7 @@ fn local_midnight(date: NaiveDate) -> DateTime<Utc> {
 }
 
 pub(crate) async fn copilot_premium_requests_mtd() -> Result<u64> {
-    match run_worker::<u64>(&["--copilot-premium"]).await {
+    match run_worker::<u64>(&["--copilot-premium"], PROVIDER_WORKER_TIMEOUT).await {
         Worker::Done(count) => return Ok(count),
         Worker::Failed(message) => return Err(anyhow::anyhow!(message)),
         Worker::Skipped => {}
@@ -789,18 +852,14 @@ pub(crate) async fn copilot_premium_requests_mtd() -> Result<u64> {
 }
 
 fn premium_requests_blocking(state_dir: Option<PathBuf>) -> Result<u64> {
-    let mut client = Scriber::with_config(ScriberConfig {
-        state_dir,
-        providers: vec![Provider::Copilot],
-        ..ScriberConfig::default()
-    })?;
+    let queries = Queries::open(state_dir, &[Provider::Copilot], true)?;
     let filter = Filter {
         providers: vec![Provider::Copilot],
         // Copilot premium request allowances reset on the 1st of each month at 00:00 UTC.
         since: Some(start_of_month_utc(Utc::now())),
         ..Filter::default()
     };
-    let sessions = client.sessions(None, None, filter, 100_000)?;
+    let sessions = queries.sessions(filter, 100_000)?;
     Ok(sum_premium_requests(&sessions))
 }
 
@@ -989,6 +1048,55 @@ mod tests {
         assert_eq!(out[1].count, 12);
         assert_eq!(out[2].tool, "edit");
         assert_eq!(out[2].count, 7);
+    }
+
+    #[test]
+    fn card_refreshes_read_the_index_while_another_process_holds_the_sync_lock() {
+        let state = tempdir().unwrap();
+        let copilot_home = tempdir().unwrap();
+        write_copilot_fixture(copilot_home.path(), "22222222-bbbb", Utc::now(), 5);
+
+        with_scriber_env(Some(state.path()), Some(copilot_home.path()), || {
+            // Build the index first, as a finished earlier sync would have.
+            assert_eq!(
+                premium_requests_blocking(Some(state.path().to_path_buf())).unwrap(),
+                5
+            );
+            // A long full sync now holds the index lock.
+            let lock = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(state.path().join("index.db.lock"))
+                .unwrap();
+            lock.lock().unwrap();
+            assert!(index_lock_busy(Some(state.path())));
+
+            let started = std::time::Instant::now();
+            assert_eq!(
+                premium_requests_blocking(Some(state.path().to_path_buf())).unwrap(),
+                5
+            );
+            let usage =
+                collect_single_provider_at(Some(state.path().to_path_buf()), ProviderKind::Copilot)
+                    .unwrap();
+            assert!(usage.is_some());
+            assert!(
+                started.elapsed() < Duration::from_secs(10),
+                "card refresh waited on the held index lock"
+            );
+
+            drop(lock);
+            assert!(!index_lock_busy(Some(state.path())));
+        });
+    }
+
+    #[test]
+    fn a_missing_or_empty_index_is_never_reported_busy() {
+        let state = tempdir().unwrap();
+        assert!(!index_lock_busy(Some(state.path())));
+        std::fs::write(state.path().join("index.db"), b"").unwrap();
+        std::fs::write(state.path().join("index.db.lock"), b"").unwrap();
+        assert!(!index_lock_busy(Some(state.path())));
     }
 
     #[test]
