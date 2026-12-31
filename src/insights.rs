@@ -894,17 +894,18 @@ fn index_lock_busy(state_dir: Option<&std::path::Path>) -> bool {
     matches!(file.try_lock(), Err(std::fs::TryLockError::WouldBlock))
 }
 
-/// The provider ids `Scriber::with_config` would scope its queries to.
+/// The provider ids to restrict queries to.
+///
+/// When `kinds` is empty (full multi-host reports), return an empty scope so
+/// indexed sessions from synced remote hosts are still returned even when that
+/// harness is not installed locally on disk.
 fn scope_ids(kinds: &[Provider]) -> Result<Vec<String>> {
-    let sources = scriber::config::source_config()?;
-    let mut providers = if kinds.is_empty() {
-        scriber::providers::configured(&sources)?
-    } else {
-        scriber::providers::all_configured(&sources)?
-    };
-    if !kinds.is_empty() {
-        providers.retain(|provider| kinds.iter().any(|kind| kind.id() == provider.id()));
+    if kinds.is_empty() {
+        return Ok(Vec::new());
     }
+    let sources = scriber::config::source_config()?;
+    let mut providers = scriber::providers::all_configured(&sources)?;
+    providers.retain(|provider| kinds.iter().any(|kind| kind.id() == provider.id()));
     let mut ids: Vec<String> = providers
         .iter()
         .map(|provider| provider.id().to_string())
