@@ -1779,6 +1779,10 @@ fn render_account_notifications_editor(
             ui.add_enabled_ui(state.notifications.enabled, |ui| {
                 ui.spacing_mut().item_spacing.y = 6.0;
                 ui.checkbox(
+                    &mut state.notifications.notify_on_reset,
+                    "Notify when usage resets (scheduled or early)",
+                );
+                ui.checkbox(
                     &mut state.notifications.notify_on_error,
                     "Notify on session expiry or account errors",
                 );

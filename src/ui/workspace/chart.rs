@@ -106,6 +106,35 @@ impl Workspace {
             _ => "API equivalent",
         };
         let head = bold(p, x, y, title, 16., palette().text);
+        let active_host_label: Option<String> = self.host_filter.as_deref().map(|raw| {
+            history
+                .hosts
+                .iter()
+                .find(|host| host.raw_host == raw)
+                .map_or_else(
+                    || {
+                        if raw.is_empty() {
+                            history.local_host.clone()
+                        } else {
+                            raw.to_string()
+                        }
+                    },
+                    |host| host.display_name.clone(),
+                )
+        });
+        let mut chip_inline = false;
+        if let Some(ref host_label) = active_host_label {
+            let max_chip_w = (r.right() - 376. - (head.right() + 12.)).min(150.);
+            if max_chip_w >= 64. {
+                chip_inline = true;
+                if paint_host_chip(ui, p, head.right() + 10., y, max_chip_w, host_label) {
+                    self.host_filter = None;
+                    self.details.invalidate();
+                    self.request_history(ui.ctx());
+                    ui.ctx().request_repaint();
+                }
+            }
+        }
         let graph = Rect::from_min_max(
             pos2(x + 43., r.top() + 106.),
             r.right_bottom() - vec2(41., 74.),
@@ -123,15 +152,16 @@ impl Workspace {
         let period = self.brush.preview(history);
         let current = history.span(period);
         let visible = history.span(self.brush.period);
+        let sessions = self.sessions;
         let value = |u: &Usage| {
-            if self.sessions {
+            if sessions {
                 u.sessions as f64
             } else {
                 u.cost_usd
             }
         };
         let display = |v: f64| {
-            if self.sessions {
+            if sessions {
                 format!("{v:.0}")
             } else {
                 money(v)
@@ -139,7 +169,7 @@ impl Workspace {
         };
         let total = value(&history.total(period, series));
         let color = source.map_or(palette().peach, |i| history.providers[i].color());
-        let end = bold(
+        let mut end = bold(
             p,
             x,
             y + 44.,
@@ -148,6 +178,32 @@ impl Workspace {
             palette().text,
         )
         .right();
+        let edge = r.right() - 22.;
+        let updating = self.syncing || self.pending.is_some();
+        let custom = matches!(period, Period::Custom(..));
+        let kpi_right = if custom {
+            edge - if updating { 256. } else { 234. }
+        } else if updating {
+            edge - 185.
+        } else {
+            edge
+        };
+        // At narrow widths (e.g. 980x650), render the active host filter chip on
+        // the KPI row right after the total so the user always sees and can clear it.
+        if !chip_inline && let Some(ref host_label) = active_host_label {
+            let max_chip_w = (kpi_right - (end + 12.)).min(150.);
+            if max_chip_w >= 56. {
+                let (clicked, chip_right) =
+                    paint_host_chip_with_right(ui, p, end + 12., y + 44., max_chip_w, host_label);
+                end = chip_right;
+                if clicked {
+                    self.host_filter = None;
+                    self.details.invalidate();
+                    self.request_history(ui.ctx());
+                    ui.ctx().request_repaint();
+                }
+            }
+        }
         let hint = if period == Period::All && series.undated.sessions > 0 {
             format!(
                 "{} undated sessions included in the total only",
@@ -158,9 +214,6 @@ impl Workspace {
         };
         ui.interact(head, ui.make_persistent_id("basis"), Sense::hover())
             .on_hover_text(hint);
-        let edge = r.right() - 22.;
-        let updating = self.syncing || self.pending.is_some();
-        let custom = matches!(period, Period::Custom(..));
         if updating {
             let x = if custom { edge - 244. } else { edge - 8. };
             crate::ui::widgets::paint_throttled_spinner(
@@ -211,19 +264,21 @@ impl Workspace {
         } else {
             let n = current.len();
             if period == Period::All {
-                let extra = if series.undated.sessions > 0 {
-                    format!("  + {} undated", series.undated.sessions)
-                } else {
-                    String::new()
-                };
-                label(
-                    p,
-                    end + 12.,
-                    y + 46.,
-                    format!("Since {}{}", history.first.format("%b %Y"), extra),
-                    12.5,
-                    palette().soft,
-                );
+                if edge - end > 125. {
+                    let extra = if series.undated.sessions > 0 {
+                        format!("  + {} undated", series.undated.sessions)
+                    } else {
+                        String::new()
+                    };
+                    label(
+                        p,
+                        end + 12.,
+                        y + 46.,
+                        format!("Since {}{}", history.first.format("%b %Y"), extra),
+                        12.5,
+                        palette().soft,
+                    );
+                }
             } else if current.start >= n {
                 let prev = value(&history.total(
                     Period::Custom(
@@ -232,7 +287,7 @@ impl Workspace {
                     ),
                     series,
                 ));
-                if prev > 0. {
+                if prev > 0. && edge - end > 92. {
                     let delta = 100. * (total - prev) / prev;
                     let tint = if delta < 0. {
                         palette().mint
@@ -359,7 +414,7 @@ impl Workspace {
             .filter(|(_, sum)| *sum > 0.)
             .collect();
         layers.sort_by(|a, b| b.1.total_cmp(&a.1));
-        if self.page == 0 && head.right() + 45. < r.right() - 374. {
+        if self.page == 0 && active_host_label.is_none() && head.right() + 45. < r.right() - 374. {
             let mut left = head.right() + 15.;
             let edge = r.right() - 374.;
             for (i, (provider, _)) in layers.iter().enumerate() {
@@ -534,105 +589,225 @@ impl Workspace {
         let panel = area(x, r.top(), side, height);
         box_fill(ui.painter(), panel, 16, palette().panel);
         let y = r.top() + 30.;
-        bold(ui.painter(), x + 20., y, "Providers", 17., palette().text);
+        let multi_host = h.is_some_and(|history| history.hosts.len() > 1);
+        if multi_host {
+            // Use the Providers | Hosts toggle as the side-panel header so title,
+            // toggle, and date caption never collide at 980x650.
+            self.side_mode = segment(
+                ui,
+                area(x + 14., y - 16., 164., 32.),
+                "insights-side-mode",
+                &["Providers", "Hosts"],
+                self.side_mode.min(1),
+            );
+        } else {
+            self.side_mode = 0;
+            bold(ui.painter(), x + 20., y, "Providers", 17., palette().text);
+        }
 
         if let Some(history) = h {
             let period = self.brush.preview(history);
-            right(
-                ui.painter(),
-                r.right() - 22.,
-                y,
+            let caption_left = if multi_host { x + 186. } else { x + 112. };
+            let caption_max_w = (r.right() - 18. - caption_left).max(40.);
+            let mut cap_job = egui::text::LayoutJob::simple_singleline(
                 history.caption(period),
-                13.,
+                FontId::proportional(12.5),
                 palette().soft,
             );
-            let mut totals: Vec<_> = history
-                .providers
-                .iter()
-                .enumerate()
-                .map(|(i, v)| (Some(i), history.total(period, &v.series)))
-                .collect();
-            totals.sort_by(|a, b| {
-                if self.sessions {
-                    b.1.sessions.cmp(&a.1.sessions)
-                } else {
-                    b.1.cost_usd.total_cmp(&a.1.cost_usd)
-                }
-            });
-            totals.retain(|(i, u)| u.sessions > 0 || *i == self.source);
-            totals.insert(0, (None, history.total(period, &history.combined)));
+            cap_job.wrap = egui::text::TextWrapping::truncate_at_width(caption_max_w);
+            let cap_galley = ui.painter().layout_job(cap_job);
+            ui.painter().galley(
+                pos2(
+                    r.right() - 18. - cap_galley.size().x,
+                    y - cap_galley.size().y * 0.5,
+                ),
+                cap_galley,
+                palette().soft,
+            );
+
             let list = Rect::from_min_max(panel.min + vec2(9., 53.), panel.max - vec2(9., 9.));
-            accounts::scroll(ui, list, "providers", |ui| {
-                for (index, usage) in totals {
-                    let source = index.map(|i| &history.providers[i]);
-                    let (r, resp) = ui.allocate_exact_size(
-                        vec2(ui.available_width(), (list.height() / 5.).clamp(43., 58.)),
-                        Sense::click(),
-                    );
-                    focus_row(ui, &resp);
-                    let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
-                    if resp.clicked() {
-                        self.source = index;
-                    }
-                    let y = r.center().y;
-                    let selected = self.source == index;
-                    resp.widget_info(|| {
-                        WidgetInfo::selected(
-                            Role::Button,
-                            true,
-                            selected,
-                            source.map_or("All providers", |s| &s.display_name),
-                        )
-                    });
-                    let swatch = source.map_or(palette().peach, Provider::color);
-                    if selected || resp.hovered() {
-                        ui.painter().rect_filled(
-                            r,
-                            9,
-                            if selected {
-                                swatch.gamma_multiply(0.13)
-                            } else {
-                                palette().hover
-                            },
-                        );
-                    }
-                    if let Some(provider) = source.and_then(|s| s.provider) {
-                        provider_icons::paint_provider_badge(
-                            ui,
-                            provider,
-                            area(x + 21., y - 13., 26., 26.),
-                            7.into(),
-                        );
+            if multi_host && self.side_mode == 1 {
+                let mut host_rows: Vec<(Option<usize>, Usage)> = history
+                    .hosts
+                    .iter()
+                    .enumerate()
+                    .map(|(i, host)| (Some(i), history.total(period, &host.series)))
+                    .collect();
+                host_rows.sort_by(|a, b| {
+                    if self.sessions {
+                        b.1.sessions.cmp(&a.1.sessions)
                     } else {
-                        glyph(ui.painter(), pos2(x + 34., y), 0, palette().soft);
+                        b.1.cost_usd.total_cmp(&a.1.cost_usd)
                     }
-                    let c = if selected { swatch } else { palette().text };
-                    if source.is_some() {
-                        ui.painter()
-                            .rect_filled(area(x + 11., y - 9., 3., 18.), 2, swatch);
-                    }
-                    bold(
-                        ui.painter(),
-                        x + 58.,
-                        y,
-                        source.map_or("All providers", |s| &s.display_name),
-                        14.,
-                        c,
-                    );
-                    right(
-                        ui.painter(),
-                        r.right() - 13.,
-                        y,
-                        if self.sessions {
+                });
+                let all_hosts_total = history.total(period, &history.all_hosts);
+                host_rows.insert(0, (None, all_hosts_total));
+                accounts::scroll(ui, list, "hosts-list", |ui| {
+                    for (host_idx, usage) in host_rows {
+                        let entry = host_idx.map(|i| &history.hosts[i]);
+                        let (r, resp) = ui.allocate_exact_size(
+                            vec2(ui.available_width(), (list.height() / 5.).clamp(43., 58.)),
+                            Sense::click(),
+                        );
+                        focus_row(ui, &resp);
+                        let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+                        let target_filter = entry.map(|e| e.raw_host.clone());
+                        let selected = self.host_filter == target_filter;
+                        if resp.clicked() && !selected {
+                            self.host_filter = target_filter;
+                            self.details.invalidate();
+                            self.request_history(ui.ctx());
+                            ui.ctx().request_repaint();
+                        }
+                        let y = r.center().y;
+                        let name = entry.map_or("All hosts", |e| e.display_name.as_str());
+                        resp.widget_info(|| {
+                            WidgetInfo::selected(Role::Button, true, selected, name)
+                        });
+                        let swatch = match entry {
+                            None => palette().peach,
+                            Some(e) if e.is_local => palette().mint,
+                            Some(_) => rgb(132, 195, 255),
+                        };
+                        if selected || resp.hovered() {
+                            ui.painter().rect_filled(
+                                r,
+                                9,
+                                if selected {
+                                    swatch.gamma_multiply(0.13)
+                                } else {
+                                    palette().hover
+                                },
+                            );
+                        }
+                        if entry.is_some() {
+                            ui.painter()
+                                .rect_filled(area(x + 11., y - 9., 3., 18.), 2, swatch);
+                        }
+                        ui.painter().circle_filled(pos2(x + 30., y), 5., swatch);
+                        let c = if selected { swatch } else { palette().text };
+                        let value_text = if self.sessions {
                             format!("{} sessions", usage.sessions)
                         } else {
                             money(usage.cost_usd)
-                        },
-                        14.,
-                        c,
-                    );
-                }
-            });
+                        };
+                        let value_galley =
+                            ui.painter()
+                                .layout_no_wrap(value_text, FontId::proportional(14.), c);
+                        let name_max_w =
+                            (r.right() - 22. - value_galley.size().x - (x + 48.)).max(40.);
+                        let label_text = if entry.is_some_and(|e| e.is_local) {
+                            format!("{name} (local)")
+                        } else {
+                            name.to_string()
+                        };
+                        let mut name_job =
+                            egui::text::LayoutJob::simple_singleline(label_text, strong(14.), c);
+                        name_job.wrap = egui::text::TextWrapping::truncate_at_width(name_max_w);
+                        let name_galley = ui.painter().layout_job(name_job);
+                        ui.painter().galley(
+                            pos2(x + 48., y - name_galley.size().y * 0.5),
+                            name_galley,
+                            c,
+                        );
+                        ui.painter().galley(
+                            pos2(
+                                r.right() - 13. - value_galley.size().x,
+                                y - value_galley.size().y * 0.5,
+                            ),
+                            value_galley,
+                            c,
+                        );
+                    }
+                });
+            } else {
+                let mut totals: Vec<_> = history
+                    .providers
+                    .iter()
+                    .enumerate()
+                    .map(|(i, v)| (Some(i), history.total(period, &v.series)))
+                    .collect();
+                totals.sort_by(|a, b| {
+                    if self.sessions {
+                        b.1.sessions.cmp(&a.1.sessions)
+                    } else {
+                        b.1.cost_usd.total_cmp(&a.1.cost_usd)
+                    }
+                });
+                totals.retain(|(i, u)| u.sessions > 0 || *i == self.source);
+                totals.insert(0, (None, history.total(period, &history.combined)));
+                accounts::scroll(ui, list, "providers", |ui| {
+                    for (index, usage) in totals {
+                        let source = index.map(|i| &history.providers[i]);
+                        let (r, resp) = ui.allocate_exact_size(
+                            vec2(ui.available_width(), (list.height() / 5.).clamp(43., 58.)),
+                            Sense::click(),
+                        );
+                        focus_row(ui, &resp);
+                        let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+                        if resp.clicked() {
+                            self.source = index;
+                        }
+                        let y = r.center().y;
+                        let selected = self.source == index;
+                        resp.widget_info(|| {
+                            WidgetInfo::selected(
+                                Role::Button,
+                                true,
+                                selected,
+                                source.map_or("All providers", |s| &s.display_name),
+                            )
+                        });
+                        let swatch = source.map_or(palette().peach, Provider::color);
+                        if selected || resp.hovered() {
+                            ui.painter().rect_filled(
+                                r,
+                                9,
+                                if selected {
+                                    swatch.gamma_multiply(0.13)
+                                } else {
+                                    palette().hover
+                                },
+                            );
+                        }
+                        if let Some(provider) = source.and_then(|s| s.provider) {
+                            provider_icons::paint_provider_badge(
+                                ui,
+                                provider,
+                                area(x + 21., y - 13., 26., 26.),
+                                7.into(),
+                            );
+                        } else {
+                            glyph(ui.painter(), pos2(x + 34., y), 0, palette().soft);
+                        }
+                        let c = if selected { swatch } else { palette().text };
+                        if source.is_some() {
+                            ui.painter()
+                                .rect_filled(area(x + 11., y - 9., 3., 18.), 2, swatch);
+                        }
+                        bold(
+                            ui.painter(),
+                            x + 58.,
+                            y,
+                            source.map_or("All providers", |s| &s.display_name),
+                            14.,
+                            c,
+                        );
+                        right(
+                            ui.painter(),
+                            r.right() - 13.,
+                            y,
+                            if self.sessions {
+                                format!("{} sessions", usage.sessions)
+                            } else {
+                                money(usage.cost_usd)
+                            },
+                            14.,
+                            c,
+                        );
+                    }
+                });
+            }
             let strip = area(r.left(), panel.bottom() + 12., r.width(), 56.);
             let p = ui.painter();
             box_fill(p, strip, 12, palette().panel);
@@ -721,6 +896,7 @@ impl Workspace {
                     bottom,
                     history,
                     self.source,
+                    self.host_filter.as_deref(),
                     period,
                     &mut self.breakdown_tab,
                     &mut self.details,
@@ -734,6 +910,60 @@ impl Workspace {
             self.source,
         );
     }
+}
+
+fn paint_host_chip(
+    ui: &Ui,
+    p: &Painter,
+    left: f32,
+    center_y: f32,
+    max_w: f32,
+    host_label: &str,
+) -> bool {
+    paint_host_chip_with_right(ui, p, left, center_y, max_w, host_label).0
+}
+
+fn paint_host_chip_with_right(
+    ui: &Ui,
+    p: &Painter,
+    left: f32,
+    center_y: f32,
+    max_w: f32,
+    host_label: &str,
+) -> (bool, f32) {
+    let mut job = egui::text::LayoutJob::simple_singleline(
+        host_label.to_owned(),
+        strong(12.),
+        palette().mint,
+    );
+    job.wrap = egui::text::TextWrapping::truncate_at_width((max_w - 28.).max(24.));
+    let galley = p.layout_job(job);
+    let chip_w = (galley.size().x + 28.).min(max_w);
+    let chip = area(left, center_y - 12., chip_w, 24.);
+    let resp = click(ui, chip, "clear-host-filter").on_hover_text(format!(
+        "Filtered to host {host_label} — click to show all hosts"
+    ));
+    resp.widget_info(|| {
+        WidgetInfo::labeled(
+            Role::Button,
+            true,
+            format!("Clear host filter {host_label}"),
+        )
+    });
+    p.rect_filled(
+        chip,
+        7,
+        palette()
+            .mint
+            .gamma_multiply(if resp.hovered() { 0.24 } else { 0.14 }),
+    );
+    p.galley(
+        pos2(chip.left() + 8., chip.center().y - galley.size().y * 0.5),
+        galley,
+        palette().mint,
+    );
+    glyph(p, chip.right_center() - vec2(11., 0.), 6, palette().mint);
+    (resp.clicked(), chip.right())
 }
 
 // Monotone cubic segments keep the curve within actual daily extremes.
@@ -838,6 +1068,10 @@ mod tests {
         );
         let history = History {
             first,
+            local_host: "local".into(),
+            host_filter: None,
+            hosts: vec![],
+            all_hosts: history::Series::default(),
             providers,
             combined,
         };
@@ -882,6 +1116,83 @@ mod tests {
             let i = (p.x.floor() as usize).min(pts.len() - 2);
             let (a, b) = (pts[i].y, pts[i + 1].y);
             assert!((a.min(b)..=a.max(b)).contains(&p.y));
+        }
+    }
+
+    #[test]
+    fn multihost_insights_renders_host_chip_and_side_panel_without_overflow_at_980x650() {
+        let ctx = Context::default();
+        let first = chrono::NaiveDate::from_ymd_opt(2025, 1, 1).unwrap();
+        let make_series = || {
+            let mut s = history::Series::default();
+            s.daily.resize(
+                45,
+                Usage {
+                    cost_usd: 14.5,
+                    sessions: 3,
+                    ..Default::default()
+                },
+            );
+            s
+        };
+        let history = History {
+            first,
+            local_host: "macbook-pro".into(),
+            host_filter: Some("hal9000-gpu-cluster-node".into()),
+            hosts: vec![
+                history::HostSeries {
+                    raw_host: String::new(),
+                    display_name: "macbook-pro".into(),
+                    is_local: true,
+                    series: make_series(),
+                },
+                history::HostSeries {
+                    raw_host: "hal9000-gpu-cluster-node".into(),
+                    display_name: "hal9000-gpu-cluster-node".into(),
+                    is_local: false,
+                    series: make_series(),
+                },
+            ],
+            all_hosts: make_series(),
+            providers: vec![Provider {
+                provider: Some(models::ProviderKind::Codex),
+                display_name: "Codex".into(),
+                ids: vec!["codex".into()],
+                series: make_series(),
+            }],
+            combined: make_series(),
+        };
+        let mut preview = Workspace {
+            host_filter: Some("hal9000-gpu-cluster-node".into()),
+            ..Workspace::default()
+        };
+        // Minimum window content area (~936x580 at 980x650) across both side panel modes.
+        let w = 936.;
+        let h = 580.;
+        for side_mode in [0, 1] {
+            preview.side_mode = side_mode;
+            let mut out = ctx.run_ui(RawInput::default(), |ui| {
+                preview.insights(ui, area(0., 0., w, h), Some(&history));
+            });
+            out.textures_delta.clear();
+            let mut saw_host_chip_or_row = false;
+            for shape in out.shapes {
+                if let Shape::Text(t) = shape.shape {
+                    let rect = t.visual_bounding_rect();
+                    assert!(
+                        rect.left() >= 0. && rect.right() <= w + 0.5,
+                        "text {:?} overflowed at 980x650 (side_mode={side_mode}): {rect:?}",
+                        t.galley.text()
+                    );
+                    if t.galley.text().contains("hal9000") {
+                        saw_host_chip_or_row = true;
+                    }
+                }
+            }
+            assert!(
+                saw_host_chip_or_row,
+                "active host filter chip/row must be visible at 980x650 (side_mode={side_mode})"
+            );
         }
     }
 }

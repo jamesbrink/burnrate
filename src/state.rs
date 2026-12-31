@@ -5,13 +5,14 @@
 //! egui UI (via channels) and headlessly from `burnrate debug`.
 
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     fs,
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicI64, Ordering},
     },
+    time::{Duration, Instant},
 };
 
 use anyhow::{Result, anyhow};
@@ -75,7 +76,13 @@ pub(crate) enum BackendEvent {
         snapshot: UsageSnapshot,
         aws_api_usage: AwsApiUsageStats,
     },
-    LocalUsageUpdated(LocalUsageReport),
+    LocalUsageUpdated {
+        report: LocalUsageReport,
+        clear_busy: bool,
+    },
+    RemoteSyncFinished {
+        updated: bool,
+    },
     LoginStarted {
         view: AccountView,
         provider: ProviderKind,
@@ -109,13 +116,43 @@ pub(crate) enum BackendEvent {
     StatusError(String),
 }
 
+const MIN_REMOTE_SYNC_INTERVAL: Duration = Duration::from_secs(300);
+
+#[derive(Debug, Clone, Default)]
+struct RemoteHostSyncRecord {
+    ssh_target: String,
+    error: Option<String>,
+    warnings: Vec<String>,
+    consecutive_failures: u32,
+    next_retry_at: Option<Instant>,
+}
+
+#[derive(Debug, Default)]
+struct RemoteSyncState {
+    last_attempt: Option<Instant>,
+    config_error: Option<String>,
+    hosts: HashMap<String, RemoteHostSyncRecord>,
+}
+
+fn remote_failure_backoff(consecutive_failures: u32) -> Duration {
+    match consecutive_failures {
+        0 => Duration::ZERO,
+        1 => Duration::from_secs(5 * 60),
+        2 => Duration::from_secs(15 * 60),
+        3 => Duration::from_secs(30 * 60),
+        _ => Duration::from_secs(60 * 60),
+    }
+}
+
 pub(crate) struct AppState {
     config_store: Arc<ConfigStore>,
     config: Mutex<AppConfig>,
     last_data_version: AtomicI64,
     provider_client: ProviderClient,
     login_manager: LoginManager,
-    local_usage: tokio::sync::Mutex<Option<LocalUsageReport>>,
+    local_usage: Mutex<Option<LocalUsageReport>>,
+    remote_sync_in_flight: AtomicBool,
+    remote_sync_state: Mutex<RemoteSyncState>,
     notifier: Mutex<NotificationEvaluator>,
     notifications_dispatch_enabled: AtomicBool,
 }
@@ -140,7 +177,9 @@ impl AppState {
             last_data_version: AtomicI64::new(data_version),
             provider_client: ProviderClient::new(),
             login_manager: LoginManager::new(),
-            local_usage: tokio::sync::Mutex::new(None),
+            local_usage: Mutex::new(None),
+            remote_sync_in_flight: AtomicBool::new(false),
+            remote_sync_state: Mutex::new(RemoteSyncState::default()),
             notifier: Mutex::new(NotificationEvaluator::new()),
             notifications_dispatch_enabled: AtomicBool::new(false),
         }))
@@ -159,7 +198,9 @@ impl AppState {
             last_data_version: AtomicI64::new(data_version),
             provider_client: ProviderClient::new(),
             login_manager: LoginManager::new(),
-            local_usage: tokio::sync::Mutex::new(None),
+            local_usage: Mutex::new(None),
+            remote_sync_in_flight: AtomicBool::new(false),
+            remote_sync_state: Mutex::new(RemoteSyncState::default()),
             notifier: Mutex::new(NotificationEvaluator::new()),
             notifications_dispatch_enabled: AtomicBool::new(false),
         }))
@@ -176,7 +217,9 @@ impl AppState {
             last_data_version: AtomicI64::new(data_version),
             provider_client: ProviderClient::new(),
             login_manager: LoginManager::new(),
-            local_usage: tokio::sync::Mutex::new(None),
+            local_usage: Mutex::new(None),
+            remote_sync_in_flight: AtomicBool::new(false),
+            remote_sync_state: Mutex::new(RemoteSyncState::default()),
             notifier: Mutex::new(NotificationEvaluator::new()),
             notifications_dispatch_enabled: AtomicBool::new(false),
         }))
@@ -724,44 +767,287 @@ impl AppState {
         }
     }
 
-    /// Collect scriber 0.19 local usage across ALL 21 local harnesses (not just
-    /// manually-added accounts, so Insights shows every installed coding agent!).
-    pub(crate) async fn local_usage(&self) -> LocalUsageReport {
-        if !self.settings().local_insights {
-            return LocalUsageReport {
-                available: false,
-                message: Some("Local insights are disabled in Settings.".to_string()),
-                providers: Vec::new(),
-                total_today_cost_usd: 0.0,
-                total_week_cost_usd: 0.0,
-                total_month_cost_usd: 0.0,
-                total_projected_month_cost_usd: None,
-                total_today_sessions: 0,
-                total_month_input_tokens: 0,
-                total_month_output_tokens: 0,
-                total_month_cache_read_tokens: 0,
-                total_month_cache_creation_tokens: 0,
-                median_turn_duration_ms: None,
-                total_files_modified: 0,
-                total_prs: 0,
-                top_tools: Vec::new(),
-                top_projects: Vec::new(),
-                combined_daily: Vec::new(),
-                generated_at: Utc::now(),
-            };
+    fn disabled_insights_report() -> LocalUsageReport {
+        LocalUsageReport {
+            available: false,
+            message: Some("Local insights are disabled in Settings.".to_string()),
+            providers: Vec::new(),
+            total_today_cost_usd: 0.0,
+            total_week_cost_usd: 0.0,
+            total_month_cost_usd: 0.0,
+            total_projected_month_cost_usd: None,
+            total_today_sessions: 0,
+            total_month_input_tokens: 0,
+            total_month_output_tokens: 0,
+            total_month_cache_read_tokens: 0,
+            total_month_cache_creation_tokens: 0,
+            median_turn_duration_ms: None,
+            total_files_modified: 0,
+            total_prs: 0,
+            top_tools: Vec::new(),
+            top_projects: Vec::new(),
+            combined_daily: Vec::new(),
+            local_host: None,
+            hosts: Vec::new(),
+            generated_at: Utc::now(),
         }
+    }
 
-        let mut cached = self.local_usage.lock().await;
-        let report =
-            insights::collect_local_usage(insights::ALL_LOCAL_INSIGHT_PROVIDERS.to_vec()).await;
+    fn apply_remote_sync_annotations(&self, report: &mut LocalUsageReport, host_filter: &[String]) {
+        if !self.settings().sync_remote_hosts {
+            return;
+        }
+        let state = self
+            .remote_sync_state
+            .lock()
+            .expect("remote_sync_state lock");
+        if let Some(ref cfg_err) = state.config_error
+            && host_filter.is_empty()
+            && report.available
+        {
+            let suffix = format!("Remote config warning: {cfg_err}");
+            match report.message.as_mut() {
+                Some(existing) if !existing.contains(&suffix) => {
+                    existing.push_str(" · ");
+                    existing.push_str(&suffix);
+                }
+                None => report.message = Some(suffix),
+                _ => {}
+            }
+        }
+        for (host, rec) in &state.hosts {
+            if !host_filter.is_empty() && !host_filter.iter().any(|h| h.eq_ignore_ascii_case(host))
+            {
+                continue;
+            }
+            if let Some(entry) = report
+                .hosts
+                .iter_mut()
+                .find(|h| h.host.eq_ignore_ascii_case(host))
+            {
+                entry.sync_error = rec.error.clone();
+                entry.warnings = rec.warnings.clone();
+            } else if rec.error.is_some() || !rec.warnings.is_empty() {
+                report.hosts.push(crate::models::LocalHostUsage {
+                    host: host.clone(),
+                    is_local: false,
+                    today_cost_usd: 0.0,
+                    today_sessions: 0,
+                    week_cost_usd: 0.0,
+                    month_cost_usd: 0.0,
+                    month_sessions: 0,
+                    month_input_tokens: 0,
+                    month_output_tokens: 0,
+                    month_cache_read_tokens: 0,
+                    month_cache_creation_tokens: 0,
+                    providers: Vec::new(),
+                    last_sync_at: None,
+                    ssh_target: Some(rec.ssh_target.clone()),
+                    sync_error: rec.error.clone(),
+                    warnings: rec.warnings.clone(),
+                });
+            }
+        }
+    }
+
+    /// Ensure stale local harnesses are synced without triggering SSH remotes.
+    /// Used by headless CLI/MCP/serve callers when the GUI is not running.
+    pub(crate) async fn ensure_local_usage_fresh(&self) {
+        if !self.settings().local_insights {
+            return;
+        }
+        insights::ensure_local_usage_fresh().await;
+    }
+
+    /// Read the current `LocalUsageReport` without triggering local or remote syncs
+    /// (opening the index may still complete a one-time Scriber schema migration).
+    pub(crate) async fn read_local_usage(&self, hosts: Vec<String>) -> LocalUsageReport {
+        if !self.settings().local_insights {
+            return Self::disabled_insights_report();
+        }
+        let mut report = insights::read_local_usage_report(hosts.clone()).await;
         if report.available {
-            *cached = Some(report.clone());
+            self.apply_remote_sync_annotations(&mut report, &hosts);
+            if hosts.is_empty() {
+                *self.local_usage.lock().expect("local_usage lock") = Some(report.clone());
+            }
             report
-        } else if let Some(previous) = cached.clone() {
+        } else if hosts.is_empty()
+            && let Some(mut previous) = self.local_usage.lock().expect("local_usage lock").clone()
+        {
+            self.apply_remote_sync_annotations(&mut previous, &[]);
             previous
         } else {
             report
         }
+    }
+
+    /// Sync local harnesses (`scriber 0.20`) and return an updated `LocalUsageReport`.
+    /// Never triggers remote SSH sync; never holds locks across the worker run.
+    pub(crate) async fn sync_local_usage(&self, force_sync: bool) -> LocalUsageReport {
+        if !self.settings().local_insights {
+            return Self::disabled_insights_report();
+        }
+
+        let mut report =
+            insights::sync_local_usage(insights::ALL_LOCAL_INSIGHT_PROVIDERS.to_vec(), force_sync)
+                .await;
+        if report.available {
+            self.apply_remote_sync_annotations(&mut report, &[]);
+            *self.local_usage.lock().expect("local_usage lock") = Some(report.clone());
+            report
+        } else if let Some(mut previous) =
+            self.local_usage.lock().expect("local_usage lock").clone()
+        {
+            self.apply_remote_sync_annotations(&mut previous, &[]);
+            previous
+        } else {
+            report
+        }
+    }
+
+    /// Single-flight background/manual SSH remote sync with per-host failure backoff.
+    /// Returns `Some(summary)` when a sync ran, or `None` if skipped (disabled, already
+    /// in flight, below minimum interval floor, or all hosts currently in backoff).
+    pub(crate) async fn sync_remote_hosts(
+        &self,
+        manual: bool,
+    ) -> Option<insights::RemoteSyncSummary> {
+        let settings = self.settings();
+        if !settings.local_insights || !settings.sync_remote_hosts {
+            return None;
+        }
+        let configured = insights::inspect_configured_remotes();
+        if let Some(err) = configured.error {
+            self.remote_sync_state
+                .lock()
+                .expect("remote_sync_state lock")
+                .config_error = Some(err.clone());
+            return Some(insights::RemoteSyncSummary {
+                config_error: Some(err),
+                outcomes: Vec::new(),
+            });
+        }
+        let auto_hosts: Vec<String> = configured
+            .remotes
+            .into_iter()
+            .filter_map(|(name, auto)| auto.then_some(name))
+            .collect();
+        // Prune removed or disabled hosts so stale errors disappear promptly.
+        {
+            let mut st = self
+                .remote_sync_state
+                .lock()
+                .expect("remote_sync_state lock");
+            st.config_error = None;
+            st.hosts.retain(|host, _| auto_hosts.contains(host));
+        }
+        if auto_hosts.is_empty() {
+            return None;
+        }
+
+        let now = Instant::now();
+        let due_hosts: Vec<String> = {
+            let st = self
+                .remote_sync_state
+                .lock()
+                .expect("remote_sync_state lock");
+            if !manual
+                && st
+                    .last_attempt
+                    .is_some_and(|at| now.duration_since(at) < MIN_REMOTE_SYNC_INTERVAL)
+            {
+                return None;
+            }
+            if manual {
+                auto_hosts
+            } else {
+                auto_hosts
+                    .into_iter()
+                    .filter(|host| {
+                        st.hosts
+                            .get(host)
+                            .and_then(|rec| rec.next_retry_at)
+                            .is_none_or(|retry_at| now >= retry_at)
+                    })
+                    .collect()
+            }
+        };
+        if due_hosts.is_empty() {
+            return None;
+        }
+
+        if self
+            .remote_sync_in_flight
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return None;
+        }
+        struct InFlightGuard<'a>(&'a AtomicBool);
+        impl Drop for InFlightGuard<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::Release);
+            }
+        }
+        let _guard = InFlightGuard(&self.remote_sync_in_flight);
+
+        // Run one isolated worker and timeout per host so a slow/unreachable
+        // remote never discards completed results or penalizes healthy hosts.
+        let mut combined = insights::RemoteSyncSummary::default();
+        for host in due_hosts {
+            let result = insights::sync_remote_hosts(vec![host.clone()]).await;
+            let finished = Instant::now();
+            let mut st = self
+                .remote_sync_state
+                .lock()
+                .expect("remote_sync_state lock");
+            st.last_attempt = Some(finished);
+            match result {
+                Ok(summary) => {
+                    if summary.config_error.is_some() {
+                        st.config_error = summary.config_error.clone();
+                        combined.config_error = summary.config_error;
+                    }
+                    for outcome in summary.outcomes {
+                        let rec = st.hosts.entry(outcome.host.clone()).or_default();
+                        rec.ssh_target = outcome.ssh_target.clone();
+                        rec.warnings = outcome.warnings.clone();
+                        if let Some(ref err) = outcome.error {
+                            rec.error = Some(err.clone());
+                            rec.consecutive_failures = rec.consecutive_failures.saturating_add(1);
+                            rec.next_retry_at =
+                                Some(finished + remote_failure_backoff(rec.consecutive_failures));
+                        } else {
+                            rec.error = None;
+                            rec.consecutive_failures = 0;
+                            rec.next_retry_at = None;
+                        }
+                        combined.outcomes.push(outcome);
+                    }
+                }
+                Err(err) => {
+                    let msg = format!("{err:#}");
+                    let rec = st.hosts.entry(host.clone()).or_default();
+                    rec.error = Some(msg.clone());
+                    rec.consecutive_failures = rec.consecutive_failures.saturating_add(1);
+                    rec.next_retry_at =
+                        Some(finished + remote_failure_backoff(rec.consecutive_failures));
+                    combined.outcomes.push(insights::RemoteHostSyncOutcome {
+                        host,
+                        ssh_target: rec.ssh_target.clone(),
+                        updated_sessions: 0,
+                        error: Some(msg),
+                        warnings: Vec::new(),
+                    });
+                }
+            }
+        }
+
+        if combined.outcomes.iter().any(|o| o.updated_sessions > 0) {
+            let _ = self.read_local_usage(Vec::new()).await;
+        }
+        Some(combined)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1460,5 +1746,107 @@ mod tests {
         let cli_accounts = state_cli.list_accounts();
         assert_eq!(cli_accounts.len(), 2);
         assert_eq!(state_cli.settings().default_refresh_secs, 900);
+    }
+
+    #[test]
+    fn remote_failure_backoff_scales_and_caps() {
+        assert_eq!(remote_failure_backoff(0), Duration::ZERO);
+        assert_eq!(remote_failure_backoff(1), Duration::from_secs(5 * 60));
+        assert_eq!(remote_failure_backoff(2), Duration::from_secs(15 * 60));
+        assert_eq!(remote_failure_backoff(3), Duration::from_secs(30 * 60));
+        assert_eq!(remote_failure_backoff(4), Duration::from_secs(60 * 60));
+        assert_eq!(remote_failure_backoff(10), Duration::from_secs(60 * 60));
+    }
+
+    #[test]
+    fn remote_sync_annotations_respect_setting_and_sync_guards_floor_and_pruning() {
+        let dir = tempdir().unwrap();
+        let scriber_dir = tempdir().unwrap();
+        let store = Arc::new(
+            ConfigStore::open_at(
+                dir.path().join("burnrate.sqlite"),
+                dir.path().join("accounts.json"),
+            )
+            .unwrap(),
+        );
+        let state = AppState::from_store_for_tests(store).unwrap();
+
+        // Seed stale remote state for a removed host + a config error.
+        {
+            let mut st = state.remote_sync_state.lock().unwrap();
+            st.config_error = Some("stale warning".into());
+            st.hosts.insert(
+                "removed-host".into(),
+                RemoteHostSyncRecord {
+                    ssh_target: "removed.example".into(),
+                    error: Some("ssh refused".into()),
+                    warnings: Vec::new(),
+                    consecutive_failures: 2,
+                    next_retry_at: Some(Instant::now() + Duration::from_secs(600)),
+                },
+            );
+        }
+
+        // When sync_remote_hosts is false, annotations are skipped entirely.
+        let mut settings = state.settings();
+        settings.sync_remote_hosts = false;
+        state.save_settings(settings).unwrap();
+
+        let mut report = AppState::disabled_insights_report();
+        report.available = true;
+        report.message = None;
+        state.apply_remote_sync_annotations(&mut report, &[]);
+        assert!(report.hosts.is_empty());
+        assert!(report.message.is_none());
+
+        // Re-enable sync_remote_hosts: annotations now appear.
+        let mut settings = state.settings();
+        settings.sync_remote_hosts = true;
+        state.save_settings(settings).unwrap();
+        state.apply_remote_sync_annotations(&mut report, &[]);
+        assert_eq!(report.hosts.len(), 1);
+        assert_eq!(report.hosts[0].host, "removed-host");
+        assert!(
+            report
+                .message
+                .as_deref()
+                .is_some_and(|m| m.contains("stale warning"))
+        );
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        crate::insights::test_support::with_scriber_env(Some(scriber_dir.path()), None, || {
+            // Configure one auto_sync remote `plato` (not `removed-host`).
+            std::fs::write(
+                scriber_dir.path().join("remotes.json"),
+                r#"{"remotes":{"plato":{"ssh":"plato.example","auto_sync":true}}}"#,
+            )
+            .unwrap();
+
+            // Set recent `last_attempt` so background sync hits the 300s interval floor
+            // AFTER pruning `removed-host` and clearing `config_error` (never runs SSH).
+            {
+                let mut st = state.remote_sync_state.lock().unwrap();
+                st.last_attempt = Some(Instant::now());
+            }
+            let skipped = rt.block_on(state.sync_remote_hosts(false));
+            assert!(skipped.is_none());
+            {
+                let st = state.remote_sync_state.lock().unwrap();
+                assert!(st.config_error.is_none());
+                assert!(
+                    !st.hosts.contains_key("removed-host"),
+                    "removed host should be pruned when remotes.json changes"
+                );
+            }
+
+            // Single-flight guard skips manual sync while another remote sync is in flight.
+            state.remote_sync_in_flight.store(true, Ordering::Release);
+            let concurrent = rt.block_on(state.sync_remote_hosts(true));
+            state.remote_sync_in_flight.store(false, Ordering::Release);
+            assert!(concurrent.is_none());
+        });
     }
 }

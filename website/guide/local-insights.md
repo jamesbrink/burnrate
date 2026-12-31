@@ -25,11 +25,19 @@ Local history is grouped by provider. If you use two accounts with the same prov
 
 A recorded zero alone cannot tell you whether the provider created a cache entry.
 
+## Multi-host insights
+
+When you configure SSH remotes in `~/.scriber/remotes.json` (Scriber 0.20+), Burnrate keeps both local transcripts and `auto_sync: true` remotes synced in the background on your configured interval (10 minutes by default).
+
+- Switch the Insights side panel between **Providers** and **Hosts** to compare spend across machines or filter the chart, token totals, projects, models, tools and sessions to one host.
+- Open any project or model to inspect its **Hosts** breakdown alongside providers and worktrees.
+- Toggle **Sync remote hosts** in **Settings → General** (or pass `--sync-remotes false` via the CLI) to keep Burnrate local-only without editing `remotes.json`.
+
 ## How it works
 
-The release shows a 14-day chart, top projects and models, cache hit rate and median turn duration. Scriber maintains a local SQLite index at `~/.scriber/index.db`. Set `SCRIBER_DIR` to use a different directory. The [Scriber CLI](https://github.com/utensils/scriber) shares the index, pricing overrides and project rules.
+The release shows a 14-day chart, top projects and models, cache hit rate and median turn duration. Scriber maintains a local SQLite index at `~/.scriber/index.db` (covering active and archived sessions such as `~/.codex/sessions/` and `~/.codex/archived_sessions/`). Set `SCRIBER_DIR` to use a different directory. The [Scriber CLI](https://github.com/utensils/scriber) shares the index, pricing overrides, project rules and `remotes.json`.
 
-Indexing runs in the background. The first scan can take several minutes for a large history. Later scans pick up changes.
+Indexing runs in the background on your configured interval even while Burnrate lives in the menu bar. The first scan can take several minutes for a large history. Later scans pick up changes incrementally.
 
 ## Turning it off
 

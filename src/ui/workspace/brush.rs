@@ -374,6 +374,10 @@ mod tests {
         combined.daily.resize(14, Usage::default());
         let h = History {
             first: Local::now().date_naive(),
+            local_host: "local".into(),
+            host_filter: None,
+            hosts: vec![],
+            all_hosts: history::Series::default(),
             combined,
             providers: vec![],
         };

@@ -48,11 +48,14 @@ const IPC_CONNECT_TIMEOUT: Duration = Duration::from_millis(200);
 const IPC_IO_TIMEOUT: Duration = Duration::from_secs(45);
 #[cfg(unix)]
 const IPC_UPDATE_TIMEOUT: Duration = Duration::from_secs(360);
+#[cfg(unix)]
+const IPC_INSIGHTS_SYNC_TIMEOUT: Duration = Duration::from_secs(1_200);
 
 #[cfg(unix)]
 fn ipc_read_timeout(request: &AgentRequest) -> Duration {
     match request {
         AgentRequest::UpdateInstall(_) => IPC_UPDATE_TIMEOUT,
+        AgentRequest::Insights(Some(params)) if params.sync => IPC_INSIGHTS_SYNC_TIMEOUT,
         _ => IPC_IO_TIMEOUT,
     }
 }
@@ -517,5 +520,36 @@ mod tests {
         // Drop handle and confirm socket file is cleaned up cleanly.
         drop(handle);
         assert!(std::fs::symlink_metadata(&sock).is_err());
+    }
+
+    #[test]
+    fn ipc_read_timeout_uses_extended_timeout_only_for_syncing_insights() {
+        use crate::agent_api::{InsightsParams, UpdateInstallParams};
+
+        assert_eq!(
+            ipc_read_timeout(&AgentRequest::Insights(None)),
+            IPC_IO_TIMEOUT
+        );
+        assert_eq!(
+            ipc_read_timeout(&AgentRequest::Insights(Some(InsightsParams {
+                hosts: vec!["hal9000".into()],
+                sync: false,
+            }))),
+            IPC_IO_TIMEOUT
+        );
+        assert_eq!(
+            ipc_read_timeout(&AgentRequest::Insights(Some(InsightsParams {
+                hosts: Vec::new(),
+                sync: true,
+            }))),
+            IPC_INSIGHTS_SYNC_TIMEOUT
+        );
+        assert_eq!(
+            ipc_read_timeout(&AgentRequest::UpdateInstall(UpdateInstallParams {
+                channel: None,
+                relaunch: false,
+            })),
+            IPC_UPDATE_TIMEOUT
+        );
     }
 }

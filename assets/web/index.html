@@ -365,6 +365,9 @@ function viewInsights(){
     <div class="panel stat"><small>Projected / mo</small><b style="color:var(--accent)">${r.totalProjectedMonthCostUsd!=null?"~"+money(r.totalProjectedMonthCostUsd):"—"}</b></div>
     <div class="panel stat"><small>Month tokens</small><b>${tokens(input+out)}</b></div>
     <div class="panel stat"><small>Cache hit rate</small><b>${hit==null?"—":hit+"%"}</b></div></div>`;
+  const hostRows=(r.hosts||[]).slice().sort((a,b)=>b.monthCostUsd-a.monthCostUsd);
+  const hmax=hostRows[0]?.monthCostUsd||1;
+  const hosts=hostRows.length>1?`<h2>By host · month</h2><div class="panel list">${hostRows.map(h=>`<div class="acct share"><div class="t"><span>${esc(h.host)}${h.isLocal?` <span class="soft">· local</span>`:""}${h.hasSyncError?` <span class="warn">· sync warning</span>`:""}</span><b>${money(h.monthCostUsd)}</b></div><div class="meter bg-soft"><i style="width:${h.monthCostUsd/hmax*100}%;background:${h.isLocal?"var(--ok)":"var(--accent)"}"></i></div><div class="s soft" style="font-size:12px">${num(h.monthSessions)} session${h.monthSessions===1?"":"s"} · today ${money(h.todayCostUsd)}</div></div>`).join("")}</div>`:"";
   const prov=(r.providers||[]).filter(p=>p.monthCostUsd>0).sort((a,b)=>b.monthCostUsd-a.monthCostUsd);
   const pmax=prov[0]?.monthCostUsd||1;
   const provs=prov.length?`<h2>By harness · month</h2><div class="panel list">${prov.map(p=>`<div class="acct share"><div class="t"><span>${esc(p.displayName)}</span><b>${money(p.monthCostUsd)}</b></div><div class="meter bg-soft"><i style="width:${p.monthCostUsd/pmax*100}%;background:var(--peach)"></i></div></div>`).join("")}</div>`:"";
@@ -373,7 +376,7 @@ function viewInsights(){
   const mods=top.length?`<h2>Top models</h2><div class="panel list">${top.map(([m,c])=>`<div class="acct share"><div class="t"><span>${esc(m)}</span><b>${money(c)}</b></div></div>`).join("")}</div>`:"";
   const proj=(r.topProjects||[]).slice(0,5);
   const projs=proj.length?`<h2>Top projects</h2><div class="panel list">${proj.map(p=>`<div class="acct share"><div class="t"><span>${esc(p.project)}${p.worktreeCount>1?` <span class="soft">· ${num(p.worktreeCount)} worktrees</span>`:""}</span><b>${money(p.costUsd)}</b></div><div class="s soft" style="font-size:12px">${num(p.sessions)} session${p.sessions===1?"":"s"}</div></div>`).join("")}</div>`:"";
-  return chart+stats+provs+mods+projs+`<div class="note" style="margin-top:12px">Costs are estimated API equivalents, not billed amounts.</div>`;
+  return chart+stats+hosts+provs+mods+projs+`<div class="note" style="margin-top:12px">Costs are estimated API equivalents, not billed amounts.</div>`;
 }
 function render(){
   if(!S.status)return;

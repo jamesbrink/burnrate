@@ -1,10 +1,12 @@
-//! Local Insights view powered by `scriber 0.19` across all 21 local coding-agent harnesses.
+//! Local Insights view powered by `scriber 0.20` across all 21 agent harnesses and multi-host remotes.
 
 use egui::{
     Color32, CornerRadius, Frame, Margin, RichText, ScrollArea, Stroke, Ui, Vec2, containers::Sides,
 };
 
-use crate::models::{LocalProjectCost, LocalToolUsage, LocalUsageReport, ProviderLocalUsage};
+use crate::models::{
+    LocalHostUsage, LocalProjectCost, LocalToolUsage, LocalUsageReport, ProviderLocalUsage,
+};
 
 use super::{
     format,
@@ -198,6 +200,26 @@ pub(crate) fn render_insights(
 
         ui.add_space(12.0);
 
+        if let Some(ref msg) = report.message
+            && !report.providers.is_empty()
+        {
+            widgets::card_frame(palette).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.add(egui::Label::new(RichText::new(msg).size(12.0).color(palette.warn)).wrap());
+            });
+            ui.add_space(10.0);
+        }
+
+        if report.hosts.len() > 1
+            || report
+                .hosts
+                .iter()
+                .any(|h| !h.is_local || h.sync_error.is_some() || !h.warnings.is_empty())
+        {
+            render_hosts_card(ui, palette, &report.hosts);
+            ui.add_space(12.0);
+        }
+
         if report.providers.len() > 1 && !report.top_projects.is_empty() {
             render_combined_projects_card(ui, palette, &report.top_projects);
             ui.add_space(12.0);
@@ -229,7 +251,7 @@ pub(crate) fn render_insights(
 
         ui.label(
             RichText::new(
-                "Note: Local session transcripts are provider-level and span all accounts used on this machine. Custom model pricing overrides in ~/.scriber/config.json apply automatically.",
+                "Note: Session transcripts are provider-level and span all accounts used on each host. Custom pricing in ~/.scriber/config.json and SSH remotes in ~/.scriber/remotes.json apply automatically.",
             )
             .size(11.0)
             .color(palette.fg_faint),
@@ -328,6 +350,84 @@ pub(crate) fn render_efficiency_strip(
                 }
             });
         });
+}
+
+fn render_hosts_card(ui: &mut Ui, palette: Palette, hosts: &[LocalHostUsage]) {
+    widgets::card_frame(palette).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = 6.0;
+            Sides::new().shrink_left().show(
+                ui,
+                |ui| {
+                    ui.label(
+                        RichText::new("Spend by Host")
+                            .size(14.0)
+                            .strong()
+                            .color(palette.fg),
+                    );
+                },
+                |ui| {
+                    ui.label(
+                        RichText::new("Multi-host Scriber index (~/.scriber/remotes.json)")
+                            .size(11.0)
+                            .color(palette.fg_faint),
+                    );
+                },
+            );
+            for h in hosts {
+                let title = if h.is_local {
+                    format!("{} (this device)", h.host)
+                } else {
+                    h.host.clone()
+                };
+                let synced = h
+                    .last_sync_at
+                    .map(|ts| format!(" · synced {}", format::format_ago(ts)))
+                    .unwrap_or_default();
+                let right = format!(
+                    "Today {} · 7d {} · MTD {} ({} sess){synced}",
+                    format::format_usd(h.today_cost_usd),
+                    format::format_usd(h.week_cost_usd),
+                    format::format_usd(h.month_cost_usd),
+                    h.month_sessions
+                );
+                Sides::new().shrink_left().show(
+                    ui,
+                    |ui| {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(title).size(12.0).strong().color(palette.fg),
+                            )
+                            .truncate(),
+                        );
+                    },
+                    |ui| {
+                        ui.label(RichText::new(right).size(11.5).color(palette.fg_soft));
+                    },
+                );
+                if let Some(ref err) = h.sync_error {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(format!("Sync warning: {err}"))
+                                .size(11.0)
+                                .color(palette.warn),
+                        )
+                        .wrap(),
+                    );
+                } else if !h.warnings.is_empty() {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(format!("Note: {}", h.warnings.join("; ")))
+                                .size(11.0)
+                                .color(palette.fg_faint),
+                        )
+                        .wrap(),
+                    );
+                }
+            }
+        });
+    });
 }
 
 fn render_combined_projects_card(ui: &mut Ui, palette: Palette, projects: &[LocalProjectCost]) {

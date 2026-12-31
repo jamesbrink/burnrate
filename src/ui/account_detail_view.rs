@@ -797,8 +797,14 @@ fn render_config_summary_card(
                     .default_threshold_used_pct
                     .unwrap_or(settings.default_notification_threshold_pct)
                     .round() as u32;
+                let reset_note =
+                    if settings.notify_on_resets && account.notifications.notify_on_reset {
+                        "resets on"
+                    } else {
+                        "resets off"
+                    };
                 if account.notifications.bucket_rules.is_empty() {
-                    format!("On · inherits ≥{default_thr}% used")
+                    format!("On · inherits ≥{default_thr}% used · {reset_note}")
                 } else {
                     let parts: Vec<String> = account
                         .notifications
@@ -812,7 +818,10 @@ fn render_config_summary_card(
                             }
                         })
                         .collect();
-                    format!("On · {} (others ≥{default_thr}%)", parts.join(", "))
+                    format!(
+                        "On · {} (others ≥{default_thr}%) · {reset_note}",
+                        parts.join(", ")
+                    )
                 }
             };
             kv_row(ui, palette, "Notifications", &notif_val);

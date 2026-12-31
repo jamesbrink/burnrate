@@ -236,13 +236,29 @@ fn run_async_command(cmd: &str, args: &[String]) -> Result<()> {
         "accounts" => run_accounts_command(&runtime, args),
         "insights" => {
             let mut json_out = false;
-            for arg in args {
-                match arg.as_str() {
+            let mut hosts = Vec::new();
+            let mut sync = false;
+            let mut i = 0;
+            while i < args.len() {
+                match args[i].as_str() {
                     "--json" => json_out = true,
+                    "--sync" => sync = true,
+                    "--host" => {
+                        let raw = next_arg(args, &mut i, "--host")?;
+                        for part in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                            hosts.push(part.to_string());
+                        }
+                    }
                     other => bail!("unknown flag `{other}` for `burnrate insights`"),
                 }
+                i += 1;
             }
-            let val = runtime.block_on(ipc::dispatch_request(AgentRequest::Insights))?;
+            let req = if hosts.is_empty() && !sync {
+                AgentRequest::Insights(None)
+            } else {
+                AgentRequest::Insights(Some(crate::agent_api::InsightsParams { hosts, sync }))
+            };
+            let val = runtime.block_on(ipc::dispatch_request(req))?;
             if json_out {
                 print_json(&val);
             } else {
@@ -698,6 +714,10 @@ fn run_account_update(runtime: &tokio::runtime::Runtime, args: &[String]) -> Res
                 let raw = next_arg(args, &mut i, "--notify-errors")?;
                 params.notify_on_error = Some(parse_bool(raw, "--notify-errors")?);
             }
+            "--notify-resets" => {
+                let raw = next_arg(args, &mut i, "--notify-resets")?;
+                params.notify_on_reset = Some(parse_bool(raw, "--notify-resets")?);
+            }
             "--bucket-rule" => {
                 let raw = next_arg(args, &mut i, "--bucket-rule")?;
                 params
@@ -836,6 +856,16 @@ fn run_settings_command(runtime: &tokio::runtime::Runtime, args: &[String]) -> R
                     "--notify-errors" => {
                         let raw = next_arg(rest, &mut i, "--notify-errors")?;
                         patch.notify_on_errors = Some(parse_bool(raw, "--notify-errors")?);
+                        any_change = true;
+                    }
+                    "--notify-resets" => {
+                        let raw = next_arg(rest, &mut i, "--notify-resets")?;
+                        patch.notify_on_resets = Some(parse_bool(raw, "--notify-resets")?);
+                        any_change = true;
+                    }
+                    "--sync-remotes" => {
+                        let raw = next_arg(rest, &mut i, "--sync-remotes")?;
+                        patch.sync_remote_hosts = Some(parse_bool(raw, "--sync-remotes")?);
                         any_change = true;
                     }
                     "--local-insights" => {
@@ -1456,10 +1486,11 @@ fn print_account_detail(item: &AccountStatusItem) {
         println!("AWS cats: {}", names.join(", "));
     }
     println!(
-        "Notify:   enabled={}, threshold={:?}, errors={}",
+        "Notify:   enabled={}, threshold={:?}, errors={}, resets={}",
         acc.notifications.enabled,
         acc.notifications.default_threshold_used_pct,
-        acc.notifications.notify_on_error
+        acc.notifications.notify_on_error,
+        acc.notifications.notify_on_reset
     );
     for rule in &acc.notifications.bucket_rules {
         println!(
@@ -1504,11 +1535,41 @@ fn print_insights_summary(report: &LocalUsageReport) {
         report.total_week_cost_usd,
         report.total_month_cost_usd
     );
+    if let Some(ref msg) = report.message
+        && !report.providers.is_empty()
+    {
+        println!("Note: {msg}");
+    }
     for p in &report.providers {
         println!(
             "  {:<18} today=${:.2}  7d=${:.2}  mtd=${:.2}  today_sessions={}",
             p.display_name, p.today_cost_usd, p.week_cost_usd, p.month_cost_usd, p.today_sessions
         );
+    }
+    if report.hosts.len() > 1
+        || report
+            .hosts
+            .iter()
+            .any(|h| !h.is_local || h.sync_error.is_some())
+    {
+        println!("Hosts:");
+        for h in &report.hosts {
+            let tag = if h.is_local { " (local)" } else { "" };
+            let err = h
+                .sync_error
+                .as_deref()
+                .map(|e| format!("  [sync warning: {e}]"))
+                .unwrap_or_default();
+            println!(
+                "  {:<18} today=${:.2}  7d=${:.2}  mtd=${:.2}  mtd_sessions={}{}",
+                format!("{}{tag}", h.host),
+                h.today_cost_usd,
+                h.week_cost_usd,
+                h.month_cost_usd,
+                h.month_sessions,
+                err
+            );
+        }
     }
 }
 
@@ -1517,8 +1578,8 @@ fn print_settings_summary(s: &AppSettings) {
     println!("Menu bar:         {}", s.menubar_display.label());
     println!("Default refresh:  {}s", s.default_refresh_secs);
     println!(
-        "Insights refresh: {}s (enabled={})",
-        s.insights_refresh_secs, s.local_insights
+        "Insights refresh: {}s (enabled={}, sync_remotes={})",
+        s.insights_refresh_secs, s.local_insights, s.sync_remote_hosts
     );
     println!(
         "AWS defaults:     policy={}, monthly_cap={}",
@@ -1530,8 +1591,11 @@ fn print_settings_summary(s: &AppSettings) {
         s.warning_threshold_pct, s.critical_threshold_pct
     );
     println!(
-        "Notifications:    enabled={}, default_used>={}%, errors={}",
-        s.notifications_enabled, s.default_notification_threshold_pct, s.notify_on_errors
+        "Notifications:    enabled={}, default_used>={}%, errors={}, resets={}",
+        s.notifications_enabled,
+        s.default_notification_threshold_pct,
+        s.notify_on_errors,
+        s.notify_on_resets
     );
     println!(
         "Web view:         enabled={}, listen={}:{}, refresh={}",
@@ -1617,7 +1681,7 @@ fn print_subcommand_help(cmd: &str) {
                 "      [--copilot-plan <plan>] [--notify on|off] [--notify-threshold <pct|none>]"
             );
             println!(
-                "      [--notify-errors on|off] [--bucket-rule <key>:<pct|on|off>] [--bucket-rules-json <json>]"
+                "      [--notify-errors on|off] [--notify-resets on|off] [--bucket-rule <key>:<pct|on|off>] [--bucket-rules-json <json>]"
             );
             println!(
                 "      [--secret-env <VAR> | --secret-stdin] [--secret-storage keyring|plaintext] [--json]"
@@ -1630,7 +1694,7 @@ fn print_subcommand_help(cmd: &str) {
                 "      [--aws-category <Label=Service>] [--aws-categories-json <json>] [--copy-aws-categories-from <id>]"
             );
             println!(
-                "      [--notify on|off] [--notify-threshold <pct|none>] [--notify-errors on|off]"
+                "      [--notify on|off] [--notify-threshold <pct|none>] [--notify-errors on|off] [--notify-resets on|off]"
             );
             println!(
                 "      [--bucket-rule <key>:<pct|on|off>] [--clear-bucket-rule <key>] [--bucket-rules-json <json>] [--json]"
@@ -1638,7 +1702,7 @@ fn print_subcommand_help(cmd: &str) {
             println!("  remove <id-or-label> [--json]");
             println!("  reorder <id-or-label-1> <id-or-label-2> ... [--json]");
         }
-        "insights" => println!("usage: burnrate insights [--json]"),
+        "insights" => println!("usage: burnrate insights [--host <host>] [--sync] [--json]"),
         "aws-budget" => println!("usage: burnrate aws-budget [--json]"),
         "aws-profiles" => println!("usage: burnrate aws-profiles [--json]"),
         "settings" => {
@@ -1651,10 +1715,10 @@ fn print_subcommand_help(cmd: &str) {
                 "      [--aws-cap <n>] [--warning-threshold <pct>] [--critical-threshold <pct>]"
             );
             println!(
-                "      [--notifications on|off] [--notify-threshold <pct>] [--notify-errors on|off]"
+                "      [--notifications on|off] [--notify-threshold <pct>] [--notify-errors on|off] [--notify-resets on|off]"
             );
             println!(
-                "      [--local-insights on|off] [--theme system|dark|light] [--menubar icon-only|status-badge|worst-quota]"
+                "      [--local-insights on|off] [--sync-remotes on|off] [--theme system|dark|light] [--menubar icon-only|status-badge|worst-quota]"
             );
             println!(
                 "      [--hide-dock on|off] [--start-in-tray on|off] [--open-at-login on|off]"

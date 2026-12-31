@@ -462,6 +462,9 @@ pub struct AppSettings {
     /// Refresh interval (seconds) for scriber local usage insights. Default: 10 min.
     #[serde(default = "default_insights_refresh_secs")]
     pub insights_refresh_secs: u64,
+    /// Also sync `auto_sync: true` SSH remotes configured in `~/.scriber/remotes.json`. Default: true.
+    #[serde(default = "default_true")]
+    pub sync_remote_hosts: bool,
     /// Default refresh policy for billable AWS Cost Explorer accounts. Default: Daily (24h).
     #[serde(default = "default_aws_policy")]
     pub aws_default_policy: RefreshPolicy,
@@ -484,6 +487,9 @@ pub struct AppSettings {
     /// Global switch for notifying when an account session expires or errors. Default: true.
     #[serde(default = "default_true")]
     pub notify_on_errors: bool,
+    /// Global switch for notifying when a quota window resets (scheduled or early). Default: true.
+    #[serde(default = "default_true")]
+    pub notify_on_resets: bool,
     /// Whether to automatically check GitHub Releases for updates on launch. Default: true.
     #[serde(default = "default_true")]
     pub auto_check_updates: bool,
@@ -520,6 +526,7 @@ impl Default for AppSettings {
             local_insights: true,
             default_refresh_secs: default_refresh_secs(),
             insights_refresh_secs: default_insights_refresh_secs(),
+            sync_remote_hosts: true,
             aws_default_policy: default_aws_policy(),
             aws_monthly_request_cap: default_aws_monthly_cap(),
             warning_threshold_pct: default_warning_threshold(),
@@ -527,6 +534,7 @@ impl Default for AppSettings {
             notifications_enabled: true,
             default_notification_threshold_pct: default_notification_threshold_pct(),
             notify_on_errors: true,
+            notify_on_resets: true,
             auto_check_updates: true,
             auto_install_updates: true,
             menubar_display: MenuBarDisplay::default(),
@@ -569,6 +577,9 @@ pub struct AccountNotificationConfig {
     /// Notify when this account enters an Error state (e.g. session expired).
     #[serde(default = "default_true")]
     pub notify_on_error: bool,
+    /// Notify when a quota window on this account resets (scheduled or early).
+    #[serde(default = "default_true")]
+    pub notify_on_reset: bool,
     /// Per-bucket / per-window rules (e.g., 5-hour, Weekly, Credits, model buckets).
     #[serde(default)]
     pub bucket_rules: Vec<BucketNotificationRule>,
@@ -580,6 +591,7 @@ impl Default for AccountNotificationConfig {
             enabled: true,
             default_threshold_used_pct: None,
             notify_on_error: true,
+            notify_on_reset: true,
             bucket_rules: Vec::new(),
         }
     }
@@ -1051,7 +1063,39 @@ pub struct LocalUsageReport {
     #[serde(default)]
     pub top_projects: Vec<LocalProjectCost>,
     pub combined_daily: Vec<LocalDailyUsage>,
+    #[serde(default)]
+    pub local_host: Option<String>,
+    #[serde(default)]
+    pub hosts: Vec<LocalHostUsage>,
     pub generated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalHostUsage {
+    pub host: String,
+    pub is_local: bool,
+    pub today_cost_usd: f64,
+    pub today_sessions: i64,
+    pub week_cost_usd: f64,
+    pub month_cost_usd: f64,
+    pub month_sessions: i64,
+    pub month_input_tokens: i64,
+    pub month_output_tokens: i64,
+    #[serde(default)]
+    pub month_cache_read_tokens: i64,
+    #[serde(default)]
+    pub month_cache_creation_tokens: i64,
+    #[serde(default)]
+    pub providers: Vec<String>,
+    #[serde(default)]
+    pub last_sync_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub ssh_target: Option<String>,
+    #[serde(default)]
+    pub sync_error: Option<String>,
+    #[serde(default)]
+    pub warnings: Vec<String>,
 }
 
 impl LocalUsageReport {
@@ -1150,6 +1194,8 @@ pub struct LocalProjectCost {
     pub worktree_count: usize,
     #[serde(default)]
     pub providers: Vec<String>,
+    #[serde(default)]
+    pub hosts: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -60,13 +60,23 @@ pub(crate) enum AgentRequest {
     AccountUpdate(AccountUpdateParams),
     AccountRemove(AccountIdParams),
     AccountsReorder(AccountsReorderParams),
-    Insights,
+    Insights(Option<InsightsParams>),
     AwsBudget,
     AwsProfiles,
     SettingsGet,
     SettingsUpdate(SettingsPatch),
     UpdateCheck(UpdateCheckParams),
     UpdateInstall(UpdateInstallParams),
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct InsightsParams {
+    #[serde(default)]
+    pub hosts: Vec<String>,
+    /// Explicitly run a local + configured-remote Scriber sync before reading.
+    #[serde(default)]
+    pub sync: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -262,6 +272,8 @@ pub(crate) struct AccountUpdateParams {
     #[serde(default)]
     pub notify_on_error: Option<bool>,
     #[serde(default)]
+    pub notify_on_reset: Option<bool>,
+    #[serde(default)]
     pub bucket_rules: Option<Vec<BucketNotificationRule>>,
     #[serde(default)]
     pub bucket_rule_upserts: Vec<BucketRuleUpsert>,
@@ -290,6 +302,7 @@ impl AccountUpdateParams {
             && self.notifications_enabled.is_none()
             && self.notification_threshold_used_pct.is_none()
             && self.notify_on_error.is_none()
+            && self.notify_on_reset.is_none()
             && self.bucket_rules.is_none()
             && self.bucket_rule_upserts.is_empty()
             && self.bucket_rule_removals.is_empty()
@@ -320,6 +333,7 @@ impl fmt::Debug for AccountUpdateParams {
                 &self.notification_threshold_used_pct,
             )
             .field("notify_on_error", &self.notify_on_error)
+            .field("notify_on_reset", &self.notify_on_reset)
             .field("bucket_rules", &self.bucket_rules)
             .field("bucket_rule_upserts", &self.bucket_rule_upserts)
             .field("bucket_rule_removals", &self.bucket_rule_removals)
@@ -349,6 +363,8 @@ pub(crate) struct SettingsPatch {
     #[serde(default)]
     pub insights_refresh_secs: Option<u64>,
     #[serde(default)]
+    pub sync_remote_hosts: Option<bool>,
+    #[serde(default)]
     pub aws_default_policy: Option<RefreshPolicy>,
     #[serde(default)]
     pub aws_monthly_request_cap: Option<u32>,
@@ -362,6 +378,8 @@ pub(crate) struct SettingsPatch {
     pub default_notification_threshold_pct: Option<f64>,
     #[serde(default)]
     pub notify_on_errors: Option<bool>,
+    #[serde(default)]
+    pub notify_on_resets: Option<bool>,
     #[serde(default)]
     pub auto_check_updates: Option<bool>,
     #[serde(default)]
@@ -1004,6 +1022,9 @@ async fn execute_standard(
             if let Some(notify_err) = params.notify_on_error {
                 notifications.notify_on_error = notify_err;
             }
+            if let Some(notify_reset) = params.notify_on_reset {
+                notifications.notify_on_reset = notify_reset;
+            }
             if let Some(mut replaced_rules) = params.bucket_rules {
                 validate_bucket_rules(&replaced_rules)?;
                 normalize_and_dedup_bucket_rules(&mut replaced_rules, existing.provider);
@@ -1155,8 +1176,17 @@ async fn execute_standard(
             let sync = state.cached_dashboard();
             Ok((serde_json::to_value(views)?, Some(sync)))
         }
-        AgentRequest::Insights => {
-            let report: LocalUsageReport = state.local_usage().await;
+        AgentRequest::Insights(params) => {
+            let params = params.unwrap_or_default();
+            if params.sync {
+                let _ = state.sync_local_usage(true).await;
+                let _ = state.sync_remote_hosts(true).await;
+            } else if source == "direct" {
+                // Headless CLI, MCP, and standalone `burnrate serve` without a
+                // running GUI still keep local transcripts fresh (never SSH).
+                state.ensure_local_usage_fresh().await;
+            }
+            let report: LocalUsageReport = state.read_local_usage(params.hosts).await;
             Ok((serde_json::to_value(report)?, None))
         }
         AgentRequest::AwsBudget => {
@@ -1390,6 +1420,9 @@ pub(crate) fn apply_settings_patch(settings: &mut AppSettings, patch: SettingsPa
         }
         settings.insights_refresh_secs = v;
     }
+    if let Some(v) = patch.sync_remote_hosts {
+        settings.sync_remote_hosts = v;
+    }
     if let Some(policy) = patch.aws_default_policy {
         settings.aws_default_policy = match policy {
             RefreshPolicy::Interval { seconds } => {
@@ -1432,6 +1465,9 @@ pub(crate) fn apply_settings_patch(settings: &mut AppSettings, patch: SettingsPa
     }
     if let Some(v) = patch.notify_on_errors {
         settings.notify_on_errors = v;
+    }
+    if let Some(v) = patch.notify_on_resets {
+        settings.notify_on_resets = v;
     }
     if let Some(v) = patch.auto_check_updates {
         settings.auto_check_updates = v;
@@ -2273,5 +2309,27 @@ mod tests {
         assert!(
             (aws_updated.notifications.bucket_rules[0].threshold_used_pct - 100.0).abs() < 0.01
         );
+    }
+
+    #[test]
+    fn insights_request_serde_preserves_legacy_and_filtered_wire_shapes() {
+        let legacy: AgentRequest = serde_json::from_str(r#"{"method":"insights"}"#).unwrap();
+        assert!(matches!(legacy, AgentRequest::Insights(None)));
+
+        let explicit_null: AgentRequest =
+            serde_json::from_str(r#"{"method":"insights","params":null}"#).unwrap();
+        assert!(matches!(explicit_null, AgentRequest::Insights(None)));
+
+        let filtered: AgentRequest = serde_json::from_str(
+            r#"{"method":"insights","params":{"hosts":["hal9000"],"sync":true}}"#,
+        )
+        .unwrap();
+        match filtered {
+            AgentRequest::Insights(Some(params)) => {
+                assert_eq!(params.hosts, vec!["hal9000".to_string()]);
+                assert!(params.sync);
+            }
+            other => panic!("expected filtered Insights request, got {other:?}"),
+        }
     }
 }

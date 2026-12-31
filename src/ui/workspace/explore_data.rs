@@ -2,12 +2,12 @@
 //! Group on exact indexed identities and sanitize only after forming all links.
 use super::{
     breakdown::{model_name, project_name},
-    history::Usage,
+    history::{Usage, has_host_column},
 };
 use chrono::{Local, NaiveDate};
 use rusqlite::{Connection, OpenFlags, params_from_iter};
 use scriber::filter::ResolvedFilter;
-use std::{collections::BTreeMap, path::PathBuf};
+use std::collections::BTreeMap;
 
 #[derive(Debug, Default)]
 pub struct Catalog {
@@ -22,6 +22,7 @@ pub struct Item {
     pub name: String,
     pub total: Usage,
     pub providers: Vec<(String, Usage)>,
+    pub hosts: Vec<(String, Usage)>,
     pub worktrees: Vec<(String, Usage)>,
     /// Sparse local start dates. All-time totals may include undated sessions.
     pub daily: BTreeMap<NaiveDate, Usage>,
@@ -31,37 +32,25 @@ pub struct Item {
 }
 
 pub fn load(f: &ResolvedFilter) -> anyhow::Result<Catalog> {
-    // Scriber 0.19's scriber_dir() can migrate legacy state or create a
-    // directory. Follow its search order without changing the filesystem.
-    let dir = ["SCRIBER_DIR", "CLAUDEX_DIR"]
-        .into_iter()
-        .filter_map(std::env::var_os)
-        .find(|s| !s.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| {
-            let home = dirs::home_dir()?;
-            let dir = home.join(".scriber");
-            Some(if dir.exists() {
-                dir
-            } else {
-                home.join(".claudex")
-            })
-        })
+    // Scriber's scriber_dir() can migrate legacy state or create a directory.
+    // Follow its search order read-only without changing the filesystem.
+    let dir = crate::insights::scriber_dir_readonly()
         .ok_or_else(|| anyhow::anyhow!("Missing Scriber directory"))?;
     let db = Connection::open_with_flags(dir.join("index.db"), OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     let _ = db.pragma_update(None, "cache_size", -512);
     let _ = db.pragma_update(None, "mmap_size", 0);
-    aggregate(&db, f, Local::now().date_naive())
+    let local_host = crate::insights::local_host_readonly();
+    aggregate(&db, f, Local::now().date_naive(), &local_host)
 }
 
-// Keep Codex copy ranking ahead of the date filter, as in Scriber 0.19's
-// query_model_usage. A losing copy or tokenless session can count towards
-// project activity but contributes no usage or model. DENSE_RANK gives us
-// ordered, query-local identities without passing transcript paths or session
-// IDs to Rust. No message, prompt, or attachment data is needed.
-const QUERY: &str = r#"
+// Keep Codex copy ranking ahead of the date and host filters, as in Scriber
+// 0.20's query_model_usage. A losing copy or tokenless session can count
+// towards project activity but contributes no usage or model. DENSE_RANK gives
+// us ordered, query-local identities without passing transcript paths or
+// session IDs to Rust. No message, prompt, or attachment data is needed.
+const QUERY_WITH_HOST: &str = r#"
 WITH ranked AS (
-    SELECT s.id, s.provider, s.project_name, s.worktree_name, s.first_timestamp,
+    SELECT s.id, s.host, s.provider, s.project_name, s.worktree_name, s.first_timestamp,
            s.present_on_disk, s.archived_at, s.superseded_by,
            COALESCE(CASE WHEN s.provider <> 'codex' THEN s.parent_session_id END,
                     s.session_id, s.file_path) logical_id,
@@ -74,7 +63,7 @@ WITH ranked AS (
     FROM sessions s WHERE 1=1 {scope}
 ), selected AS (
     SELECT DENSE_RANK() OVER (ORDER BY provider, project_name, logical_id) logical,
-           s.id, s.provider, s.project_name, s.worktree_name, s.usage_rank,
+           s.id, s.host, s.provider, s.project_name, s.worktree_name, s.usage_rank,
            CASE WHEN first_timestamp >= 0 AND date(first_timestamp/1000,'unixepoch','localtime') <= ?
                 THEN date(first_timestamp/1000,'unixepoch','localtime') END day
     FROM ranked s WHERE 1=1 {predicates}
@@ -84,9 +73,42 @@ SELECT s.logical, s.provider, s.project_name, s.worktree_name, s.day,
        COALESCE(SUM(t.cost_usd),0), COALESCE(SUM(t.input_tokens),0), COALESCE(SUM(t.output_tokens),0),
        COALESCE(SUM(t.cache_read_tokens),0), COALESCE(SUM(t.cache_creation_tokens),0),
        SUM(t.cache_write_reported), SUM(t.cache_write_unreported),
-       COUNT(t.session_id) - COUNT(t.cache_write_reported)
+       COUNT(t.session_id) - COUNT(t.cache_write_reported),
+       s.host
 FROM selected s LEFT JOIN token_usage t ON s.usage_rank = 1 AND t.session_id = s.id
-GROUP BY s.logical, s.provider, s.project_name, s.worktree_name, s.day, model_id
+GROUP BY s.logical, s.host, s.provider, s.project_name, s.worktree_name, s.day, model_id
+ORDER BY s.logical
+"#;
+
+const QUERY_NO_HOST: &str = r#"
+WITH ranked AS (
+    SELECT s.id, '' AS host, s.provider, s.project_name, s.worktree_name, s.first_timestamp,
+           s.present_on_disk, s.archived_at, s.superseded_by,
+           COALESCE(CASE WHEN s.provider <> 'codex' THEN s.parent_session_id END,
+                    s.session_id, s.file_path) logical_id,
+           CASE WHEN s.provider = 'codex' THEN ROW_NUMBER() OVER (
+               PARTITION BY s.provider, s.project_name, COALESCE(s.source_key, s.session_id, s.file_path)
+               ORDER BY COALESCE((SELECT SUM(input_tokens + output_tokens + cache_read_tokens + cache_creation_tokens)
+                                  FROM token_usage WHERE session_id = s.id), 0) DESC,
+                        COALESCE(s.last_timestamp, s.first_timestamp, 0) DESC, s.id DESC
+           ) ELSE 1 END AS usage_rank
+    FROM sessions s WHERE 1=1 {scope}
+), selected AS (
+    SELECT DENSE_RANK() OVER (ORDER BY provider, project_name, logical_id) logical,
+           s.id, s.host, s.provider, s.project_name, s.worktree_name, s.usage_rank,
+           CASE WHEN first_timestamp >= 0 AND date(first_timestamp/1000,'unixepoch','localtime') <= ?
+                THEN date(first_timestamp/1000,'unixepoch','localtime') END day
+    FROM ranked s WHERE 1=1 {predicates}
+)
+SELECT s.logical, s.provider, s.project_name, s.worktree_name, s.day,
+       CASE WHEN t.session_id IS NOT NULL THEN COALESCE(t.model,'') END AS model_id,
+       COALESCE(SUM(t.cost_usd),0), COALESCE(SUM(t.input_tokens),0), COALESCE(SUM(t.output_tokens),0),
+       COALESCE(SUM(t.cache_read_tokens),0), COALESCE(SUM(t.cache_creation_tokens),0),
+       SUM(t.cache_write_reported), SUM(t.cache_write_unreported),
+       COUNT(t.session_id) - COUNT(t.cache_write_reported),
+       s.host
+FROM selected s LEFT JOIN token_usage t ON s.usage_rank = 1 AND t.session_id = s.id
+GROUP BY s.logical, s.host, s.provider, s.project_name, s.worktree_name, s.day, model_id
 ORDER BY s.logical
 "#;
 
@@ -112,17 +134,29 @@ struct Group {
     total: Counter,
     daily: BTreeMap<NaiveDate, Counter>,
     providers: BTreeMap<String, Counter>,
+    hosts: BTreeMap<String, Counter>,
     worktrees: BTreeMap<String, Counter>,
 }
 
 impl Group {
-    fn add(&mut self, logical: i64, day: Option<NaiveDate>, provider: &str, usage: Usage) {
+    fn add(
+        &mut self,
+        logical: i64,
+        day: Option<NaiveDate>,
+        provider: &str,
+        host: &str,
+        usage: Usage,
+    ) {
         self.total.add(logical, usage);
         if let Some(date) = day {
             self.daily.entry(date).or_default().add(logical, usage);
         }
         self.providers
             .entry(provider.to_owned())
+            .or_default()
+            .add(logical, usage);
+        self.hosts
+            .entry(host.to_owned())
             .or_default()
             .add(logical, usage);
     }
@@ -132,6 +166,7 @@ impl Group {
             .into_iter()
             .map(|(id, c)| (id, c.usage))
             .collect();
+        let mut hosts: Vec<_> = self.hosts.into_iter().map(|(h, c)| (h, c.usage)).collect();
         let mut names = BTreeMap::new();
         let mut worktrees: Vec<_> = self
             .worktrees
@@ -139,6 +174,7 @@ impl Group {
             .map(|(label, c)| (unique_name(&mut names, project_name(&label)), c.usage))
             .collect();
         sort_usage(&mut providers);
+        sort_usage(&mut hosts);
         sort_usage(&mut worktrees);
         Item {
             name,
@@ -149,6 +185,7 @@ impl Group {
                 .map(|(date, c)| (date, c.usage))
                 .collect(),
             providers,
+            hosts,
             worktrees,
             related: Vec::new(),
         }
@@ -201,17 +238,34 @@ fn ranked_items(
         .unzip()
 }
 
-fn aggregate(db: &Connection, f: &ResolvedFilter, today: NaiveDate) -> anyhow::Result<Catalog> {
+fn aggregate(
+    db: &Connection,
+    f: &ResolvedFilter,
+    today: NaiveDate,
+    local_host: &str,
+) -> anyhow::Result<Catalog> {
+    let has_host = has_host_column(db);
     // Provider is a partition key, so it can safely narrow the ranking scan.
-    // Date, model, and retention filters must apply after ranking.
+    // Date, host, model, and retention filters must apply after ranking.
     let mut selection = f.clone();
+    if !has_host && !selection.hosts.is_empty() {
+        if !selection.includes_host("", local_host) {
+            return Ok(Catalog::default());
+        }
+        selection.hosts.clear();
+    }
     let (scope, mut binds) = ResolvedFilter {
         providers: std::mem::take(&mut selection.providers),
         ..Default::default()
     }
-    .sql_predicates("s");
-    let (pred, params) = selection.sql_predicates("s");
-    let sql = QUERY
+    .sql_predicates_for_local_host("s", local_host);
+    let (pred, params) = selection.sql_predicates_for_local_host("s", local_host);
+    let template = if has_host {
+        QUERY_WITH_HOST
+    } else {
+        QUERY_NO_HOST
+    };
+    let sql = template
         .replace("{scope}", &scope)
         .replace("{predicates}", &pred);
     let mut stmt = db.prepare(&sql)?;
@@ -231,6 +285,12 @@ fn aggregate(db: &Connection, f: &ResolvedFilter, today: NaiveDate) -> anyhow::R
             .map(|s| s.parse::<NaiveDate>())
             .transpose()?;
         let model: Option<String> = row.get(5)?;
+        let raw_host: String = row.get(14)?;
+        let host = if raw_host.is_empty() {
+            local_host
+        } else {
+            raw_host.as_str()
+        };
         let usage = Usage {
             cost_usd: row.get(6)?,
             tokens: [row.get(7)?, row.get(8)?, row.get(9)?, row.get(10)?],
@@ -238,7 +298,7 @@ fn aggregate(db: &Connection, f: &ResolvedFilter, today: NaiveDate) -> anyhow::R
             coverage: super::history::read_coverage(row, 11)?,
         };
         let group = projects.entry(project.clone()).or_default();
-        group.add(logical, day, &provider, usage);
+        group.add(logical, day, &provider, host, usage);
         let worktree = worktree.filter(|s| !s.is_empty());
         if let Some(wt) = &worktree {
             group
@@ -253,9 +313,9 @@ fn aggregate(db: &Connection, f: &ResolvedFilter, today: NaiveDate) -> anyhow::R
             models
                 .entry(model.clone())
                 .or_default()
-                .add(logical, day, &provider, usage);
+                .add(logical, day, &provider, host, usage);
             let pair = pairs.entry((project, model)).or_default();
-            pair.add(logical, day, &provider, usage);
+            pair.add(logical, day, &provider, host, usage);
             if let Some(wt) = worktree {
                 pair.worktrees.entry(wt).or_default().add(logical, usage);
             }
@@ -382,7 +442,8 @@ mod tests {
             (7,NULL,1,1,1,1,1);
             UPDATE token_usage SET cache_write_reported=2,cache_write_unreported=1 WHERE session_id IN (1,4,5);")?;
         let f = ResolvedFilter::default();
-        let catalog = aggregate(&db, &f, today)?;
+        let local_host = store.local_host().to_string();
+        let catalog = aggregate(&db, &f, today, &local_host)?;
         assert_eq!(catalog.projects.len(), 2);
         let project = &catalog.projects[0];
         assert_eq!(
@@ -441,8 +502,12 @@ mod tests {
                 until_ms: Some(noon),
                 ..Default::default()
             },
+            ResolvedFilter {
+                hosts: vec![local_host.clone()],
+                ..Default::default()
+            },
         ] {
-            let c = aggregate(&db, &f, today)?;
+            let c = aggregate(&db, &f, today, &local_host)?;
             let expected = store.query_model_usage(None, &f)?;
             assert_eq!(expected.len(), c.models.len());
             for (reference, model) in expected.into_iter().zip(c.models) {

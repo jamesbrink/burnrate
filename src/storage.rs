@@ -21,7 +21,7 @@ use crate::{
     },
 };
 
-const LATEST_SCHEMA_VERSION: i64 = 9;
+const LATEST_SCHEMA_VERSION: i64 = 10;
 
 #[derive(Debug, Clone)]
 pub(crate) struct PersistedSnapshot {
@@ -556,6 +556,20 @@ fn run_migrations(conn: &mut Connection) -> Result<()> {
         )?;
         tx.commit()?;
     }
+    if version < 10 {
+        let tx = conn.transaction()?;
+        tx.execute_batch(
+            r#"
+            ALTER TABLE app_settings ADD COLUMN notify_on_resets INTEGER NOT NULL DEFAULT 1
+                CHECK (notify_on_resets IN (0, 1));
+            ALTER TABLE app_settings ADD COLUMN sync_remote_hosts INTEGER NOT NULL DEFAULT 1
+                CHECK (sync_remote_hosts IN (0, 1));
+
+            PRAGMA user_version = 10;
+            "#,
+        )?;
+        tx.commit()?;
+    }
     Ok(())
 }
 
@@ -624,7 +638,9 @@ fn load_settings(conn: &Connection) -> Result<AppSettings> {
                 web_server_enabled,
                 web_server_bind,
                 web_server_port,
-                web_server_allow_refresh
+                web_server_allow_refresh,
+                notify_on_resets,
+                sync_remote_hosts
             FROM app_settings
             WHERE id = 1
             "#,
@@ -654,6 +670,8 @@ fn load_settings(conn: &Connection) -> Result<AppSettings> {
                     row.get::<_, String>(20)?,
                     row.get::<_, i64>(21)?,
                     row.get::<_, i64>(22)?,
+                    row.get::<_, i64>(23)?,
+                    row.get::<_, i64>(24)?,
                 ))
             },
         )
@@ -683,6 +701,8 @@ fn load_settings(conn: &Connection) -> Result<AppSettings> {
         web_server_bind,
         web_server_port,
         web_server_allow_refresh,
+        notify_on_resets,
+        sync_remote_hosts,
     )) = row
     else {
         return Ok(AppSettings::default());
@@ -697,6 +717,7 @@ fn load_settings(conn: &Connection) -> Result<AppSettings> {
         local_insights: int_to_bool(local_insights),
         default_refresh_secs: default_refresh_secs.max(60) as u64,
         insights_refresh_secs: insights_refresh_secs.max(60) as u64,
+        sync_remote_hosts: int_to_bool(sync_remote_hosts),
         aws_default_policy: serde_json::from_str(&aws_default_policy_json)
             .unwrap_or_else(|_| AppSettings::default().aws_default_policy),
         aws_monthly_request_cap: aws_monthly_request_cap.max(0) as u32,
@@ -705,6 +726,7 @@ fn load_settings(conn: &Connection) -> Result<AppSettings> {
         notifications_enabled: int_to_bool(notifications_enabled),
         default_notification_threshold_pct: default_notification_threshold_pct.clamp(1.0, 100.0),
         notify_on_errors: int_to_bool(notify_on_errors),
+        notify_on_resets: int_to_bool(notify_on_resets),
         auto_check_updates: int_to_bool(auto_check_updates),
         auto_install_updates: int_to_bool(auto_install_updates),
         menubar_display: from_wire(&menubar_display).unwrap_or_default(),
@@ -864,9 +886,11 @@ fn save_config_tx(tx: &Transaction<'_>, config: &AppConfig) -> Result<()> {
             web_server_enabled,
             web_server_bind,
             web_server_port,
-            web_server_allow_refresh
+            web_server_allow_refresh,
+            notify_on_resets,
+            sync_remote_hosts
         )
-        VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23)
+        VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25)
         ON CONFLICT(id) DO UPDATE SET
             hide_from_dock = excluded.hide_from_dock,
             start_in_tray = excluded.start_in_tray,
@@ -890,7 +914,9 @@ fn save_config_tx(tx: &Transaction<'_>, config: &AppConfig) -> Result<()> {
             web_server_enabled = excluded.web_server_enabled,
             web_server_bind = excluded.web_server_bind,
             web_server_port = excluded.web_server_port,
-            web_server_allow_refresh = excluded.web_server_allow_refresh
+            web_server_allow_refresh = excluded.web_server_allow_refresh,
+            notify_on_resets = excluded.notify_on_resets,
+            sync_remote_hosts = excluded.sync_remote_hosts
         "#,
         params![
             bool_to_int(config.settings.hide_from_dock),
@@ -916,6 +942,8 @@ fn save_config_tx(tx: &Transaction<'_>, config: &AppConfig) -> Result<()> {
             config.settings.web_server_bind,
             i64::from(config.settings.web_server_port),
             bool_to_int(config.settings.web_server_allow_refresh),
+            bool_to_int(config.settings.notify_on_resets),
+            bool_to_int(config.settings.sync_remote_hosts),
         ],
     )?;
 
@@ -1269,6 +1297,7 @@ mod tests {
             enabled: false,
             default_threshold_used_pct: Some(75.0),
             notify_on_error: false,
+            notify_on_reset: false,
             bucket_rules: vec![BucketNotificationRule {
                 bucket_key: "weekly".to_string(),
                 label: "Weekly".to_string(),
@@ -1606,17 +1635,21 @@ mod tests {
             .unwrap()
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 9);
+        assert_eq!(version, LATEST_SCHEMA_VERSION);
         let mut cfg = store.load_config().unwrap();
         assert!(!cfg.settings.web_server_enabled);
         assert_eq!(cfg.settings.web_server_bind, "127.0.0.1");
         assert_eq!(cfg.settings.web_server_port, 8765);
         assert!(cfg.settings.web_server_allow_refresh);
+        assert!(cfg.settings.notify_on_resets);
+        assert!(cfg.settings.sync_remote_hosts);
 
         cfg.settings.web_server_enabled = true;
         cfg.settings.web_server_bind = "0.0.0.0".into();
         cfg.settings.web_server_port = 9090;
         cfg.settings.web_server_allow_refresh = false;
+        cfg.settings.notify_on_resets = false;
+        cfg.settings.sync_remote_hosts = false;
         store.save_config(&cfg).unwrap();
         drop(store);
 
@@ -1626,5 +1659,7 @@ mod tests {
         assert_eq!(loaded.web_server_bind, "0.0.0.0");
         assert_eq!(loaded.web_server_port, 9090);
         assert!(!loaded.web_server_allow_refresh);
+        assert!(!loaded.notify_on_resets);
+        assert!(!loaded.sync_remote_hosts);
     }
 }

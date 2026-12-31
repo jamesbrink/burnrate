@@ -406,8 +406,17 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "burnrate_insights",
-            "description": "Collect scriber-powered local coding-agent usage insights across 21 local harnesses (today/7d/MTD cost, tokens, cache hit rate, top projects & tools).",
-            "inputSchema": { "type": "object", "properties": {} },
+            "description": "Read scriber-powered coding-agent usage insights across 21 harnesses and configured multi-host remotes (today/7d/MTD cost, tokens, cache hit rate, top projects & tools, per-host breakdown).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "hosts": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Optional list of host labels to filter by (omit for all hosts)."
+                    }
+                }
+            },
             "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false }
         },
         {
@@ -491,6 +500,7 @@ fn tool_definitions() -> Value {
                     "notificationsEnabled": { "type": "boolean" },
                     "notificationThresholdUsedPct": { "type": "number" },
                     "notifyOnError": { "type": "boolean" },
+                    "notifyOnReset": { "type": "boolean" },
                     "bucketRules": { "type": "array", "description": "Per-quota-bucket notification rules ({ bucketKey, label, enabled, thresholdUsedPct })." }
                 }
             },
@@ -517,6 +527,7 @@ fn tool_definitions() -> Value {
                     "notificationsEnabled": { "type": "boolean" },
                     "notificationThresholdUsedPct": { "type": ["number", "null"] },
                     "notifyOnError": { "type": "boolean" },
+                    "notifyOnReset": { "type": "boolean" },
                     "bucketRules": { "type": "array", "description": "Replace all per-bucket notification rules." },
                     "bucketRuleUpserts": { "type": "array", "description": "Add or update specific per-bucket notification rules." },
                     "bucketRuleRemovals": { "type": "array", "items": { "type": "string" }, "description": "Remove per-bucket rules by bucketKey or label." }
@@ -561,6 +572,7 @@ fn tool_definitions() -> Value {
                 "properties": {
                     "defaultRefreshSecs": { "type": "integer", "minimum": 60 },
                     "insightsRefreshSecs": { "type": "integer", "minimum": 60 },
+                    "syncRemoteHosts": { "type": "boolean" },
                     "awsDefaultPolicy": { "type": "string" },
                     "awsMonthlyRequestCap": { "type": "integer", "minimum": 1, "maximum": 500 },
                     "warningThresholdPct": { "type": "number" },
@@ -568,6 +580,7 @@ fn tool_definitions() -> Value {
                     "notificationsEnabled": { "type": "boolean" },
                     "defaultNotificationThresholdPct": { "type": "number" },
                     "notifyOnErrors": { "type": "boolean" },
+                    "notifyOnResets": { "type": "boolean" },
                     "localInsights": { "type": "boolean" },
                     "theme": { "type": "string", "enum": ["system", "dark", "light"] },
                     "menubarDisplay": { "type": "string", "enum": ["icon-only", "status-badge", "worst-quota"] },
@@ -599,7 +612,16 @@ fn build_tool_request(name: &str, args: &Value) -> Result<AgentRequest> {
             let id = require_str(args, "id")?;
             Ok(AgentRequest::AccountGet(AccountIdParams { id }))
         }
-        "burnrate_insights" => Ok(AgentRequest::Insights),
+        "burnrate_insights" => {
+            let hosts = opt_string_vec(args, "hosts")?.unwrap_or_default();
+            if hosts.is_empty() {
+                Ok(AgentRequest::Insights(None))
+            } else {
+                Ok(AgentRequest::Insights(Some(
+                    crate::agent_api::InsightsParams { hosts, sync: false },
+                )))
+            }
+        }
         "burnrate_aws_budget" => Ok(AgentRequest::AwsBudget),
         "burnrate_aws_profiles" => Ok(AgentRequest::AwsProfiles),
         "burnrate_get_settings" => Ok(AgentRequest::SettingsGet),
@@ -658,6 +680,9 @@ fn build_tool_request(name: &str, args: &Value) -> Result<AgentRequest> {
             if let Some(on_err) = opt_bool(args, "notifyOnError")? {
                 notifications.notify_on_error = on_err;
             }
+            if let Some(on_reset) = opt_bool(args, "notifyOnReset")? {
+                notifications.notify_on_reset = on_reset;
+            }
             if let Some(rules) = opt_json_vec::<BucketNotificationRule>(args, "bucketRules")? {
                 notifications.bucket_rules = rules;
             }
@@ -710,6 +735,7 @@ fn build_tool_request(name: &str, args: &Value) -> Result<AgentRequest> {
             let notification_threshold_used_pct =
                 opt_nullable_f64(args, "notificationThresholdUsedPct")?;
             let notify_on_error = opt_bool(args, "notifyOnError")?;
+            let notify_on_reset = opt_bool(args, "notifyOnReset")?;
             let bucket_rules = opt_json_vec::<BucketNotificationRule>(args, "bucketRules")?;
             let bucket_rule_upserts =
                 opt_json_vec::<BucketRuleUpsert>(args, "bucketRuleUpserts")?.unwrap_or_default();
@@ -733,6 +759,7 @@ fn build_tool_request(name: &str, args: &Value) -> Result<AgentRequest> {
                 notifications_enabled,
                 notification_threshold_used_pct,
                 notify_on_error,
+                notify_on_reset,
                 bucket_rules,
                 bucket_rule_upserts,
                 bucket_rule_removals,
@@ -801,6 +828,7 @@ fn build_tool_request(name: &str, args: &Value) -> Result<AgentRequest> {
                 auto_install_updates: None,
                 default_refresh_secs,
                 insights_refresh_secs,
+                sync_remote_hosts: opt_bool(args, "syncRemoteHosts")?,
                 aws_default_policy,
                 aws_monthly_request_cap,
                 warning_threshold_pct: opt_f64(args, "warningThresholdPct")?,
@@ -811,6 +839,7 @@ fn build_tool_request(name: &str, args: &Value) -> Result<AgentRequest> {
                     "defaultNotificationThresholdPct",
                 )?,
                 notify_on_errors: opt_bool(args, "notifyOnErrors")?,
+                notify_on_resets: opt_bool(args, "notifyOnResets")?,
                 local_insights: opt_bool(args, "localInsights")?,
                 theme,
                 menubar_display,
