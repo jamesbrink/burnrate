@@ -1,4 +1,4 @@
-//! Local coding agent harnesses discovered via `scriber 0.20`'s standard
+//! Local coding agent harnesses discovered via `scriber 0.22`'s standard
 //! roots and `~/.scriber/config.json`: Gemini CLI, Pi, OMP (Oh My Pi),
 //! OpenCode, Cline, Roo Code, and OpenClaw.
 
@@ -41,7 +41,7 @@ pub(crate) fn detect_provider(provider: ProviderKind) -> Option<AccountConfig> {
     let sources = scriber::config::source_config().unwrap_or_default();
     let configured = scriber::providers::all_configured(&sources).ok()?;
 
-    // Derive discovery directly from Scriber 0.20's provider roots (including
+    // Derive discovery directly from Scriber 0.22's provider roots (including
     // alternate IDE installs like Cursor/Insiders/VSCodium/Windsurf/Antigravity,
     // XDG paths, and `~/.scriber/config.json` session_dirs) so Burnrate never
     // diverges from Scriber or creates empty $0 cards.

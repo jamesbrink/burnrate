@@ -25,7 +25,7 @@ Paths below are relative to `src/`.
 | Automation | `agent_api.rs` serves `cli.rs`, `ipc.rs` and `mcp.rs`. See `debug.rs` for diagnostics and `agent_skill.rs` for the CLI link and skill installer. |
 | State | `models.rs` defines settings, policies and snapshots. `state.rs` coordinates detection, account changes, refreshes, sign-in and insights independently of the UI. |
 | Providers | `providers/mod.rs` manages 18 providers, discovery, schedules and caching. Keep parsing in each provider module, interactive auth in `providers/login.rs` and secrets in `key_store.rs`. |
-| Insights | `insights.rs` aggregates 21 local sources in the background. Group by provider and canonical project across worktrees. Label costs as estimated API equivalents. Never attribute shared history to one account. |
+| Insights | `insights.rs` aggregates 24 local sources in the background. Group by provider and canonical project across worktrees. Label costs as estimated API equivalents. Never attribute shared history to one account. |
 | Views | `ui/mod.rs` owns the dashboard, HUD and native dialogs. Reuse the theme, icons, formatters and widgets under `ui/`. |
 | OS integration | `tray.rs` handles the menu bar, Dock policy and Linux ksni tray. `autostart.rs` manages login items. Preserve startup seeding, hysteresis, reset deduplication and error cooldowns in `notifications.rs`. |
 | Updates | Preserve the download allowlist, checksums, macOS signature and team checks, Linux ELF architecture validation and rollback in `updater.rs`. |
@@ -42,7 +42,7 @@ The production interface lives in `src/ui/workspace/`. Use isolated `BURNRATE_CO
 
 - **AWS** · Default to a 24-hour interval. Cache snapshots across restarts. Global refresh skips billable Cost Explorer calls. Only a scheduled fetch or explicit account fetch may poll. Enforce the monthly cap (default 60) before each page, including pagination.
 - **Storage** · `config.rs` and `storage.rs` use private SQLite files, WAL and schema v10. Preserve migrations and legacy import. Use `ConfigStore::update_config_atomic` with `BEGIN IMMEDIATE`. Keep keyring I/O and discovery outside write locks. Synchronize external changes via `PRAGMA data_version` under the config lock.
-- **Dependencies** · Move Scriber and the exact `rusqlite` pin together. Scriber 0.20.0 uses `rusqlite =0.39.0`. Conflicting versions cannot link `libsqlite3-sys`. Keep the packaged Darwin linker at `/usr/bin/cc` in `.cargo/config.toml` and let Nix override it.
+- **Dependencies** · Move Scriber and the exact `rusqlite` pin together. Scriber 0.22.1 uses `rusqlite =0.39.0`. Conflicting versions cannot link `libsqlite3-sys`. Keep the packaged Darwin linker at `/usr/bin/cc` in `.cargo/config.toml` and let Nix override it.
 - **Credentials** · Use the OS keyring by default, plaintext only by explicit opt-in. Preserve isolated managed CLI directories, strip `CREDENTIAL_ENV_OVERRIDES` from provider subprocesses and redact data through `AccountView`. Never log credentials.
 - **IPC and MCP** · Keep the Unix socket at mode `0600`, verify peer UIDs on both sides and bound concurrency. Fall back to direct state only before connection. Never replay a request after a connected failure. Reject MCP `endpointOverride`, arbitrary `secretEnv` and a zero `awsMonthlyRequestCap`.
 - **HUD sizing** · Derive the scroll ceiling from `max_hud_height` and natural height from `scroll_out.content_size.y`. Using available height creates resize feedback. Keep the expand/collapse regression in `src/ui/layout_tests.rs` passing.

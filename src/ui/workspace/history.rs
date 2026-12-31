@@ -1,7 +1,7 @@
-//! Daily totals by local session start. Scriber 0.20's timeline groups by last
+//! Daily totals by local session start. Scriber 0.22's timeline groups by last
 //! activity in UTC, whereas project, model and session queries filter by start.
 //! Use a read-only aggregate to keep the chart and those queries on one basis,
-//! with full Schema v13 multi-host support and pre-v13 fallback.
+//! with Schema v14 materialized rollup fast paths and v13/pre-v13 fallbacks.
 use super::*;
 use chrono::{Days, NaiveDate};
 use models::ProviderKind;
@@ -158,10 +158,73 @@ fn provider_id(id: &str) -> &str {
     }
 }
 
-// Match Scriber 0.20's ranked_usage_sessions logic. Rank Codex rollout copies
-// across all hosts before filtering by host or day so duplicated rollouts never
-// double-count. Filter by host BEFORE `LAG(day)` so cross-day repeat subtraction
-// stays scoped to the selected host. Only date, provider, count and sum leave SQLite.
+// Schema v14 fast paths: read materialized per-session token/cost/coverage
+// rollups, `is_usage_primary`, and `logical_session_key` directly from
+// `sessions` with zero `token_usage` scan and zero `ROW_NUMBER()` ranking.
+const DAILY_V14_WITH_HOST: &str = r#"
+WITH scoped AS (
+    SELECT s.provider, s.project_name, s.logical_session_key,
+           CASE WHEN s.first_timestamp >= 0 AND date(s.first_timestamp/1000,'unixepoch','localtime') <= ?1
+           THEN date(s.first_timestamp/1000,'unixepoch','localtime') END day,
+           s.is_usage_primary,
+           s.total_cost_usd, s.total_input_tokens, s.total_output_tokens,
+           s.total_cache_read_tokens, s.total_cache_creation_tokens,
+           s.cw_reported, s.cw_unreported, s.cw_unknown
+    FROM sessions s
+    WHERE s.superseded_by IS NULL AND (?2 IS NULL OR s.host = ?2)
+), appearances AS (
+    SELECT provider, day,
+           SUM(CASE WHEN is_usage_primary = 1 THEN total_cost_usd ELSE 0.0 END) cost,
+           SUM(total_input_tokens) FILTER (WHERE is_usage_primary = 1) inp,
+           SUM(total_output_tokens) FILTER (WHERE is_usage_primary = 1) outp,
+           SUM(total_cache_read_tokens) FILTER (WHERE is_usage_primary = 1) reads,
+           SUM(total_cache_creation_tokens) FILTER (WHERE is_usage_primary = 1) writes,
+           SUM(cw_reported) FILTER (WHERE is_usage_primary = 1) reported,
+           SUM(cw_unreported) FILTER (WHERE is_usage_primary = 1) unreported,
+           SUM(cw_unknown) FILTER (WHERE is_usage_primary = 1) unknown_rows,
+           LAG(day) OVER (PARTITION BY project_name, logical_session_key ORDER BY day NULLS LAST) prior
+    FROM scoped GROUP BY provider, project_name, logical_session_key, day
+)
+SELECT provider, day, COUNT(*), SUM(cost), prior, COALESCE(SUM(inp), 0), COALESCE(SUM(outp), 0),
+       COALESCE(SUM(reads), 0), COALESCE(SUM(writes), 0),
+       SUM(reported), SUM(unreported), SUM(unknown_rows)
+FROM appearances GROUP BY provider, day, prior
+"#;
+
+const DAILY_V14_BY_HOST: &str = r#"
+WITH scoped AS (
+    SELECT s.host, s.provider, s.project_name, s.logical_session_key,
+           CASE WHEN s.first_timestamp >= 0 AND date(s.first_timestamp/1000,'unixepoch','localtime') <= ?1
+           THEN date(s.first_timestamp/1000,'unixepoch','localtime') END day,
+           s.is_usage_primary,
+           s.total_cost_usd, s.total_input_tokens, s.total_output_tokens,
+           s.total_cache_read_tokens, s.total_cache_creation_tokens,
+           s.cw_reported, s.cw_unreported, s.cw_unknown
+    FROM sessions s
+    WHERE s.superseded_by IS NULL
+), appearances AS (
+    SELECT host, day,
+           SUM(CASE WHEN is_usage_primary = 1 THEN total_cost_usd ELSE 0.0 END) cost,
+           SUM(total_input_tokens) FILTER (WHERE is_usage_primary = 1) inp,
+           SUM(total_output_tokens) FILTER (WHERE is_usage_primary = 1) outp,
+           SUM(total_cache_read_tokens) FILTER (WHERE is_usage_primary = 1) reads,
+           SUM(total_cache_creation_tokens) FILTER (WHERE is_usage_primary = 1) writes,
+           SUM(cw_reported) FILTER (WHERE is_usage_primary = 1) reported,
+           SUM(cw_unreported) FILTER (WHERE is_usage_primary = 1) unreported,
+           SUM(cw_unknown) FILTER (WHERE is_usage_primary = 1) unknown_rows,
+           LAG(day) OVER (PARTITION BY host, project_name, logical_session_key ORDER BY day NULLS LAST) prior
+    FROM scoped GROUP BY host, provider, project_name, logical_session_key, day
+)
+SELECT host, day, COUNT(*), SUM(cost), prior, COALESCE(SUM(inp), 0), COALESCE(SUM(outp), 0),
+       COALESCE(SUM(reads), 0), COALESCE(SUM(writes), 0),
+       SUM(reported), SUM(unreported), SUM(unknown_rows)
+FROM appearances GROUP BY host, day, prior
+"#;
+
+// Legacy v13 fallback: rank Codex rollout copies across all hosts before
+// filtering by host or day so duplicated rollouts never double-count. Filter by
+// host BEFORE `LAG(day)` so cross-day repeat subtraction stays scoped to the
+// selected host. Only date, provider, count and sum leave SQLite.
 const DAILY_WITH_HOST: &str = r#"
 WITH usage AS (
     SELECT session_id, SUM(cost_usd) cost, SUM(input_tokens) inp, SUM(output_tokens) outp,
@@ -284,6 +347,43 @@ pub(super) fn has_host_column(db: &Connection) -> bool {
     rows.flatten().any(|col| col == "host")
 }
 
+/// True when the Scriber index is at Schema v14+ with materialized per-session
+/// token/cost/coverage rollups, `is_usage_primary`, and `logical_session_key`.
+pub(super) fn has_v14_rollups(db: &Connection) -> bool {
+    let schema_ver: i64 = db
+        .query_row(
+            "SELECT CAST(value AS INTEGER) FROM meta WHERE key = 'schema_version'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap_or(0);
+    if schema_ver < 14 {
+        return false;
+    }
+    let Ok(mut stmt) = db.prepare("PRAGMA table_info(sessions)") else {
+        return false;
+    };
+    let Ok(rows) = stmt.query_map([], |row| row.get::<_, String>(1)) else {
+        return false;
+    };
+    let cols: std::collections::HashSet<String> = rows.flatten().collect();
+    [
+        "host",
+        "is_usage_primary",
+        "logical_session_key",
+        "total_cost_usd",
+        "total_input_tokens",
+        "total_output_tokens",
+        "total_cache_creation_tokens",
+        "total_cache_read_tokens",
+        "cw_reported",
+        "cw_unreported",
+        "cw_unknown",
+    ]
+    .iter()
+    .all(|col| cols.contains(*col))
+}
+
 // Scriber counts known samples, but unknown coverage is counted per legacy row.
 // A tokenless session adds neither missing samples nor legacy rows.
 pub(super) fn read_coverage(
@@ -363,7 +463,8 @@ fn aggregate(
     host_filter: Option<&str>,
     local_host: &str,
 ) -> anyhow::Result<History> {
-    let has_host = has_host_column(db);
+    let has_v14 = has_v14_rollups(db);
+    let has_host = has_v14 || has_host_column(db);
     let today_str = today.to_string();
     let mut first = today - Days::new(13);
 
@@ -381,8 +482,19 @@ fn aggregate(
         ))
     };
 
+    let daily_with_host_sql = if has_v14 {
+        DAILY_V14_WITH_HOST
+    } else {
+        DAILY_WITH_HOST
+    };
+    let daily_by_host_sql = if has_v14 {
+        DAILY_V14_BY_HOST
+    } else {
+        DAILY_BY_HOST
+    };
+
     let host_values = if has_host {
-        let mut stmt = db.prepare(DAILY_BY_HOST)?;
+        let mut stmt = db.prepare(daily_by_host_sql)?;
         let rows = stmt.query_map([&today_str], parse_row)?;
         collect_rows(rows, &mut first)?
     } else {
@@ -390,7 +502,7 @@ fn aggregate(
     };
 
     let provider_values = if has_host {
-        let mut stmt = db.prepare(DAILY_WITH_HOST)?;
+        let mut stmt = db.prepare(daily_with_host_sql)?;
         let rows = stmt.query_map(params![&today_str, host_filter], parse_row)?;
         collect_rows(rows, &mut first)?
     } else if host_filter.is_some_and(|h| !h.is_empty()) {
@@ -402,7 +514,7 @@ fn aggregate(
     };
 
     let all_host_values = if has_host && host_filter.is_some() {
-        let mut stmt = db.prepare(DAILY_WITH_HOST)?;
+        let mut stmt = db.prepare(daily_with_host_sql)?;
         let rows = stmt.query_map(params![&today_str, Option::<&str>::None], parse_row)?;
         Some(collect_rows(rows, &mut first)?)
     } else {
@@ -425,7 +537,13 @@ fn aggregate(
                 .find(|p| p.as_str() == key);
             let name = provider.map_or_else(
                 || match key.as_str() {
+                    "kilo" => "Kilo Code".to_owned(),
+                    "droid" => "Factory Droid".to_owned(),
+                    "vibe" => "Mistral Vibe".to_owned(),
                     "openhands" => "OpenHands".to_owned(),
+                    "qwen" => "Qwen Code".to_owned(),
+                    "continue" => "Continue".to_owned(),
+                    "aider" => "Aider".to_owned(),
                     _ => {
                         let mut s = key.clone();
                         if let Some(initial) = s.get_mut(..1) {
@@ -649,5 +767,107 @@ mod tests {
 
         let local = aggregate(&db, today, Some(""), "halcyon").unwrap();
         assert_eq!(local.total(Period::Week, &local.combined).cost_usd, 15.);
+    }
+
+    #[test]
+    fn v14_rollups_match_legacy_aggregation_across_hosts_and_new_harnesses() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("index.db");
+        let mut store = scriber::index::IndexStore::open_at(&db_path).unwrap();
+        let db = Connection::open(&db_path).unwrap();
+        assert!(has_v14_rollups(&db));
+
+        let today = NaiveDate::from_ymd_opt(2026, 12, 31).unwrap();
+        let ts = |age: u64| {
+            (today - Days::new(age))
+                .and_hms_opt(12, 0, 0)
+                .unwrap()
+                .and_local_timezone(Local)
+                .unwrap()
+                .timestamp_millis()
+        };
+        for (id, host, provider, project, sid, parent, source, age, cost) in [
+            (1, "", "qwen", "p", "q1", None, None, 2, 10.0),
+            (2, "", "qwen", "p", "q2", Some("q1"), None, 0, 5.0),
+            (3, "hal9000", "continue", "p", "c1", None, None, 1, 7.5),
+            (
+                4,
+                "hal9000",
+                "codex",
+                "p",
+                "cx1",
+                None,
+                Some("roll1"),
+                0,
+                20.0,
+            ),
+            (5, "", "codex", "p", "cx1", None, Some("roll1"), 0, 3.0),
+            (6, "", "aider", "p", "a1", None, None, 0, 4.0),
+        ] {
+            db.execute(
+                "INSERT INTO sessions(id,host,provider,project_name,session_id,parent_session_id,
+                    source_key,file_path,first_timestamp,last_timestamp,file_size,file_mtime,indexed_at)
+                 VALUES (?,?,?,?,?,?,?,?,?,?,0,0,0)",
+                rusqlite::params![
+                    id,
+                    host,
+                    provider,
+                    project,
+                    sid,
+                    parent,
+                    source,
+                    format!("fake-{id}"),
+                    ts(age),
+                    ts(age),
+                ],
+            )
+            .unwrap();
+            let input_tokens = if id == 4 { 400 } else { 100 };
+            db.execute(
+                "INSERT INTO token_usage(session_id,model,cost_usd,input_tokens,output_tokens,
+                    cache_creation_tokens,cache_read_tokens,cache_write_reported,cache_write_unreported)
+                 VALUES (?1,'m1',?2,?3,20,10,5,1,0)",
+                rusqlite::params![id, cost, input_tokens],
+            )
+            .unwrap();
+        }
+        store.repair_rollups().unwrap();
+
+        let v14 = aggregate(&db, today, None, "halcyon").unwrap();
+        assert_eq!(v14.hosts.len(), 2);
+        assert_eq!(v14.providers.len(), 4);
+        assert!(v14.providers.iter().any(|p| p.display_name == "Qwen Code"));
+        assert!(v14.providers.iter().any(|p| p.display_name == "Continue"));
+        assert!(v14.providers.iter().any(|p| p.display_name == "Aider"));
+        assert!((v14.total(Period::Week, &v14.combined).cost_usd - 46.5).abs() < 1e-9);
+        assert_eq!(v14.total(Period::Week, &v14.combined).sessions, 4);
+
+        // Temporarily lower schema_version to 13 to force the legacy path and assert exact parity.
+        db.execute(
+            "UPDATE meta SET value = '13' WHERE key = 'schema_version'",
+            [],
+        )
+        .unwrap();
+        assert!(!has_v14_rollups(&db));
+        for filter in [None, Some(""), Some("hal9000")] {
+            db.execute(
+                "UPDATE meta SET value = '14' WHERE key = 'schema_version'",
+                [],
+            )
+            .unwrap();
+            let fast = aggregate(&db, today, filter, "halcyon").unwrap();
+            db.execute(
+                "UPDATE meta SET value = '13' WHERE key = 'schema_version'",
+                [],
+            )
+            .unwrap();
+            let legacy = aggregate(&db, today, filter, "halcyon").unwrap();
+            let u_fast = fast.total(Period::All, &fast.combined);
+            let u_legacy = legacy.total(Period::All, &legacy.combined);
+            assert_eq!(u_fast.sessions, u_legacy.sessions);
+            assert!((u_fast.cost_usd - u_legacy.cost_usd).abs() < 1e-9);
+            assert_eq!(u_fast.tokens, u_legacy.tokens);
+            assert_eq!(u_fast.coverage, u_legacy.coverage);
+        }
     }
 }

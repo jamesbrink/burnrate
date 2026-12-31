@@ -1,4 +1,4 @@
-//! Local Insights view powered by `scriber 0.20` across all 21 agent harnesses and multi-host remotes.
+//! Local Insights view powered by `scriber 0.22` across all 24 agent harnesses and multi-host remotes.
 
 use egui::{
     Color32, CornerRadius, Frame, Margin, RichText, ScrollArea, Stroke, Ui, Vec2, containers::Sides,
@@ -41,7 +41,7 @@ pub(crate) fn render_insights(
                 );
                 ui.label(
                     RichText::new(
-                        "scriber analytics across 21 local coding-agent harnesses (~/.scriber/index.db)",
+                        "scriber analytics across 24 local coding-agent harnesses (~/.scriber/index.db)",
                     )
                     .size(12.0)
                     .color(palette.fg_soft),
@@ -563,6 +563,30 @@ fn extra_harness_accent(source_id: &str, is_dark: bool) -> (Color32, &'static st
                 Color32::from_rgb(4, 120, 87)
             },
             "OH",
+        ),
+        "qwen" => (
+            if is_dark {
+                Color32::from_rgb(167, 139, 250)
+            } else {
+                Color32::from_rgb(109, 40, 217)
+            },
+            "QW",
+        ),
+        "continue" => (
+            if is_dark {
+                Color32::from_rgb(56, 189, 248)
+            } else {
+                Color32::from_rgb(3, 105, 161)
+            },
+            "CN",
+        ),
+        "aider" => (
+            if is_dark {
+                Color32::from_rgb(74, 222, 128)
+            } else {
+                Color32::from_rgb(21, 128, 61)
+            },
+            "AD",
         ),
         _ => (
             if is_dark {

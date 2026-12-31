@@ -1,12 +1,13 @@
-//! scriber 0.20-backed local and multi-host usage insights across all 21 agent harnesses.
+//! scriber 0.22-backed local and multi-host usage insights across all 24 agent harnesses.
 //!
 //! Covers all 11 Burnrate local-backed harnesses — Claude Code, Codex,
 //! Antigravity, GitHub Copilot (CLI + VS Code), Gemini CLI, Pi, OMP, OpenCode,
-//! Cline, Roo Code, and OpenClaw — plus the 9 additional Tier-A harnesses
-//! supported by `scriber 0.20` (Cursor, Goose, Zed, Kilo Code, Factory Droid,
-//! Kiro, Mistral Vibe, Crush, and OpenHands) via `~/.scriber/index.db`
-//! (`SCRIBER_DIR` override; legacy `~/.claudex` migrates automatically), plus
-//! multi-host SSH/rsync remote sync configured via `~/.scriber/remotes.json`.
+//! Cline, Roo Code, and OpenClaw — plus the 12 additional local harnesses
+//! supported by `scriber 0.22` (Cursor, Goose, Zed, Kilo Code, Factory Droid,
+//! Kiro, Mistral Vibe, Crush, OpenHands, Qwen Code, Continue, and Aider) via
+//! `~/.scriber/index.db` (`SCRIBER_DIR` override; legacy `~/.claudex` migrates
+//! automatically), plus multi-host SSH/rsync remote sync configured via
+//! `~/.scriber/remotes.json`.
 //!
 //! Local history cannot be attributed to one of several accounts of the same
 //! provider, so metrics are always provider-level (and host-level across
@@ -101,17 +102,19 @@ pub(crate) fn scriber_dir_readonly() -> Option<PathBuf> {
 }
 
 /// Resolve the display label for the local host without creating directories or
-/// migrating legacy state. Matches Scriber 0.20's precedence (`SCRIBER_HOST` >
+/// migrating legacy state. Matches Scriber 0.22's precedence (`SCRIBER_HOST` >
 /// `remotes.json` `local_host` > OS short hostname).
 pub(crate) fn local_host_readonly() -> String {
     if let Some(val) = std::env::var_os("SCRIBER_HOST")
         && let Some(s) = val.to_str()
         && let Ok(norm) = scriber::normalize_host_name(s)
+        && norm != "all"
     {
         return norm;
     }
     if let Some(cfg) = load_remotes_config_readonly(None).ok().flatten()
         && let Some(host) = cfg.local_host
+        && host != "all"
     {
         return host;
     }
@@ -184,7 +187,7 @@ pub(crate) fn inspect_configured_remotes() -> ConfiguredRemotesSummary {
     }
 }
 
-/// Every Burnrate provider backed by local session transcripts in `scriber 0.20`.
+/// Every Burnrate provider backed by local session transcripts in `scriber 0.22`.
 pub(crate) const ALL_LOCAL_INSIGHT_PROVIDERS: &[ProviderKind] = &[
     ProviderKind::ClaudeCode,
     ProviderKind::Codex,
@@ -199,9 +202,9 @@ pub(crate) const ALL_LOCAL_INSIGHT_PROVIDERS: &[ProviderKind] = &[
     ProviderKind::OpenClaw,
 ];
 
-/// Additional Tier-A local harnesses indexed by `scriber 0.20` that do not yet
+/// Additional local harnesses indexed by `scriber 0.22` that do not yet
 /// have a standalone Burnrate account card, surfaced automatically in Local
-/// Insights whenever transcripts exist on disk.
+/// Insights whenever transcripts exist on disk or on synced remote hosts.
 const EXTRA_SCRIBER_HARNESSES: &[(Provider, &str, &str)] = &[
     (Provider::Cursor, "cursor", "Cursor"),
     (Provider::Goose, "goose", "Goose"),
@@ -212,6 +215,9 @@ const EXTRA_SCRIBER_HARNESSES: &[(Provider, &str, &str)] = &[
     (Provider::Vibe, "vibe", "Mistral Vibe"),
     (Provider::Crush, "crush", "Crush"),
     (Provider::OpenHands, "openhands", "OpenHands"),
+    (Provider::Qwen, "qwen", "Qwen Code"),
+    (Provider::Continue, "continue", "Continue"),
+    (Provider::Aider, "aider", "Aider"),
 ];
 
 /// The scriber providers backing a Burnrate provider, or `None` for cloud/API-only
@@ -240,7 +246,7 @@ pub(crate) fn scriber_kinds(provider: ProviderKind) -> Option<Vec<Provider>> {
 }
 
 /// Build the local-usage report across `providers` (deduplicated, order preserved)
-/// plus all additional active harnesses indexed by `scriber 0.20`.
+/// plus all additional active harnesses indexed by `scriber 0.22`.
 /// Runs local sync only (never SSH remotes) in a short-lived worker subprocess.
 pub(crate) async fn collect_local_usage(providers: Vec<ProviderKind>) -> LocalUsageReport {
     sync_local_usage(providers, false).await
@@ -1628,6 +1634,23 @@ mod tests {
         );
         assert_eq!(scriber_kinds(ProviderKind::Aws), None);
         assert_eq!(scriber_kinds(ProviderKind::OpenRouter), None);
+
+        // Exhaustiveness guard: every harness in `scriber::filter::ProviderKind::ALL`
+        // must be covered by either `ALL_LOCAL_INSIGHT_PROVIDERS` or `EXTRA_SCRIBER_HARNESSES`.
+        let mut covered: Vec<Provider> = ALL_LOCAL_INSIGHT_PROVIDERS
+            .iter()
+            .filter_map(|&p| scriber_kinds(p))
+            .flatten()
+            .collect();
+        covered.extend(EXTRA_SCRIBER_HARNESSES.iter().map(|&(p, _, _)| p));
+        for &kind in Provider::ALL {
+            assert!(
+                covered.contains(&kind),
+                "scriber harness {kind:?} (`{}`) is missing from Burnrate Insights coverage",
+                kind.id()
+            );
+        }
+        assert_eq!(covered.len(), Provider::ALL.len());
     }
 
     #[test]

@@ -1,6 +1,6 @@
 # Local insights
 
-Use **Insights** to see which projects and models account for your usage. Burnrate reads 21 local session sources through [Scriber](https://utensils.io/scriber/). The dollar amounts estimate what the tokens would cost at API rates. Your subscription bill can be different.
+Use **Insights** to see which projects and models account for your usage. Burnrate reads 24 local session sources through [Scriber](https://utensils.io/scriber/). The dollar amounts estimate what the tokens would cost at API rates. Your subscription bill can be different.
 
 Local history is grouped by provider. If you use two accounts with the same provider, they share one history.
 

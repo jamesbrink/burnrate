@@ -1625,7 +1625,7 @@ fn print_root_help() {
     println!(
         "  accounts      Manage accounts (list, get, detect, enable, disable, add, update, remove, reorder)"
     );
-    println!("  insights      Show scriber-powered local usage insights across 21 harnesses");
+    println!("  insights      Show scriber-powered local usage insights across 24 harnesses");
     println!("  aws-budget    Show monthly AWS Cost Explorer API request count and cap");
     println!(
         "  aws-profiles  List locally configured AWS CLI profiles (~/.aws/config & credentials)"

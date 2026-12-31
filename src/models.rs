@@ -1034,7 +1034,7 @@ pub struct TraySummary {
     pub updated_at: DateTime<Utc>,
 }
 
-/// scriber-backed local usage metrics, aggregated per harness across all 21 local harnesses.
+/// scriber-backed local usage metrics, aggregated per harness across all 24 local harnesses.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LocalUsageReport {

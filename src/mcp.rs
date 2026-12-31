@@ -406,7 +406,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "burnrate_insights",
-            "description": "Read scriber-powered coding-agent usage insights across 21 harnesses and configured multi-host remotes (today/7d/MTD cost, tokens, cache hit rate, top projects & tools, per-host breakdown).",
+            "description": "Read scriber-powered coding-agent usage insights across 24 harnesses and configured multi-host remotes (today/7d/MTD cost, tokens, cache hit rate, top projects & tools, per-host breakdown).",
             "inputSchema": {
                 "type": "object",
                 "properties": {

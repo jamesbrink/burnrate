@@ -70,7 +70,7 @@ Use `⌘N` to add an account and `⌘,` for Settings. Use Ctrl on Linux. Press *
 | Cloud and APIs | AWS Cost Explorer, OpenRouter, Runpod, DeepSeek, Anthropic API, OpenAI API |
 | Local tools | Gemini CLI, Pi, OMP, OpenCode, Cline, Roo Code, OpenClaw |
 
-[Local insights](https://jamesbrink.online/burnrate/guide/local-insights) use [Scriber](https://github.com/utensils/scriber) to group sessions from 21 sources by provider, project and model. Token costs are **estimated API equivalents**. Check the provider for actual subscription charges. Accounts with the same provider share one local history.
+[Local insights](https://jamesbrink.online/burnrate/guide/local-insights) use [Scriber](https://github.com/utensils/scriber) to group sessions from 24 sources by provider, project and model. Token costs are **estimated API equivalents**. Check the provider for actual subscription charges. Accounts with the same provider share one local history.
 
 **AWS Cost Explorer** refreshes daily by default. Global refresh skips billable requests. Burnrate caches results across restarts and counts each page toward a [monthly request cap](https://jamesbrink.online/burnrate/providers/aws) of 60 by default.
 

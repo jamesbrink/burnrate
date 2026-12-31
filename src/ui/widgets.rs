@@ -100,7 +100,7 @@ pub(crate) fn provider_badge(ui: &mut Ui, provider: ProviderKind, compact: bool)
 }
 
 /// Matching rounded-square monogram badge for additional scriber-indexed harnesses
-/// (e.g. Cursor, Goose, Zed, Kilo Code, Factory Droid, Kiro, Mistral Vibe, Crush, OpenHands).
+/// (e.g. Cursor, Goose, Zed, Kilo Code, Factory Droid, Kiro, Mistral Vibe, Crush, OpenHands, Qwen Code, Continue, Aider).
 pub(crate) fn monogram_badge(ui: &mut Ui, short_code: &str, accent: Color32, compact: bool) {
     let dim = if compact { 26.0 } else { 32.0 };
     let (rect, _) = ui.allocate_exact_size(Vec2::splat(dim), Sense::hover());
