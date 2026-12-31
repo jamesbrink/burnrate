@@ -1,5 +1,5 @@
-//! Local coding agent harnesses discovered from standard macOS & Linux paths
-//! and metered locally via `scriber 0.19`: Gemini CLI, Pi, OMP (Oh My Pi),
+//! Local coding agent harnesses discovered via `scriber 0.20`'s standard
+//! roots and `~/.scriber/config.json`: Gemini CLI, Pi, OMP (Oh My Pi),
 //! OpenCode, Cline, Roo Code, and OpenClaw.
 
 use std::path::{Path, PathBuf};
@@ -37,42 +37,35 @@ pub(crate) fn detect_all() -> Vec<AccountConfig> {
 }
 
 pub(crate) fn detect_provider(provider: ProviderKind) -> Option<AccountConfig> {
-    let home = dirs::home_dir()?;
-    let path = match provider {
-        ProviderKind::GeminiCli => first_existing(&[
-            home.join(".gemini/tmp"),
+    let kinds = insights::scriber_kinds(provider)?;
+    let sources = scriber::config::source_config().unwrap_or_default();
+    let configured = scriber::providers::all_configured(&sources).ok()?;
+
+    // Derive discovery directly from Scriber 0.20's provider roots (including
+    // alternate IDE installs like Cursor/Insiders/VSCodium/Windsurf/Antigravity,
+    // XDG paths, and `~/.scriber/config.json` session_dirs) so Burnrate never
+    // diverges from Scriber or creates empty $0 cards.
+    let mut path = configured
+        .iter()
+        .filter(|sp| kinds.iter().any(|k| k.id() == sp.id()))
+        .filter(|sp| sp.enabled())
+        .find_map(|sp| {
+            sp.root_dirs()
+                .into_iter()
+                .find(|root| root.exists() && (!root.is_dir() || dir_has_entries(root)))
+        });
+
+    if path.is_none()
+        && provider == ProviderKind::GeminiCli
+        && let Some(home) = dirs::home_dir()
+    {
+        path = first_existing(&[
             home.join(".gemini/google_accounts.json"),
             home.join(".gemini/settings.json"),
-        ])?,
-        ProviderKind::Pi => first_nonempty_dir(&[home.join(".pi/agent/sessions")])?,
-        ProviderKind::Omp => first_nonempty_dir(&[home.join(".omp/agent/sessions")])?,
-        ProviderKind::OpenCode => {
-            let xdg_data = std::env::var("XDG_DATA_HOME")
-                .map(PathBuf::from)
-                .unwrap_or_else(|_| home.join(".local/share"));
-            first_existing(&[
-                xdg_data.join("opencode/opencode.db"),
-                xdg_data.join("opencode/storage"),
-                home.join(".local/share/opencode/opencode.db"),
-                home.join(".local/share/opencode/storage"),
-            ])?
-        }
-        ProviderKind::Cline => first_existing(&[home.join(".cline/data/sessions")])?,
-        ProviderKind::RooCode => {
-            let vscode_dirs = vscode_global_storage_dirs(&home);
-            vscode_dirs
-                .into_iter()
-                .map(|d| d.join("rooveterinaryinc.roo-cline/tasks"))
-                .find(|p| dir_has_entries(p))?
-        }
-        ProviderKind::OpenClaw => {
-            let root = std::env::var("OPENCLAW_STATE_DIR")
-                .map(PathBuf::from)
-                .unwrap_or_else(|_| home.join(".openclaw"));
-            first_nonempty_dir(&[root.join("agents")])?
-        }
-        _ => return None,
-    };
+        ]);
+    }
+
+    let path = path?;
 
     let mut account = default_auto_account(
         &format!("{}-local", provider.as_str()),
@@ -80,7 +73,9 @@ pub(crate) fn detect_provider(provider: ProviderKind) -> Option<AccountConfig> {
         provider.display_name(),
         path,
     );
-    if provider == ProviderKind::GeminiCli {
+    if provider == ProviderKind::GeminiCli
+        && let Some(home) = dirs::home_dir()
+    {
         account.email = read_gemini_active_email(&home);
     }
     Some(account)
@@ -90,33 +85,11 @@ fn first_existing(candidates: &[PathBuf]) -> Option<PathBuf> {
     candidates.iter().find(|p| p.exists()).cloned()
 }
 
-fn first_nonempty_dir(candidates: &[PathBuf]) -> Option<PathBuf> {
-    candidates.iter().find(|p| dir_has_entries(p)).cloned()
-}
-
 fn dir_has_entries(path: &Path) -> bool {
     std::fs::read_dir(path)
         .ok()
         .and_then(|mut it| it.next())
         .is_some()
-}
-
-fn vscode_global_storage_dirs(home: &Path) -> Vec<PathBuf> {
-    let mut dirs = Vec::new();
-    #[cfg(target_os = "macos")]
-    {
-        dirs.push(home.join("Library/Application Support/Code/User/globalStorage"));
-        dirs.push(home.join("Library/Application Support/Code - Insiders/User/globalStorage"));
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        let xdg = std::env::var("XDG_CONFIG_HOME")
-            .map(PathBuf::from)
-            .unwrap_or_else(|_| home.join(".config"));
-        dirs.push(xdg.join("Code/User/globalStorage"));
-        dirs.push(xdg.join("Code - Insiders/User/globalStorage"));
-    }
-    dirs
 }
 
 fn read_gemini_active_email(home: &Path) -> Option<String> {

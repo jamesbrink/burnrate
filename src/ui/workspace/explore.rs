@@ -7,10 +7,36 @@ use super::{
     *,
 };
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum DetailSection {
+    #[default]
+    Related,
+    Providers,
+    Hosts,
+    Worktrees,
+}
+
+impl DetailSection {
+    fn label(self, model: bool) -> &'static str {
+        match self {
+            Self::Related => {
+                if model {
+                    "Projects"
+                } else {
+                    "Models"
+                }
+            }
+            Self::Providers => "Providers",
+            Self::Hosts => "Hosts",
+            Self::Worktrees => "Worktrees",
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Browser {
     trail: Vec<(bool, usize)>,
-    section: usize,
+    section: DetailSection,
     scoped: bool,
     metric: usize,
 }
@@ -230,7 +256,11 @@ impl Browser {
             self.trail.truncate(j);
         }
         self.trail.push((model, i));
-        self.section = 0;
+        self.section = if self.scoped {
+            DetailSection::Providers
+        } else {
+            DetailSection::Related
+        };
     }
     pub fn list(&mut self, ui: &mut Ui, list: Rect, c: &Catalog, model: bool, period: Period) {
         let rows = items(c, model);
@@ -374,7 +404,7 @@ impl Browser {
         if let Some(level) = destination {
             self.trail.truncate(level);
             self.scoped = false;
-            self.section = 0;
+            self.section = DetailSection::Related;
             ui.ctx().request_repaint();
             return true;
         }
@@ -387,14 +417,23 @@ impl Browser {
                 .on_hover_text(&item.name);
         }
         p.galley(rect.min, name, palette().text);
+        let host_suffix = h.host_filter.as_deref().map(|raw| {
+            let label = if raw.is_empty() {
+                h.local_host.as_str()
+            } else {
+                raw
+            };
+            format!("   ·   {label}")
+        });
         right(
             p,
             r.right(),
             y,
             format!(
-                "{}   ·   {}",
+                "{}   ·   {}{}",
                 h.caption(period),
-                index.map_or("All providers", |j| &h.providers[j].display_name)
+                index.map_or("All providers", |j| &h.providers[j].display_name),
+                host_suffix.as_deref().unwrap_or("")
             ),
             14.,
             palette().soft,
@@ -434,7 +473,11 @@ impl Browser {
             );
             if (selected == 0) != self.scoped {
                 self.scoped = selected == 0;
-                self.section = 0;
+                self.section = if self.scoped {
+                    DetailSection::Providers
+                } else {
+                    DetailSection::Related
+                };
                 ui.ctx().request_repaint();
             }
         }
@@ -658,26 +701,50 @@ impl Browser {
         let body = Rect::from_min_max(pos2(r.left(), strip.bottom() + 14.), r.max);
         box_fill(p, body, 15, palette().panel);
         let y = body.top() + 27.;
-        let tabs = if self.scoped {
-            &["Providers", "Worktrees"][..]
+        let multi_host = item.hosts.len() > 1;
+        let mut sections = Vec::new();
+        if self.scoped {
+            sections.push(DetailSection::Providers);
+            if multi_host {
+                sections.push(DetailSection::Hosts);
+            }
+            sections.push(DetailSection::Worktrees);
         } else if model {
-            &["Projects", "Providers"][..]
+            sections.push(DetailSection::Related);
+            sections.push(DetailSection::Providers);
+            if multi_host {
+                sections.push(DetailSection::Hosts);
+            }
         } else {
-            &["Models", "Providers", "Worktrees"][..]
-        };
-        let w = tabs.len() as f32 * 100.;
-        self.section = segment(
+            sections.push(DetailSection::Related);
+            sections.push(DetailSection::Providers);
+            if multi_host {
+                sections.push(DetailSection::Hosts);
+            }
+            sections.push(DetailSection::Worktrees);
+        }
+        let active_idx = sections
+            .iter()
+            .position(|&s| s == self.section)
+            .unwrap_or(0);
+        self.section = sections[active_idx];
+        let tab_labels: Vec<&str> = sections.iter().map(|s| s.label(model)).collect();
+        let w = tab_labels.len() as f32 * 96.;
+        let chosen = segment(
             ui,
             area(body.right() - 18. - w, y - 16., w, 32.),
             "related-section",
-            tabs,
-            self.section,
+            &tab_labels,
+            active_idx,
         );
+        self.section = sections[chosen.min(sections.len() - 1)];
+        let section_label = self.section.label(model);
         let heading = match (model, self.section) {
-            _ if self.scoped => format!("{} in {}", tabs[self.section], item.name),
-            (true, 0) => format!("Projects using {}", item.name),
-            (true, _) => format!("Providers serving {}", item.name),
-            (false, _) => format!("{} in {}", tabs[self.section], item.name),
+            _ if self.scoped => format!("{section_label} in {}", item.name),
+            (true, DetailSection::Related) => format!("Projects using {}", item.name),
+            (true, DetailSection::Providers) => format!("Providers serving {}", item.name),
+            (true, DetailSection::Hosts) => format!("Hosts running {}", item.name),
+            _ => format!("{section_label} in {}", item.name),
         };
         let text = fitted(p, &heading, 17., body.width() - w - 58., palette().text);
         p.galley(
@@ -687,22 +754,23 @@ impl Browser {
         );
         let list = Rect::from_min_max(body.min + vec2(15., 53.), body.max - vec2(15., 10.));
         line(p, list.left_top(), list.right_top(), palette().rule);
-        header(p, list, tabs[self.section]);
+        header(p, list, section_label);
         let rows = Rect::from_min_max(list.min + vec2(0., 31.), list.max);
         let related = items(c, !model);
-        let section = self.section + usize::from(self.scoped);
-        let count = [
-            item.related.len(),
-            item.providers.len(),
-            item.worktrees.len(),
-        ][section];
+        let count = match self.section {
+            DetailSection::Related => item.related.len(),
+            DetailSection::Providers => item.providers.len(),
+            DetailSection::Hosts => item.hosts.len(),
+            DetailSection::Worktrees => item.worktrees.len(),
+        };
         let height = ((rows.height() - 1.) / count.max(1) as f32).clamp(36., 48.);
+        let current_section = self.section;
         accounts::scroll(
             ui,
             rows,
-            &format!("related-{:?}-{section}", self.trail),
-            |ui| {
-                if section == 0 {
+            &format!("related-{:?}-{current_section:?}", self.trail),
+            |ui| match current_section {
+                DetailSection::Related => {
                     for &(idx, u) in &item.related {
                         let target = &related[idx];
                         if (Line {
@@ -722,19 +790,13 @@ impl Browser {
                     if item.related.is_empty() {
                         ui.label("No attributed usage in this range.");
                     }
-                } else {
-                    let list = if section == 1 {
-                        &item.providers
-                    } else {
-                        &item.worktrees
-                    };
-                    for (name, u) in list {
+                }
+                DetailSection::Providers => {
+                    for (name, u) in &item.providers {
                         let provider = h.providers.iter().find(|p| p.ids.contains(name));
                         Line {
-                            name: provider
-                                .filter(|_| section == 1)
-                                .map_or(name.as_str(), |p| &p.display_name),
-                            model: section == 1,
+                            name: provider.map_or(name.as_str(), |p| &p.display_name),
+                            model: true,
                             usage: *u,
                             cost: item.total.cost_usd,
                             color: provider.map_or(tint, |p| p.color()),
@@ -742,7 +804,43 @@ impl Browser {
                         }
                         .draw(ui, height);
                     }
-                    if list.is_empty() {
+                }
+                DetailSection::Hosts => {
+                    for (name, u) in &item.hosts {
+                        let is_local = name == &h.local_host;
+                        let label = if is_local {
+                            format!("{name} (local)")
+                        } else {
+                            name.clone()
+                        };
+                        Line {
+                            name: &label,
+                            model: false,
+                            usage: *u,
+                            cost: item.total.cost_usd,
+                            color: if is_local {
+                                palette().mint
+                            } else {
+                                rgb(132, 195, 255)
+                            },
+                            link: false,
+                        }
+                        .draw(ui, height);
+                    }
+                }
+                DetailSection::Worktrees => {
+                    for (name, u) in &item.worktrees {
+                        Line {
+                            name: name.as_str(),
+                            model: false,
+                            usage: *u,
+                            cost: item.total.cost_usd,
+                            color: tint,
+                            link: false,
+                        }
+                        .draw(ui, height);
+                    }
+                    if item.worktrees.is_empty() {
                         ui.label("No worktrees recorded for this project.");
                     }
                 }

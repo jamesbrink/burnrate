@@ -815,7 +815,7 @@ fn spawn_insights_refresh(shared: &Arc<Shared>) {
     let shared = Arc::clone(shared);
     tokio::spawn(async move {
         let _inflight = InflightGuard(Arc::clone(&shared));
-        let result = fetch(&shared.source, AgentRequest::Insights)
+        let result = fetch(&shared.source, AgentRequest::Insights(None))
             .await
             .and_then(|value| {
                 let report: LocalUsageReport = serde_json::from_value(value)?;
@@ -870,8 +870,22 @@ struct WebInsights {
     total_month_cache_read_tokens: i64,
     total_month_cache_creation_tokens: i64,
     combined_daily: Vec<LocalDailyUsage>,
+    hosts: Vec<WebInsightsHost>,
     providers: Vec<WebInsightsProvider>,
     top_projects: Vec<WebInsightsProject>,
+}
+
+/// Sanitized host summary for the phone page: never includes `ssh_target`, raw
+/// SSH stderr, or remote filesystem paths.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct WebInsightsHost {
+    host: String,
+    is_local: bool,
+    today_cost_usd: f64,
+    month_cost_usd: f64,
+    month_sessions: i64,
+    has_sync_error: bool,
 }
 
 #[derive(Serialize)]
@@ -921,6 +935,18 @@ fn web_insights(report: LocalUsageReport) -> WebInsights {
             let skip = report.combined_daily.len().saturating_sub(14);
             report.combined_daily.into_iter().skip(skip).collect()
         },
+        hosts: report
+            .hosts
+            .into_iter()
+            .map(|h| WebInsightsHost {
+                host: h.host,
+                is_local: h.is_local,
+                today_cost_usd: h.today_cost_usd,
+                month_cost_usd: h.month_cost_usd,
+                month_sessions: h.month_sessions,
+                has_sync_error: h.sync_error.is_some(),
+            })
+            .collect(),
         providers: report
             .providers
             .into_iter()

@@ -71,6 +71,10 @@ pub(super) struct Workspace {
     brush: brush::Brush,
     sessions: bool,
     source: Option<usize>,
+    /// Selected raw host key (`None` = all hosts, `Some("")` = local, `Some(name)` = remote).
+    host_filter: Option<String>,
+    /// Right-hand Insights panel mode: 0 = Providers, 1 = Hosts (only active when >1 host).
+    side_mode: usize,
 
     history: Option<History>,
     history_state: HistoryState,
@@ -134,9 +138,10 @@ impl Workspace {
         let (tx, rx) = mpsc::channel();
         self.history_state = HistoryState::Reading;
         self.pending = Some(rx);
+        let host_filter = self.host_filter.clone();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
-            let result = history::load().map_err(|err| {
+            let result = history::load(host_filter.as_deref()).map_err(|err| {
                 eprintln!("Burnrate: local history read failed: {err:#}");
             });
             let _ = tx.send(result.ok());
@@ -167,6 +172,8 @@ impl Workspace {
             self.history_dirty = false;
             self.history = None;
             self.source = None;
+            self.host_filter = None;
+            self.side_mode = 0;
             self.details.invalidate();
             self.brush = Default::default();
             return;
@@ -183,16 +190,30 @@ impl Workspace {
         if let Some(rx) = &self.pending {
             match rx.try_recv() {
                 Ok(Some(h)) => {
-                    self.history_state = HistoryState::Ready;
                     self.pending = None;
-                    let source = self
-                        .source
-                        .and_then(|i| self.history.as_ref()?.providers.get(i));
-                    self.source =
-                        source.and_then(|old| h.providers.iter().position(|p| p.ids == old.ids));
-                    self.details.history_changed(self.history.take());
-                    self.brush.cancel();
-                    self.history = Some(h);
+                    // Discard results produced for a superseded host filter and
+                    // immediately re-read for the current selection.
+                    if h.host_filter != self.host_filter {
+                        self.read_again = true;
+                    } else if let Some(ref selected) = self.host_filter
+                        && !h.hosts.iter().any(|host| host.raw_host == *selected)
+                    {
+                        self.host_filter = None;
+                        self.read_again = true;
+                    } else {
+                        self.history_state = HistoryState::Ready;
+                        if h.hosts.len() <= 1 {
+                            self.side_mode = 0;
+                        }
+                        let source = self
+                            .source
+                            .and_then(|i| self.history.as_ref()?.providers.get(i));
+                        self.source = source
+                            .and_then(|old| h.providers.iter().position(|p| p.ids == old.ids));
+                        self.details.history_changed(self.history.take());
+                        self.brush.cancel();
+                        self.history = Some(h);
+                    }
                 }
                 Ok(None) | Err(mpsc::TryRecvError::Disconnected) => {
                     // A transient read failure must not erase a usable chart.
@@ -435,6 +456,9 @@ mod history_tests {
         workspace.poll_history(&ctx, true, true);
         assert_eq!(workspace.history_state, HistoryState::Reading);
         tx.send(Some(History {
+            local_host: "local".into(),
+            host_filter: None,
+            hosts: vec![],
             providers: vec![],
             first: Local::now().date_naive(),
             combined: Default::default(),

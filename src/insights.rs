@@ -1,18 +1,19 @@
-//! scriber 0.19-backed local usage insights across all 21 local agent harnesses.
+//! scriber 0.20-backed local and multi-host usage insights across all 21 agent harnesses.
 //!
 //! Covers all 11 Burnrate local-backed harnesses — Claude Code, Codex,
 //! Antigravity, GitHub Copilot (CLI + VS Code), Gemini CLI, Pi, OMP, OpenCode,
 //! Cline, Roo Code, and OpenClaw — plus the 9 additional Tier-A harnesses
-//! supported by `scriber 0.19` (Cursor, Goose, Zed, Kilo Code, Factory Droid,
+//! supported by `scriber 0.20` (Cursor, Goose, Zed, Kilo Code, Factory Droid,
 //! Kiro, Mistral Vibe, Crush, and OpenHands) via `~/.scriber/index.db`
-//! (`SCRIBER_DIR` override; legacy `~/.claudex` migrates automatically).
+//! (`SCRIBER_DIR` override; legacy `~/.claudex` migrates automatically), plus
+//! multi-host SSH/rsync remote sync configured via `~/.scriber/remotes.json`.
 //!
-//! Everything here is strictly local — no HTTP, no credentials. Local history
-//! cannot be attributed to one of several accounts of the same provider, so
-//! metrics are always provider-level.
+//! Local history cannot be attributed to one of several accounts of the same
+//! provider, so metrics are always provider-level (and host-level across
+//! configured remotes).
 
-use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
@@ -21,14 +22,15 @@ use chrono::{DateTime, Datelike, Local, NaiveDate, Utc};
 use scriber::api::{Filter, Provider, Scriber, ScriberConfig};
 use scriber::filter::ResolvedFilter;
 use scriber::index::{
-    CostSummary, ModelUsageRow, ProjectSummaryRow, SummaryData, TimelineRow, ToolRow,
+    CostSummary, HostCostRow, HostStatusRow, ModelUsageRow, ProjectSummaryRow, SummaryData,
+    TimelineRow, ToolRow,
 };
 use scriber::stats::canonical_tool_name;
-use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use crate::models::{
-    LocalDailyUsage, LocalModelUsage, LocalProjectCost, LocalToolUsage, LocalUsageReport,
-    ProviderKind, ProviderLocalUsage,
+    LocalDailyUsage, LocalHostUsage, LocalModelUsage, LocalProjectCost, LocalToolUsage,
+    LocalUsageReport, ProviderKind, ProviderLocalUsage,
 };
 
 const TIMELINE_DAYS: usize = 14;
@@ -39,14 +41,147 @@ const TOOL_QUERY_LIMIT: usize = 256;
 pub(crate) const WORKER_COMMAND: &str = "__internal-insights-worker";
 /// Set on the worker so it can never spawn another worker.
 const IN_PROCESS_ENV: &str = "BURNRATE_INSIGHTS_IN_PROCESS";
-/// A first sync of a very large history can legitimately take a while.
+/// A first sync of a very large local history can legitimately take a while.
 const FULL_INSIGHTS_WORKER_TIMEOUT: Duration = Duration::from_secs(180);
+/// Read-only index report queries (web/IPC/MCP/host filters) never sync or lock.
+const READ_REPORT_WORKER_TIMEOUT: Duration = Duration::from_secs(15);
 /// Per-card refreshes only read the already-built index, so they must stay short:
 /// the mobile web view and IPC callers wait on them.
 const PROVIDER_WORKER_TIMEOUT: Duration = Duration::from_secs(12);
+/// Remote SSH/rsync mirrors can transfer large transcript trees on initial sync.
+const REMOTE_SYNC_WORKER_TIMEOUT: Duration = Duration::from_secs(900);
 const NO_PROVIDER_MATCH: &str = "__scriber_no_provider_match__";
 
-/// Every Burnrate provider backed by local session transcripts in `scriber 0.19`.
+/// Per-host outcome returned by the dedicated remote-sync worker.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct RemoteHostSyncOutcome {
+    pub host: String,
+    pub ssh_target: String,
+    pub updated_sessions: usize,
+    pub error: Option<String>,
+    #[serde(default)]
+    pub warnings: Vec<String>,
+}
+
+/// Summary returned by the dedicated remote-sync worker.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct RemoteSyncSummary {
+    pub config_error: Option<String>,
+    pub outcomes: Vec<RemoteHostSyncOutcome>,
+}
+
+/// Lightweight read-only summary of `~/.scriber/remotes.json` for Settings UI.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct ConfiguredRemotesSummary {
+    pub local_host: Option<String>,
+    /// `(host_label, auto_sync)` pairs in deterministic sorted order.
+    pub remotes: Vec<(String, bool)>,
+    pub error: Option<String>,
+}
+
+/// Resolve the Scriber state directory without creating directories or migrating
+/// legacy state (safe for read-only UI inspection).
+pub(crate) fn scriber_dir_readonly() -> Option<PathBuf> {
+    ["SCRIBER_DIR", "CLAUDEX_DIR"]
+        .into_iter()
+        .filter_map(std::env::var_os)
+        .find(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            let home = dirs::home_dir()?;
+            let dir = home.join(".scriber");
+            Some(if dir.exists() {
+                dir
+            } else {
+                home.join(".claudex")
+            })
+        })
+}
+
+/// Resolve the display label for the local host without creating directories or
+/// migrating legacy state.
+pub(crate) fn local_host_readonly() -> String {
+    if let Some(val) = std::env::var_os("SCRIBER_HOST")
+        && let Some(s) = val.to_str()
+        && let Ok(norm) = scriber::normalize_host_name(s)
+    {
+        return norm;
+    }
+    if let Some(cfg) = load_remotes_config_readonly(None).ok().flatten()
+        && let Some(host) = cfg.local_host
+    {
+        return host;
+    }
+    if let Ok(raw) = std::env::var("HOSTNAME").or_else(|_| std::env::var("HOST"))
+        && let Ok(norm) = scriber::normalize_host_name(&raw)
+    {
+        return norm;
+    }
+    #[cfg(unix)]
+    {
+        let mut buf = [0 as libc::c_char; 256];
+        // SAFETY: `buf` is valid writable storage of length `buf.len()`.
+        if unsafe { libc::gethostname(buf.as_mut_ptr(), buf.len()) } == 0 {
+            buf[buf.len() - 1] = 0;
+            // SAFETY: NUL-terminated above.
+            if let Ok(raw) = unsafe { std::ffi::CStr::from_ptr(buf.as_ptr()) }.to_str()
+                && let Ok(norm) = scriber::normalize_host_name(raw)
+            {
+                return norm;
+            }
+        }
+    }
+    "local".to_string()
+}
+
+fn load_remotes_config_readonly(
+    state_dir: Option<&Path>,
+) -> Result<Option<scriber::remote::RemotesConfig>> {
+    if state_dir.is_none()
+        && let Some(path) = std::env::var_os("SCRIBER_REMOTES_CONFIG")
+        && !path.is_empty()
+    {
+        return Ok(Some(scriber::remote::RemotesConfig::load(Path::new(
+            &path,
+        ))?));
+    }
+    let dir = match state_dir {
+        Some(dir) => Some(dir.to_path_buf()),
+        None => scriber_dir_readonly(),
+    };
+    let Some(path) = dir.map(|d| d.join("remotes.json")) else {
+        return Ok(None);
+    };
+    if !path.exists() {
+        return Ok(None);
+    }
+    Ok(Some(scriber::remote::RemotesConfig::load(&path)?))
+}
+
+/// Inspect configured remote hosts from `remotes.json` without creating files
+/// or running SSH.
+pub(crate) fn inspect_configured_remotes() -> ConfiguredRemotesSummary {
+    match load_remotes_config_readonly(None) {
+        Ok(Some(cfg)) => ConfiguredRemotesSummary {
+            local_host: cfg.local_host,
+            remotes: cfg
+                .remotes
+                .into_iter()
+                .map(|(name, entry)| (name, entry.auto_sync))
+                .collect(),
+            error: None,
+        },
+        Ok(None) => ConfiguredRemotesSummary::default(),
+        Err(err) => ConfiguredRemotesSummary {
+            error: Some(format!("{err:#}")),
+            ..ConfiguredRemotesSummary::default()
+        },
+    }
+}
+
+/// Every Burnrate provider backed by local session transcripts in `scriber 0.20`.
 pub(crate) const ALL_LOCAL_INSIGHT_PROVIDERS: &[ProviderKind] = &[
     ProviderKind::ClaudeCode,
     ProviderKind::Codex,
@@ -61,7 +196,7 @@ pub(crate) const ALL_LOCAL_INSIGHT_PROVIDERS: &[ProviderKind] = &[
     ProviderKind::OpenClaw,
 ];
 
-/// Additional Tier-A local harnesses indexed by `scriber 0.19` that do not yet
+/// Additional Tier-A local harnesses indexed by `scriber 0.20` that do not yet
 /// have a standalone Burnrate account card, surfaced automatically in Local
 /// Insights whenever transcripts exist on disk.
 const EXTRA_SCRIBER_HARNESSES: &[(Provider, &str, &str)] = &[
@@ -102,35 +237,145 @@ pub(crate) fn scriber_kinds(provider: ProviderKind) -> Option<Vec<Provider>> {
 }
 
 /// Build the local-usage report across `providers` (deduplicated, order preserved)
-/// plus all additional active harnesses indexed by `scriber 0.19`.
-/// Runs scriber on a blocking thread and never errors — failures degrade to
-/// `available: false` so a broken index can never take down the UI.
+/// plus all additional active harnesses indexed by `scriber 0.20`.
+/// Runs local sync only (never SSH remotes) in a short-lived worker subprocess.
 pub(crate) async fn collect_local_usage(providers: Vec<ProviderKind>) -> LocalUsageReport {
+    sync_local_usage(providers, false).await
+}
+
+/// Sync local harnesses (`ensure_fresh`, or `sync_now` when `force_sync` is true)
+/// and return an updated `LocalUsageReport`. Never triggers remote SSH sync.
+pub(crate) async fn sync_local_usage(
+    providers: Vec<ProviderKind>,
+    force_sync: bool,
+) -> LocalUsageReport {
     // Scriber parses transcripts with many threads and large transient
     // allocations. Running that in a short-lived child keeps the long-lived
     // tray process small: the allocator arenas die with the child.
     if providers.as_slice() == ALL_LOCAL_INSIGHT_PROVIDERS {
-        match run_worker::<LocalUsageReport>(&[], FULL_INSIGHTS_WORKER_TIMEOUT).await {
+        let args: &[&str] = if force_sync { &["--force-sync"] } else { &[] };
+        match run_worker::<LocalUsageReport>(args, FULL_INSIGHTS_WORKER_TIMEOUT, false).await {
             Worker::Done(report) => return report,
             Worker::Failed(message) => return unavailable(message),
+            Worker::BinaryChanged => {
+                // Never fall back to running Scriber inside the tray process after
+                // an auto-update swapped the binary on disk.
+                return unavailable("Restart Burnrate to resume background history sync.".into());
+            }
             Worker::Skipped => {}
         }
     }
-    match tokio::task::spawn_blocking(move || collect_blocking(None, Vec::new(), &providers)).await
+    let sync_mode = if force_sync {
+        SyncMode::ForceLocal
+    } else {
+        SyncMode::EnsureFresh
+    };
+    match tokio::task::spawn_blocking(move || {
+        collect_blocking(None, Vec::new(), &providers, &[], sync_mode)
+    })
+    .await
     {
         Ok(report) => report,
         Err(error) => unavailable(format!("local insights task failed: {error}")),
     }
 }
 
+/// Read the current `LocalUsageReport` directly from the existing Scriber index
+/// without running any local or remote sync (used by web, IPC, MCP, and host filters).
+pub(crate) async fn read_local_usage_report(hosts: Vec<String>) -> LocalUsageReport {
+    let mut args = vec!["--read-only".to_string()];
+    for host in &hosts {
+        args.push("--host".to_string());
+        args.push(host.clone());
+    }
+    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    match run_worker::<LocalUsageReport>(&arg_refs, READ_REPORT_WORKER_TIMEOUT, false).await {
+        Worker::Done(report) => return report,
+        Worker::Failed(message) => return unavailable(message),
+        Worker::BinaryChanged | Worker::Skipped => {}
+    }
+    match tokio::task::spawn_blocking(move || {
+        collect_blocking(
+            None,
+            Vec::new(),
+            ALL_LOCAL_INSIGHT_PROVIDERS,
+            &hosts,
+            SyncMode::ReadOnly,
+        )
+    })
+    .await
+    {
+        Ok(report) => report,
+        Err(error) => unavailable(format!("local insights read task failed: {error}")),
+    }
+}
+
+/// Sync configured SSH remotes in a dedicated single-flight subprocess isolated
+/// in its own process group so timeouts cleanly terminate any child `ssh`/`rsync`.
+pub(crate) async fn sync_remote_hosts(hosts: Vec<String>) -> Result<RemoteSyncSummary> {
+    let mut args = vec!["--sync-remotes".to_string()];
+    for host in &hosts {
+        args.push("--host".to_string());
+        args.push(host.clone());
+    }
+    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    match run_worker::<RemoteSyncSummary>(&arg_refs, REMOTE_SYNC_WORKER_TIMEOUT, true).await {
+        Worker::Done(summary) => return Ok(summary),
+        Worker::Failed(message) => return Err(anyhow::anyhow!(message)),
+        Worker::BinaryChanged => {
+            return Ok(RemoteSyncSummary::default());
+        }
+        Worker::Skipped => {}
+    }
+    tokio::task::spawn_blocking(move || sync_remotes_blocking(None, &hosts))
+        .await
+        .map_err(|error| anyhow::anyhow!("remote sync task failed: {error}"))?
+}
+
 enum Worker<T> {
     Done(T),
     Failed(String),
+    /// Binary on disk was replaced by an auto-update; skip background sync until relaunch.
+    BinaryChanged,
     /// Workers are disabled (tests, or we are the worker) or could not start.
     Skipped,
 }
 
-async fn run_worker<T: DeserializeOwned>(args: &[&str], timeout: Duration) -> Worker<T> {
+#[cfg(unix)]
+struct ProcessGroupKillGuard {
+    pgid: libc::pid_t,
+    armed: bool,
+}
+
+#[cfg(unix)]
+impl ProcessGroupKillGuard {
+    fn new(pid: Option<u32>) -> Option<Self> {
+        let pgid = libc::pid_t::try_from(pid?).ok()?;
+        (pgid > 0).then_some(Self { pgid, armed: true })
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+#[cfg(unix)]
+impl Drop for ProcessGroupKillGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            // SAFETY: `self.pgid` is a positive process group created via `process_group(0)`.
+            unsafe {
+                libc::killpg(self.pgid, libc::SIGKILL);
+            }
+        }
+    }
+}
+
+async fn run_worker<T: DeserializeOwned>(
+    args: &[&str],
+    timeout: Duration,
+    isolate_process_group: bool,
+) -> Worker<T> {
     if cfg!(test) || std::env::var_os(IN_PROCESS_ENV).is_some() {
         return Worker::Skipped;
     }
@@ -142,21 +387,43 @@ async fn run_worker<T: DeserializeOwned>(args: &[&str], timeout: Duration) -> Wo
     if let Some(Some(launched)) = LAUNCH_BINARY.get()
         && binary_identity().as_ref() != Some(launched)
     {
-        return Worker::Skipped;
+        return Worker::BinaryChanged;
     }
-    let child = tokio::process::Command::new(exe)
-        .arg(WORKER_COMMAND)
+    let mut cmd = tokio::process::Command::new(exe);
+    cmd.arg(WORKER_COMMAND)
         .args(args)
         .env(IN_PROCESS_ENV, "1")
+        .env("PATH", crate::providers::augmented_path())
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn();
-    let Ok(child) = child else {
+        .kill_on_drop(true);
+    crate::providers::strip_credential_env(&mut cmd);
+    #[cfg(unix)]
+    if isolate_process_group {
+        cmd.process_group(0);
+    }
+    #[cfg(not(unix))]
+    let _ = isolate_process_group;
+
+    let Ok(child) = cmd.spawn() else {
         return Worker::Skipped;
     };
-    match tokio::time::timeout(timeout, child.wait_with_output()).await {
+    #[cfg(unix)]
+    let mut pg_guard = if isolate_process_group {
+        ProcessGroupKillGuard::new(child.id())
+    } else {
+        None
+    };
+
+    let outcome = tokio::time::timeout(timeout, child.wait_with_output()).await;
+    #[cfg(unix)]
+    if matches!(outcome, Ok(Ok(_)))
+        && let Some(guard) = pg_guard.as_mut()
+    {
+        guard.disarm();
+    }
+    match outcome {
         Err(_) => Worker::Failed("local insights worker timed out".to_string()),
         Ok(Err(error)) => Worker::Failed(format!("local insights worker failed: {error}")),
         Ok(Ok(output)) if !output.status.success() => {
@@ -199,6 +466,10 @@ pub(crate) fn remember_launch_binary() {
 struct WorkerArgs {
     provider: Option<String>,
     copilot_premium: bool,
+    read_only: bool,
+    force_sync: bool,
+    sync_remotes: bool,
+    hosts: Vec<String>,
 }
 
 fn parse_worker_args(args: &[String]) -> std::result::Result<WorkerArgs, String> {
@@ -213,12 +484,30 @@ fn parse_worker_args(args: &[String]) -> std::result::Result<WorkerArgs, String>
                         .ok_or_else(|| "`--provider` needs a value".to_string())?,
                 );
             }
+            "--host" => {
+                parsed.hosts.push(
+                    iter.next()
+                        .cloned()
+                        .ok_or_else(|| "`--host` needs a value".to_string())?,
+                );
+            }
             "--copilot-premium" => parsed.copilot_premium = true,
+            "--read-only" => parsed.read_only = true,
+            "--force-sync" => parsed.force_sync = true,
+            "--sync-remotes" => parsed.sync_remotes = true,
             other => return Err(format!("unknown worker argument `{other}`")),
         }
     }
-    if parsed.copilot_premium && parsed.provider.is_some() {
-        return Err("`--copilot-premium` cannot be combined with `--provider`".to_string());
+    let modes = usize::from(parsed.copilot_premium)
+        + usize::from(parsed.provider.is_some())
+        + usize::from(parsed.read_only)
+        + usize::from(parsed.force_sync)
+        + usize::from(parsed.sync_remotes);
+    if modes > 1 {
+        return Err("mutually exclusive worker flags combined".to_string());
+    }
+    if (parsed.copilot_premium || parsed.provider.is_some()) && !parsed.hosts.is_empty() {
+        return Err("`--host` cannot be combined with `--provider` or `--copilot-premium`".into());
     }
     Ok(parsed)
 }
@@ -229,6 +518,10 @@ pub(crate) fn run_worker_main(args: &[String]) -> i32 {
     let WorkerArgs {
         provider,
         copilot_premium,
+        read_only,
+        force_sync,
+        sync_remotes,
+        hosts,
     } = match parse_worker_args(args) {
         Ok(parsed) => parsed,
         Err(message) => {
@@ -238,12 +531,21 @@ pub(crate) fn run_worker_main(args: &[String]) -> i32 {
     };
     let json = if copilot_premium {
         premium_requests_blocking(None).and_then(|n| Ok(serde_json::to_string(&n)?))
+    } else if sync_remotes {
+        sync_remotes_blocking(None, &hosts).and_then(|s| Ok(serde_json::to_string(&s)?))
     } else if let Some(raw) = provider {
         crate::agent_api::parse_provider_kind(&raw)
             .and_then(collect_single_provider_blocking)
             .and_then(|usage| Ok(serde_json::to_string(&usage)?))
     } else {
-        let report = collect_blocking(None, Vec::new(), ALL_LOCAL_INSIGHT_PROVIDERS);
+        let mode = if read_only {
+            SyncMode::ReadOnly
+        } else if force_sync {
+            SyncMode::ForceLocal
+        } else {
+            SyncMode::EnsureFresh
+        };
+        let report = collect_blocking(None, Vec::new(), ALL_LOCAL_INSIGHT_PROVIDERS, &hosts, mode);
         serde_json::to_string(&report).map_err(Into::into)
     };
     match json {
@@ -269,12 +571,13 @@ pub(crate) async fn collect_single_provider_usage(
     match run_worker::<Option<ProviderLocalUsage>>(
         &["--provider", provider.as_str()],
         PROVIDER_WORKER_TIMEOUT,
+        false,
     )
     .await
     {
         Worker::Done(usage) => return Ok(usage),
         Worker::Failed(message) => return Err(anyhow::anyhow!(message)),
-        Worker::Skipped => {}
+        Worker::BinaryChanged | Worker::Skipped => {}
     }
     tokio::task::spawn_blocking(move || collect_single_provider_blocking(provider))
         .await
@@ -294,17 +597,95 @@ fn collect_single_provider_at(
     };
     // A per-card refresh must never queue behind a long full sync that holds the
     // index lock: read the index as it is instead.
-    let queries = Queries::open(state_dir, &kinds, true)?;
+    let queries = Queries::open(state_dir, &kinds, SyncMode::EnsureFreshIfUnlocked)?;
     harness_usage(
         &queries,
         Some(provider),
         provider.as_str(),
         provider.display_name(),
         &kinds,
+        &[],
         Local::now(),
         // Local-harness account cards only need costs, sessions and top model.
         Detail::Basic,
     )
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SyncMode {
+    /// Never sync; read the committed WAL snapshot directly.
+    ReadOnly,
+    /// Sync only if the index lock is not held by another process.
+    EnsureFreshIfUnlocked,
+    /// Sync stale local providers (`ensure_fresh`).
+    EnsureFresh,
+    /// Unconditionally run an incremental local sync (`sync_now`).
+    ForceLocal,
+}
+
+fn sync_remotes_blocking(
+    state_dir: Option<PathBuf>,
+    hosts: &[String],
+) -> Result<RemoteSyncSummary> {
+    let cfg = match load_remotes_config_readonly(state_dir.as_deref()) {
+        Ok(Some(cfg)) => cfg,
+        Ok(None) => return Ok(RemoteSyncSummary::default()),
+        Err(err) => {
+            return Ok(RemoteSyncSummary {
+                config_error: Some(format!("remotes.json error: {err:#}")),
+                outcomes: Vec::new(),
+            });
+        }
+    };
+
+    let targets = if hosts.is_empty() {
+        cfg.auto_sync_targets()
+    } else {
+        let mut resolved = Vec::new();
+        for raw in hosts {
+            match cfg.resolve_target(raw) {
+                Ok(target) => resolved.push(target),
+                Err(err) => {
+                    return Ok(RemoteSyncSummary {
+                        config_error: Some(format!("remote `{raw}`: {err:#}")),
+                        outcomes: Vec::new(),
+                    });
+                }
+            }
+        }
+        resolved
+    };
+
+    if targets.is_empty() {
+        return Ok(RemoteSyncSummary::default());
+    }
+
+    let mut client = Scriber::with_config(ScriberConfig {
+        state_dir,
+        ..ScriberConfig::default()
+    })?;
+    let raw_outcomes =
+        scriber::remote::sync_remote_targets_best_effort(client.index_mut(), &targets);
+    let outcomes = raw_outcomes
+        .into_iter()
+        .map(|o| {
+            let (updated_sessions, warnings) = match o.report {
+                Some(report) => (report.updated_sessions, report.warnings),
+                None => (0, Vec::new()),
+            };
+            RemoteHostSyncOutcome {
+                host: o.host,
+                ssh_target: o.ssh_target,
+                updated_sessions,
+                error: o.error,
+                warnings,
+            }
+        })
+        .collect();
+    Ok(RemoteSyncSummary {
+        config_error: None,
+        outcomes,
+    })
 }
 
 /// Scriber queries against one already-synchronized index.
@@ -318,27 +699,36 @@ struct Queries {
 }
 
 impl Queries {
-    /// With `skip_sync_if_locked`, an index that another process is already
-    /// syncing is read as-is (it is WAL-mode, so readers never block) instead of
-    /// waiting for that sync to finish.
-    fn open(
-        state_dir: Option<PathBuf>,
-        scope: &[Provider],
-        skip_sync_if_locked: bool,
-    ) -> Result<Self> {
-        let lock_busy = skip_sync_if_locked && index_lock_busy(state_dir.as_deref());
+    fn open(state_dir: Option<PathBuf>, scope: &[Provider], mode: SyncMode) -> Result<Self> {
+        let lock_busy =
+            mode == SyncMode::EnsureFreshIfUnlocked && index_lock_busy(state_dir.as_deref());
         let mut client = Scriber::with_config(ScriberConfig {
             state_dir,
             providers: scope.to_vec(),
             ..ScriberConfig::default()
         })?;
-        if !lock_busy {
-            client.ensure_fresh()?;
+        match mode {
+            SyncMode::ReadOnly => {}
+            SyncMode::EnsureFreshIfUnlocked => {
+                if !lock_busy {
+                    client.ensure_fresh()?;
+                }
+            }
+            SyncMode::EnsureFresh => {
+                client.ensure_fresh()?;
+            }
+            SyncMode::ForceLocal => {
+                let _ = client.sync_now()?;
+            }
         }
         Ok(Self {
             client,
             scope: scope_ids(scope)?,
         })
+    }
+
+    fn local_host(&self) -> &str {
+        self.client.local_host()
     }
 
     fn resolve(&self, filter: &Filter) -> Result<ResolvedFilter> {
@@ -371,6 +761,16 @@ impl Queries {
         self.client
             .index()
             .query_cost_summary(None, &self.resolve(&filter)?)
+    }
+
+    fn costs_by_host(&self, filter: Filter) -> Result<Vec<HostCostRow>> {
+        self.client
+            .index()
+            .query_cost_by_host(None, &self.resolve(&filter)?)
+    }
+
+    fn host_status(&self, filter: Filter) -> Result<Vec<HostStatusRow>> {
+        self.client.index().host_status(&self.resolve(&filter)?)
     }
 
     fn timeline(&self, filter: Filter, limit: usize) -> Result<Vec<TimelineRow>> {
@@ -475,6 +875,8 @@ fn unavailable(message: String) -> LocalUsageReport {
         top_tools: Vec::new(),
         top_projects: Vec::new(),
         combined_daily: Vec::new(),
+        local_host: None,
+        hosts: Vec::new(),
         generated_at: Utc::now(),
     }
 }
@@ -483,8 +885,10 @@ fn collect_blocking(
     state_dir: Option<PathBuf>,
     scope: Vec<Provider>,
     providers: &[ProviderKind],
+    hosts: &[String],
+    mode: SyncMode,
 ) -> LocalUsageReport {
-    match try_collect(state_dir, scope, providers) {
+    match try_collect(state_dir, scope, providers, hosts, mode) {
         Ok(report) => report,
         Err(error) => unavailable(format!("local insights unavailable: {error:#}")),
     }
@@ -494,9 +898,11 @@ fn try_collect(
     state_dir: Option<PathBuf>,
     scope: Vec<Provider>,
     providers: &[ProviderKind],
+    host_filter: &[String],
+    mode: SyncMode,
 ) -> Result<LocalUsageReport> {
     let include_extra = scope.is_empty();
-    let queries = Queries::open(state_dir, &scope, false)?;
+    let queries = Queries::open(state_dir, &scope, mode)?;
     let now = Local::now();
 
     let mut rows = Vec::new();
@@ -517,6 +923,7 @@ fn try_collect(
             provider.as_str(),
             provider.display_name(),
             &kinds,
+            host_filter,
             now,
             Detail::Full,
         )? {
@@ -533,6 +940,7 @@ fn try_collect(
                 source_id,
                 display_name,
                 &[kind],
+                host_filter,
                 now,
                 Detail::Full,
             )? {
@@ -560,7 +968,8 @@ fn try_collect(
             (None, 0, 0, Vec::new(), Vec::new())
         } else {
             let overall_month_filter = Filter {
-                providers: active_kinds,
+                providers: active_kinds.clone(),
+                hosts: host_filter.to_vec(),
                 since: Some(start_of_month(now)),
                 ..Filter::default()
             };
@@ -585,6 +994,9 @@ fn try_collect(
             }
         };
 
+    let hosts = collect_host_breakdown(&queries, &active_kinds, host_filter, now);
+    let local_host = Some(queries.local_host().to_string());
+
     let message = rows
         .is_empty()
         .then(|| "No local session history found yet.".to_string());
@@ -607,8 +1019,115 @@ fn try_collect(
         top_tools,
         top_projects,
         combined_daily,
+        local_host,
+        hosts,
         generated_at: Utc::now(),
     })
+}
+
+fn collect_host_breakdown(
+    queries: &Queries,
+    active_kinds: &[Provider],
+    host_filter: &[String],
+    now: DateTime<Local>,
+) -> Vec<LocalHostUsage> {
+    let make_filter = |since: Option<String>| Filter {
+        providers: active_kinds.to_vec(),
+        hosts: host_filter.to_vec(),
+        since,
+        ..Filter::default()
+    };
+    let month_rows = queries
+        .costs_by_host(make_filter(Some(start_of_month(now))))
+        .unwrap_or_default();
+    let week_rows = queries
+        .costs_by_host(make_filter(Some("7d".to_string())))
+        .unwrap_or_default();
+    let today_rows = queries
+        .costs_by_host(make_filter(Some(start_of_day(now))))
+        .unwrap_or_default();
+    let status_rows = queries.host_status(make_filter(None)).unwrap_or_default();
+
+    let week_map: HashMap<String, f64> = week_rows
+        .into_iter()
+        .map(|r| (r.host, r.cost_usd))
+        .collect();
+    let today_map: HashMap<String, (f64, i64)> = today_rows
+        .into_iter()
+        .map(|r| (r.host, (r.cost_usd, r.session_count)))
+        .collect();
+    let mut status_map: HashMap<String, HostStatusRow> = status_rows
+        .into_iter()
+        .map(|r| (r.host.clone(), r))
+        .collect();
+
+    let mut out = Vec::new();
+    for row in month_rows {
+        let (today_cost_usd, today_sessions) =
+            today_map.get(&row.host).copied().unwrap_or((0.0, 0));
+        let week_cost_usd = week_map.get(&row.host).copied().unwrap_or(0.0);
+        let status = status_map.remove(&row.host);
+        let last_sync_at = status
+            .as_ref()
+            .and_then(|s| s.last_sync)
+            .and_then(|ts| DateTime::from_timestamp(ts, 0));
+        let ssh_target = status.and_then(|s| s.ssh_target);
+        out.push(LocalHostUsage {
+            host: row.host,
+            is_local: row.is_local,
+            today_cost_usd,
+            today_sessions,
+            week_cost_usd,
+            month_cost_usd: row.cost_usd,
+            month_sessions: row.session_count,
+            month_input_tokens: row.input_tokens,
+            month_output_tokens: row.output_tokens,
+            month_cache_read_tokens: row.cache_read_tokens,
+            month_cache_creation_tokens: row.cache_creation_tokens,
+            providers: row.providers,
+            last_sync_at,
+            ssh_target,
+            sync_error: None,
+            warnings: Vec::new(),
+        });
+    }
+
+    // Include hosts present in the index that have 0 MTD sessions (e.g. historical
+    // remote hosts synced earlier) so users still see them in host status.
+    for (host, status) in status_map {
+        let (today_cost_usd, today_sessions) = today_map.get(&host).copied().unwrap_or((0.0, 0));
+        let week_cost_usd = week_map.get(&host).copied().unwrap_or(0.0);
+        let last_sync_at = status
+            .last_sync
+            .and_then(|ts| DateTime::from_timestamp(ts, 0));
+        out.push(LocalHostUsage {
+            host,
+            is_local: status.is_local,
+            today_cost_usd,
+            today_sessions,
+            week_cost_usd,
+            month_cost_usd: 0.0,
+            month_sessions: 0,
+            month_input_tokens: 0,
+            month_output_tokens: 0,
+            month_cache_read_tokens: 0,
+            month_cache_creation_tokens: 0,
+            providers: status.providers,
+            last_sync_at,
+            ssh_target: status.ssh_target,
+            sync_error: None,
+            warnings: Vec::new(),
+        });
+    }
+
+    out.sort_by(|a, b| {
+        b.month_cost_usd
+            .total_cmp(&a.month_cost_usd)
+            .then_with(|| b.month_sessions.cmp(&a.month_sessions))
+            .then_with(|| b.is_local.cmp(&a.is_local))
+            .then_with(|| a.host.cmp(&b.host))
+    });
+    out
 }
 
 fn merge_daily_series(rows: &[ProviderLocalUsage], today: NaiveDate) -> Vec<LocalDailyUsage> {
@@ -638,17 +1157,20 @@ fn merge_daily_series(rows: &[ProviderLocalUsage], today: NaiveDate) -> Vec<Loca
         .collect()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn harness_usage(
     client: &Queries,
     provider: Option<ProviderKind>,
     source_id: &str,
     display_name: &str,
     kinds: &[Provider],
+    hosts: &[String],
     now: DateTime<Local>,
     detail: Detail,
 ) -> Result<Option<ProviderLocalUsage>> {
     let since = |value: String| Filter {
         providers: kinds.to_vec(),
+        hosts: hosts.to_vec(),
         since: Some(value),
         ..Filter::default()
     };
@@ -721,6 +1243,7 @@ fn project_breakdown(rows: Vec<ProjectSummaryRow>) -> Vec<LocalProjectCost> {
                 cost_usd: row.cost_usd,
                 worktree_count: row.worktree_count,
                 providers: row.providers,
+                hosts: row.hosts,
             }
         })
         .collect()
@@ -840,10 +1363,10 @@ fn local_midnight(date: NaiveDate) -> DateTime<Utc> {
 }
 
 pub(crate) async fn copilot_premium_requests_mtd() -> Result<u64> {
-    match run_worker::<u64>(&["--copilot-premium"], PROVIDER_WORKER_TIMEOUT).await {
+    match run_worker::<u64>(&["--copilot-premium"], PROVIDER_WORKER_TIMEOUT, false).await {
         Worker::Done(count) => return Ok(count),
         Worker::Failed(message) => return Err(anyhow::anyhow!(message)),
-        Worker::Skipped => {}
+        Worker::BinaryChanged | Worker::Skipped => {}
     }
     match tokio::task::spawn_blocking(|| premium_requests_blocking(None)).await {
         Ok(result) => result,
@@ -852,7 +1375,11 @@ pub(crate) async fn copilot_premium_requests_mtd() -> Result<u64> {
 }
 
 fn premium_requests_blocking(state_dir: Option<PathBuf>) -> Result<u64> {
-    let queries = Queries::open(state_dir, &[Provider::Copilot], true)?;
+    let queries = Queries::open(
+        state_dir,
+        &[Provider::Copilot],
+        SyncMode::EnsureFreshIfUnlocked,
+    )?;
     let filter = Filter {
         providers: vec![Provider::Copilot],
         // Copilot premium request allowances reset on the 1st of each month at 00:00 UTC.
@@ -957,11 +1484,30 @@ mod tests {
             parse_worker_args(&args(&["--provider", "pi"])),
             Ok(WorkerArgs {
                 provider: Some("pi".into()),
-                copilot_premium: false
+                ..WorkerArgs::default()
+            })
+        );
+        assert_eq!(
+            parse_worker_args(&args(&["--read-only", "--host", "hal9000"])),
+            Ok(WorkerArgs {
+                read_only: true,
+                hosts: vec!["hal9000".into()],
+                ..WorkerArgs::default()
+            })
+        );
+        assert_eq!(
+            parse_worker_args(&args(&["--sync-remotes", "--host", "plato"])),
+            Ok(WorkerArgs {
+                sync_remotes: true,
+                hosts: vec!["plato".into()],
+                ..WorkerArgs::default()
             })
         );
         assert!(parse_worker_args(&args(&["--provider"])).is_err());
+        assert!(parse_worker_args(&args(&["--host"])).is_err());
         assert!(parse_worker_args(&args(&["--copilot-premium", "--provider", "pi"])).is_err());
+        assert!(parse_worker_args(&args(&["--read-only", "--force-sync"])).is_err());
+        assert!(parse_worker_args(&args(&["--provider", "pi", "--host", "hal9000"])).is_err());
         assert!(parse_worker_args(&args(&["--bogus"])).is_err());
     }
 
@@ -1110,6 +1656,8 @@ mod tests {
                 Some(state.path().to_path_buf()),
                 vec![Provider::Copilot],
                 &[ProviderKind::Copilot, ProviderKind::OpenRouter],
+                &[],
+                SyncMode::EnsureFresh,
             )
         });
 
@@ -1121,5 +1669,84 @@ mod tests {
         assert_eq!(report.total_month_cache_creation_tokens, 80);
         assert!(report.cache_hit_rate_pct().is_some_and(|r| r > 70.0));
         assert_eq!(report.top_projects.len(), 1);
+        assert!(report.local_host.is_some());
+        assert_eq!(report.hosts.len(), 1);
+        assert!(report.hosts[0].is_local);
+    }
+
+    #[test]
+    fn malformed_remotes_json_returns_config_error_without_failing() {
+        let state = tempdir().unwrap();
+        std::fs::write(state.path().join("remotes.json"), "{ invalid json").unwrap();
+        let summary = sync_remotes_blocking(Some(state.path().to_path_buf()), &[]).unwrap();
+        assert!(summary.config_error.is_some());
+        assert!(summary.outcomes.is_empty());
+    }
+
+    #[test]
+    fn host_breakdown_and_host_filter_separate_local_and_remote_sessions() {
+        let state = tempdir().unwrap();
+        let copilot_home = tempdir().unwrap();
+        write_copilot_fixture(copilot_home.path(), "11111111-aaaa", Utc::now(), 7);
+
+        with_scriber_env(Some(state.path()), Some(copilot_home.path()), || {
+            // Seed local index first.
+            let initial = collect_blocking(
+                Some(state.path().to_path_buf()),
+                vec![Provider::Copilot],
+                &[ProviderKind::Copilot],
+                &[],
+                SyncMode::EnsureFresh,
+            );
+            assert!(initial.available);
+            assert_eq!(initial.hosts.len(), 1);
+
+            // Inject a remote host session directly into the v13 index.
+            let db = rusqlite::Connection::open(state.path().join("index.db")).unwrap();
+            let now_ms = Utc::now().timestamp_millis();
+            db.execute(
+                "INSERT INTO sessions(provider, host, project_name, session_id, file_path,
+                    first_timestamp, last_timestamp, file_size, file_mtime, indexed_at)
+                 VALUES ('codex', 'hal9000', '/remote/proj', 'rem-1', '/remotes/hal9000/s1.jsonl',
+                         ?1, ?1, 100, 1, 1)",
+                [now_ms],
+            )
+            .unwrap();
+            let row_id = db.last_insert_rowid();
+            db.execute(
+                "INSERT INTO token_usage(session_id, model, cost_usd, input_tokens, output_tokens,
+                    cache_read_tokens, cache_creation_tokens)
+                 VALUES (?1, 'gpt-5', 12.5, 1000, 500, 0, 0)",
+                [row_id],
+            )
+            .unwrap();
+            drop(db);
+
+            // Unfiltered read-only report sees both local and remote hosts.
+            let all = collect_blocking(
+                Some(state.path().to_path_buf()),
+                Vec::new(),
+                &[ProviderKind::Copilot, ProviderKind::Codex],
+                &[],
+                SyncMode::ReadOnly,
+            );
+            assert!(all.available);
+            assert_eq!(all.hosts.len(), 2);
+            assert!(all.hosts.iter().any(|h| h.host == "hal9000" && !h.is_local));
+            assert!(all.hosts.iter().any(|h| h.is_local));
+
+            // Filtering by `hal9000` returns only remote sessions & spend.
+            let remote_only = collect_blocking(
+                Some(state.path().to_path_buf()),
+                Vec::new(),
+                &[ProviderKind::Copilot, ProviderKind::Codex],
+                &["hal9000".to_string()],
+                SyncMode::ReadOnly,
+            );
+            assert!(remote_only.available);
+            assert_eq!(remote_only.hosts.len(), 1);
+            assert_eq!(remote_only.hosts[0].host, "hal9000");
+            assert!((remote_only.total_month_cost_usd - 12.5).abs() < 0.01);
+        });
     }
 }

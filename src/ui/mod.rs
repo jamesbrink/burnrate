@@ -163,6 +163,9 @@ pub(crate) struct BurnrateApp {
     // Scheduler bookkeeping
     last_background_tick: Instant,
     last_insights_tick: Instant,
+    /// When parked in the tray on startup, wait briefly before the first hidden
+    /// background Scriber sync so login startup stays light (45s).
+    initial_hidden_sync_at: Option<Instant>,
     /// Local insights are due but no window is showing them; refresh on next show.
     insights_stale: bool,
     /// The dashboard window is covered by other windows or minimized.
@@ -354,6 +357,7 @@ impl BurnrateApp {
             update_check_seq: 0,
             last_background_tick: Instant::now(),
             last_insights_tick: Instant::now(),
+            initial_hidden_sync_at: None,
             insights_stale: false,
             root_occluded: false,
             child_viewport_wake_frames: 0,
@@ -373,10 +377,13 @@ impl BurnrateApp {
         app.trigger_dashboard_refresh(FetchMode::Scheduled);
         if app.settings.local_insights {
             if start_hidden {
-                // Stay light while parked in the tray; refresh when a window opens.
+                // Delay the first hidden background sync by 45s so login startup
+                // does not compete with disk and network I/O; opening the window
+                // earlier refreshes immediately via `insights_stale`.
                 app.insights_stale = true;
+                app.initial_hidden_sync_at = Some(Instant::now() + Duration::from_secs(45));
             } else {
-                app.trigger_insights_refresh();
+                app.trigger_insights_refresh(false);
             }
         }
         #[cfg(feature = "updater")]
@@ -438,27 +445,36 @@ impl BurnrateApp {
     fn refresh_workspace(&mut self) {
         self.trigger_dashboard_refresh(FetchMode::ManualAll);
         if self.settings.local_insights {
-            self.trigger_insights_refresh();
+            self.trigger_insights_refresh(true);
         }
     }
 
-    /// How long a hidden app can sleep: until the next scheduled refresh or update
-    /// check, but never longer than five minutes nor shorter than 15 seconds.
+    /// How long a hidden app can sleep: until the next scheduled refresh,
+    /// background Scriber sync, or update check (clamped to 15s..=300s).
     fn hidden_wakeup_delay(&self) -> Duration {
-        let refresh = Duration::from_secs(self.settings.default_refresh_secs.max(60))
+        let mut delay = Duration::from_secs(self.settings.default_refresh_secs.max(60))
             .saturating_sub(self.last_background_tick.elapsed());
+        if self.settings.local_insights {
+            let insights_due = if let Some(at) = self.initial_hidden_sync_at {
+                at.saturating_duration_since(Instant::now())
+            } else {
+                Duration::from_secs(self.settings.insights_refresh_secs.max(60))
+                    .saturating_sub(self.last_insights_tick.elapsed())
+            };
+            delay = delay.min(insights_due);
+        }
         #[cfg(feature = "updater")]
-        let refresh = if self.update_state.pending_relaunch.is_some() {
+        let delay = if self.update_state.pending_relaunch.is_some() {
             // Retry the idle check for the pending relaunch soon.
             Duration::from_secs(15)
         } else if self.settings.auto_check_updates
             && std::env::var_os("BURNRATE_NO_UPDATE_CHECK").is_none()
         {
-            refresh.min(UPDATE_CHECK_INTERVAL.saturating_sub(self.last_update_check.elapsed()))
+            delay.min(UPDATE_CHECK_INTERVAL.saturating_sub(self.last_update_check.elapsed()))
         } else {
-            refresh
+            delay
         };
-        refresh.clamp(Duration::from_secs(15), Duration::from_secs(300))
+        delay.clamp(Duration::from_secs(15), Duration::from_secs(300))
     }
 
     /// Whether a window is on screen that can show local insights.
@@ -466,16 +482,8 @@ impl BurnrateApp {
         self.hud_open || (self.main_visible && !self.root_occluded)
     }
 
-    /// Refresh now if a window can show the result, otherwise on the next show.
-    fn refresh_insights_when_visible(&mut self) {
-        if self.insights_ui_visible() {
-            self.trigger_insights_refresh();
-        } else {
-            self.insights_stale = true;
-        }
-    }
-
-    /// Run a refresh that was deferred while nothing could display it.
+    /// Run a refresh that was deferred during the initial startup grace period
+    /// as soon as a window becomes visible.
     fn refresh_stale_insights(&mut self) {
         if self.insights_stale
             && self.settings.local_insights
@@ -483,24 +491,39 @@ impl BurnrateApp {
             && self.insights_ui_visible()
         {
             self.insights_stale = false;
+            self.initial_hidden_sync_at = None;
             self.last_insights_tick = Instant::now();
-            self.trigger_insights_refresh();
+            self.trigger_insights_refresh(false);
         }
     }
 
-    fn trigger_insights_refresh(&mut self) {
+    /// Sync local harnesses first (publishing the fresh local report immediately),
+    /// then launch the separate single-flight SSH remote sync worker when enabled.
+    fn trigger_insights_refresh(&mut self, manual: bool) {
         if self.busy_insights {
             return;
         }
         self.busy_insights = true;
         self.insights_stale = false;
+        self.initial_hidden_sync_at = None;
+        self.last_insights_tick = Instant::now();
+        // Scriber's freshness window is 300s; force-sync on manual clicks or when
+        // the user chose a <= 5-minute interval so alternate ticks are never skipped.
+        let force_sync = manual || self.settings.insights_refresh_secs <= 300;
+        let sync_remotes = self.settings.sync_remote_hosts;
         let state = Arc::clone(&self.state);
         let tx = self.event_tx.clone();
         let wake = Arc::clone(&self.wake_ui);
         self.runtime.spawn(async move {
-            let report = state.local_usage().await;
+            let report = state.sync_local_usage(force_sync).await;
             let _ = tx.send(BackendEvent::LocalUsageUpdated(report));
             wake();
+
+            if sync_remotes && let Some(summary) = state.sync_remote_hosts(manual).await {
+                let updated = summary.outcomes.iter().any(|o| o.updated_sessions > 0);
+                let _ = tx.send(BackendEvent::RemoteSyncFinished { updated });
+                wake();
+            }
         });
     }
 
@@ -789,6 +812,7 @@ impl BurnrateApp {
             Ok(saved) => {
                 let insights_turned_on = !self.settings.local_insights && saved.local_insights;
                 let insights_turned_off = self.settings.local_insights && !saved.local_insights;
+                let remotes_turned_on = !self.settings.sync_remote_hosts && saved.sync_remote_hosts;
                 #[cfg(feature = "updater")]
                 let channel_changed = self.settings.update_channel != saved.update_channel;
                 #[cfg(feature = "updater")]
@@ -809,8 +833,10 @@ impl BurnrateApp {
                 if insights_turned_off {
                     self.local_usage = None;
                     self.insights_stale = false;
-                } else if insights_turned_on {
-                    self.refresh_insights_when_visible();
+                    self.initial_hidden_sync_at = None;
+                } else if insights_turned_on || (self.settings.local_insights && remotes_turned_on)
+                {
+                    self.trigger_insights_refresh(true);
                 }
                 #[cfg(feature = "updater")]
                 if channel_changed {
@@ -1405,8 +1431,9 @@ impl BurnrateApp {
                     if !self.settings.local_insights {
                         self.local_usage = None;
                         self.insights_stale = false;
+                        self.initial_hidden_sync_at = None;
                     } else if insights_enabled_now {
-                        self.refresh_insights_when_visible();
+                        self.trigger_insights_refresh(false);
                     }
                     #[cfg(feature = "updater")]
                     if channel_changed {
@@ -1467,6 +1494,27 @@ impl BurnrateApp {
                         self.local_usage = Some(report);
                     } else {
                         self.local_usage = None;
+                    }
+                }
+                BackendEvent::RemoteSyncFinished { updated } => {
+                    if self.settings.local_insights {
+                        let state = Arc::clone(&self.state);
+                        let tx = self.event_tx.clone();
+                        let wake = Arc::clone(&self.wake_ui);
+                        if updated {
+                            if self.insights_ui_visible() {
+                                self.workspace.request_history(ctx);
+                            } else {
+                                self.workspace.mark_history_dirty();
+                            }
+                        }
+                        // Refresh cached summary report read-only so any remote host
+                        // spend or sync_error annotations update in the UI immediately.
+                        self.runtime.spawn(async move {
+                            let report = state.read_local_usage(Vec::new()).await;
+                            let _ = tx.send(BackendEvent::LocalUsageUpdated(report));
+                            wake();
+                        });
                     }
                 }
                 BackendEvent::LoginStarted {
@@ -1647,13 +1695,18 @@ impl BurnrateApp {
             self.last_background_tick = Instant::now();
             self.trigger_dashboard_refresh(FetchMode::Scheduled);
         }
+        // Background Scriber sync runs on the configured interval even while
+        // hidden in the menu bar so `~/.scriber/index.db` stays continuously up
+        // to date across local harnesses and configured remotes.
         let insights_interval = Duration::from_secs(self.settings.insights_refresh_secs.max(60));
-        if self.settings.local_insights && self.last_insights_tick.elapsed() >= insights_interval {
-            self.last_insights_tick = Instant::now();
-            if self.insights_ui_visible() {
-                self.trigger_insights_refresh();
-            } else {
-                self.insights_stale = true;
+        if self.settings.local_insights {
+            if let Some(due_at) = self.initial_hidden_sync_at {
+                if Instant::now() >= due_at {
+                    self.initial_hidden_sync_at = None;
+                    self.trigger_insights_refresh(false);
+                }
+            } else if self.last_insights_tick.elapsed() >= insights_interval {
+                self.trigger_insights_refresh(false);
             }
         }
         self.refresh_stale_insights();
@@ -2269,7 +2322,7 @@ impl eframe::App for BurnrateApp {
                             ) {
                                 match action {
                                     InsightsAction::RefreshInsights => {
-                                        self.trigger_insights_refresh()
+                                        self.trigger_insights_refresh(true)
                                     }
                                     InsightsAction::ToggleInsights(enabled) => {
                                         let mut next = self.settings.clone();
@@ -2510,7 +2563,7 @@ impl eframe::App for BurnrateApp {
                 Action::RetryHistory => {
                     if self.settings.local_insights {
                         self.workspace.request_history(&ctx);
-                        self.trigger_insights_refresh();
+                        self.trigger_insights_refresh(true);
                     }
                 }
                 Action::HistorySettings => {

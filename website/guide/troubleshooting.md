@@ -143,7 +143,7 @@ burnrate debug env        # credential-override env vars + resolved provider CLI
 burnrate debug detect     # run provider auto-detection (read-only)
 burnrate debug load       # full startup load: detect + merge + orphan GC
 burnrate debug snapshot   # fetch scheduled usage snapshots (respects AWS cache & cap)
-burnrate debug insights   # collect scriber 0.19 local usage across all 21 local harnesses
+burnrate debug insights   # collect scriber 0.20 local & multi-host usage across 21 harnesses
 burnrate debug aws-budget # report this month's Cost Explorer API call count and cap
 ```
 

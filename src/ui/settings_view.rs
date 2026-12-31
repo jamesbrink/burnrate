@@ -314,7 +314,7 @@ fn general(
     ui.add_space(8.);
     let gap = 16.;
     let w = (ui.available_width() - gap) / 2.;
-    let (bounds, _) = ui.allocate_exact_size(vec2(ui.available_width(), 306.), Sense::hover());
+    let (bounds, _) = ui.allocate_exact_size(vec2(ui.available_width(), 396.), Sense::hover());
     for i in 0..2 {
         let b = area(
             bounds.left() + i as f32 * (w + gap),
@@ -340,7 +340,7 @@ fn general(
             egui::UiBuilder::new()
                 .max_rect(Rect::from_min_max(pos2(x, y + 39.), b.max - vec2(22., 12.))),
         );
-        child.spacing_mut().item_spacing.y = 20.;
+        child.spacing_mut().item_spacing.y = 18.;
         if i == 0 {
             let mut login = open_at_login;
             if toggle(
@@ -368,12 +368,21 @@ fn general(
         } else {
             changed |= toggle(
                 &mut child,
-                "Sync local history",
-                "Read session usage with Scriber on this device",
+                "Sync history in background",
+                "Keep your Scriber index synced on this interval",
                 &mut draft.local_insights,
             );
-            let y = y + 116.;
-            bold(child.painter(), x, y, "Sync interval", 14.5, c.text);
+            child.add_enabled_ui(draft.local_insights, |ui| {
+                changed |= toggle(
+                    ui,
+                    "Sync remote hosts",
+                    "Pull auto-sync SSH remotes from ~/.scriber/remotes.json",
+                    &mut draft.sync_remote_hosts,
+                );
+            });
+            let (row_rect, _) = child.allocate_exact_size(vec2(w - 44., 66.), Sense::hover());
+            let row_y = row_rect.top() + 8.;
+            bold(child.painter(), x, row_y, "Sync interval", 14.5, c.text);
             let intervals = [300, 600, 1800, 3600];
             let active = intervals
                 .iter()
@@ -383,7 +392,7 @@ fn general(
                 paint::right(
                     child.painter(),
                     b.right() - 22.,
-                    y,
+                    row_y,
                     format!(
                         "Custom · {}",
                         format_duration_short(draft.insights_refresh_secs)
@@ -392,7 +401,7 @@ fn general(
                     c.soft,
                 );
             }
-            let track = area(x, y + 20., w - 44., 36.);
+            let track = area(x, row_y + 20., w - 44., 36.);
             let mut field = child.new_child(egui::UiBuilder::new().max_rect(track));
             if !draft.local_insights {
                 field.disable();
@@ -408,18 +417,33 @@ fn general(
                 draft.insights_refresh_secs = intervals[idx];
                 changed = true;
             }
-            label(
-                child.painter(),
-                x,
-                y + 89.,
-                if draft.local_insights {
-                    "History is grouped by provider across accounts."
-                } else {
-                    "Sync is paused. Your history stays on this device."
-                },
-                13.,
-                c.soft,
-            );
+            let remotes_summary = cached_remotes_summary(ui.ctx());
+            let note = if !draft.local_insights {
+                "Background sync is paused.".to_string()
+            } else if let Some(ref err) = remotes_summary.error {
+                format!("remotes.json error: {err}")
+            } else if !remotes_summary.remotes.is_empty() {
+                let names: Vec<String> = remotes_summary
+                    .remotes
+                    .iter()
+                    .map(|(host, auto)| {
+                        if *auto {
+                            host.clone()
+                        } else {
+                            format!("{host} (manual)")
+                        }
+                    })
+                    .collect();
+                format!("Remotes: {}", names.join(", "))
+            } else {
+                "Configure SSH remotes in ~/.scriber/remotes.json for multi-host.".to_string()
+            };
+            let note_color = if remotes_summary.error.is_some() && draft.local_insights {
+                c.gold
+            } else {
+                c.soft
+            };
+            child.add(egui::Label::new(RichText::new(note).size(12.5).color(note_color)).wrap());
         }
     }
     ui.add_space(8.);
@@ -466,6 +490,23 @@ fn general(
     ui.add_space(8.);
     changed |= web_server(ui, draft, web, actions);
     changed
+}
+
+fn cached_remotes_summary(ctx: &egui::Context) -> crate::insights::ConfiguredRemotesSummary {
+    let id = egui::Id::unique("settings_configured_remotes_cache");
+    let now = std::time::Instant::now();
+    if let Some((at, summary)) = ctx.data(|d| {
+        d.get_temp::<(
+            std::time::Instant,
+            crate::insights::ConfiguredRemotesSummary,
+        )>(id)
+    }) && now.duration_since(at) < std::time::Duration::from_secs(10)
+    {
+        return summary;
+    }
+    let summary = crate::insights::inspect_configured_remotes();
+    ctx.data_mut(|d| d.insert_temp(id, (now, summary.clone())));
+    summary
 }
 
 fn pill_button(ui: &Ui, r: Rect, id: &str, text: &str, primary: bool) -> bool {
@@ -1078,7 +1119,7 @@ fn alerts(
 
 
                     changed |= toggle(
-                        ui, "Desktop notifications", "Show a notification when usage reaches your threshold",
+                        ui, "Desktop notifications", "Show notifications for usage thresholds, resets, and errors",
                         &mut draft.notifications_enabled,
                     );
                     if draft.notifications_enabled
@@ -1140,6 +1181,11 @@ fn alerts(
                                     }
                                 }
                             },
+                        );
+
+                        changed |= toggle(
+                            ui, "Usage resets", "Notify when a quota window resets or is reset early",
+                            &mut draft.notify_on_resets,
                         );
 
                         changed |= toggle(

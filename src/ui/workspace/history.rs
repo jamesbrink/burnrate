@@ -1,10 +1,11 @@
-//! Daily totals by local session start. Scriber 0.19's timeline groups by last
+//! Daily totals by local session start. Scriber 0.20's timeline groups by last
 //! activity in UTC, whereas project, model and session queries filter by start.
-//! Use a read-only aggregate to keep the chart and those queries on one basis.
+//! Use a read-only aggregate to keep the chart and those queries on one basis,
+//! with full Schema v13 multi-host support and pre-v13 fallback.
 use super::*;
 use chrono::{Days, NaiveDate};
 use models::ProviderKind;
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::{Connection, OpenFlags, params};
 use std::collections::BTreeMap;
 
 #[derive(Default, Clone, Copy, Debug)]
@@ -39,8 +40,21 @@ pub struct Provider {
     pub ids: Vec<String>,
     pub series: Series,
 }
+pub struct HostSeries {
+    /// Raw SQLite `sessions.host` value (`""` for local, canonical label for remote).
+    pub raw_host: String,
+    /// User-facing host label (`local_host` for `""`, or remote label).
+    pub display_name: String,
+    pub is_local: bool,
+    pub series: Series,
+}
 pub struct History {
     pub first: NaiveDate,
+    pub local_host: String,
+    /// Raw host filter (`None` = all hosts, `Some("")` = local, `Some("hal9000")` = remote)
+    /// that produced `providers` and `combined`.
+    pub host_filter: Option<String>,
+    pub hosts: Vec<HostSeries>,
     pub providers: Vec<Provider>,
     pub combined: Series,
 }
@@ -141,10 +155,49 @@ fn provider_id(id: &str) -> &str {
     }
 }
 
-// Match Scriber 0.19's ranked_usage_sessions logic. Rank Codex rollout copies
-// before filtering by day. Forks have their own source keys and remain billable.
-// Only date, provider, count and sum leave SQLite.
-const DAILY: &str = r#"
+// Match Scriber 0.20's ranked_usage_sessions logic. Rank Codex rollout copies
+// across all hosts before filtering by host or day so duplicated rollouts never
+// double-count. Filter by host BEFORE `LAG(day)` so cross-day repeat subtraction
+// stays scoped to the selected host. Only date, provider, count and sum leave SQLite.
+const DAILY_WITH_HOST: &str = r#"
+WITH usage AS (
+    SELECT session_id, SUM(cost_usd) cost, SUM(input_tokens) inp, SUM(output_tokens) outp,
+           SUM(cache_read_tokens) reads, SUM(cache_creation_tokens) writes,
+           SUM(cache_write_reported) reported, SUM(cache_write_unreported) unreported,
+           COUNT(*) - COUNT(cache_write_reported) unknown_rows,
+           SUM(input_tokens+output_tokens+cache_creation_tokens+cache_read_tokens) tokens
+    FROM token_usage GROUP BY session_id
+), ranked AS (
+    SELECT s.host, s.provider, s.project_name,
+           CASE WHEN s.first_timestamp >= 0 AND date(s.first_timestamp/1000,'unixepoch','localtime') <= ?1
+           THEN date(s.first_timestamp/1000,'unixepoch','localtime') END day,
+           COALESCE(CASE WHEN s.provider <> 'codex' THEN s.parent_session_id END,
+                    s.session_id,s.file_path) logical_id,
+           COALESCE(u.cost,0) cost, u.inp,u.outp,u.reads,u.writes,u.reported,u.unreported,u.unknown_rows,
+           CASE WHEN s.provider='codex' THEN ROW_NUMBER() OVER (
+               PARTITION BY s.provider,s.project_name,COALESCE(s.source_key,s.session_id,s.file_path)
+               ORDER BY COALESCE(u.tokens,0) DESC, COALESCE(s.last_timestamp,s.first_timestamp,0) DESC,s.id DESC
+           ) ELSE 1 END AS rank
+    FROM sessions s LEFT JOIN usage u ON u.session_id=s.id WHERE s.superseded_by IS NULL
+), scoped AS (
+    SELECT * FROM ranked WHERE (?2 IS NULL OR host = ?2)
+), appearances AS (
+    SELECT provider,day,SUM(CASE WHEN rank=1 THEN cost ELSE 0 END) cost,
+           SUM(inp) FILTER (WHERE rank=1) inp, SUM(outp) FILTER (WHERE rank=1) outp,
+           SUM(reads) FILTER (WHERE rank=1) reads, SUM(writes) FILTER (WHERE rank=1) writes,
+           SUM(reported) FILTER (WHERE rank=1) reported,
+           SUM(unreported) FILTER (WHERE rank=1) unreported,
+           SUM(unknown_rows) FILTER (WHERE rank=1) unknown_rows,
+           LAG(day) OVER (PARTITION BY provider,project_name,logical_id ORDER BY day NULLS LAST) prior
+    FROM scoped GROUP BY provider,project_name,logical_id,day
+)
+SELECT provider,day,COUNT(*),SUM(cost),prior,COALESCE(SUM(inp),0),COALESCE(SUM(outp),0),
+       COALESCE(SUM(reads),0),COALESCE(SUM(writes),0),
+       SUM(reported),SUM(unreported),SUM(unknown_rows)
+FROM appearances GROUP BY provider,day,prior
+"#;
+
+const DAILY_NO_HOST: &str = r#"
 WITH usage AS (
     SELECT session_id, SUM(cost_usd) cost, SUM(input_tokens) inp, SUM(output_tokens) outp,
            SUM(cache_read_tokens) reads, SUM(cache_creation_tokens) writes,
@@ -180,6 +233,54 @@ SELECT provider,day,COUNT(*),SUM(cost),prior,COALESCE(SUM(inp),0),COALESCE(SUM(o
 FROM appearances GROUP BY provider,day,prior
 "#;
 
+// Separate host-partitioned pass for `History.hosts` so sessions observed on
+// two hosts never double-count inside a single host's series or `LAG(day)`.
+const DAILY_BY_HOST: &str = r#"
+WITH usage AS (
+    SELECT session_id, SUM(cost_usd) cost, SUM(input_tokens) inp, SUM(output_tokens) outp,
+           SUM(cache_read_tokens) reads, SUM(cache_creation_tokens) writes,
+           SUM(cache_write_reported) reported, SUM(cache_write_unreported) unreported,
+           COUNT(*) - COUNT(cache_write_reported) unknown_rows,
+           SUM(input_tokens+output_tokens+cache_creation_tokens+cache_read_tokens) tokens
+    FROM token_usage GROUP BY session_id
+), ranked AS (
+    SELECT s.host, s.provider, s.project_name,
+           CASE WHEN s.first_timestamp >= 0 AND date(s.first_timestamp/1000,'unixepoch','localtime') <= ?1
+           THEN date(s.first_timestamp/1000,'unixepoch','localtime') END day,
+           COALESCE(CASE WHEN s.provider <> 'codex' THEN s.parent_session_id END,
+                    s.session_id,s.file_path) logical_id,
+           COALESCE(u.cost,0) cost, u.inp,u.outp,u.reads,u.writes,u.reported,u.unreported,u.unknown_rows,
+           CASE WHEN s.provider='codex' THEN ROW_NUMBER() OVER (
+               PARTITION BY s.provider,s.project_name,COALESCE(s.source_key,s.session_id,s.file_path)
+               ORDER BY COALESCE(u.tokens,0) DESC, COALESCE(s.last_timestamp,s.first_timestamp,0) DESC,s.id DESC
+           ) ELSE 1 END AS rank
+    FROM sessions s LEFT JOIN usage u ON u.session_id=s.id WHERE s.superseded_by IS NULL
+), appearances AS (
+    SELECT host,day,SUM(CASE WHEN rank=1 THEN cost ELSE 0 END) cost,
+           SUM(inp) FILTER (WHERE rank=1) inp, SUM(outp) FILTER (WHERE rank=1) outp,
+           SUM(reads) FILTER (WHERE rank=1) reads, SUM(writes) FILTER (WHERE rank=1) writes,
+           SUM(reported) FILTER (WHERE rank=1) reported,
+           SUM(unreported) FILTER (WHERE rank=1) unreported,
+           SUM(unknown_rows) FILTER (WHERE rank=1) unknown_rows,
+           LAG(day) OVER (PARTITION BY host,provider,project_name,logical_id ORDER BY day NULLS LAST) prior
+    FROM ranked GROUP BY host,provider,project_name,logical_id,day
+)
+SELECT host,day,COUNT(*),SUM(cost),prior,COALESCE(SUM(inp),0),COALESCE(SUM(outp),0),
+       COALESCE(SUM(reads),0),COALESCE(SUM(writes),0),
+       SUM(reported),SUM(unreported),SUM(unknown_rows)
+FROM appearances GROUP BY host,day,prior
+"#;
+
+pub(super) fn has_host_column(db: &Connection) -> bool {
+    let Ok(mut stmt) = db.prepare("PRAGMA table_info(sessions)") else {
+        return false;
+    };
+    let Ok(rows) = stmt.query_map([], |row| row.get::<_, String>(1)) else {
+        return false;
+    };
+    rows.flatten().any(|col| col == "host")
+}
+
 // Scriber counts known samples, but unknown coverage is counted per legacy row.
 // A tokenless session adds neither missing samples nor legacy rows.
 pub(super) fn read_coverage(
@@ -194,20 +295,76 @@ pub(super) fn read_coverage(
     })
 }
 
-pub fn load() -> anyhow::Result<History> {
-    // Read the last committed snapshot, even while Scriber is updating it.
-    let db = Connection::open_with_flags(
-        scriber::scriber_dir()?.join("index.db"),
-        OpenFlags::SQLITE_OPEN_READ_ONLY,
-    )?;
+pub fn load(host_filter: Option<&str>) -> anyhow::Result<History> {
+    // Read the last committed snapshot without creating directories or migrating
+    // legacy state, even while Scriber is updating it.
+    let dir = crate::insights::scriber_dir_readonly()
+        .ok_or_else(|| anyhow::anyhow!("Missing Scriber directory"))?;
+    let db = Connection::open_with_flags(dir.join("index.db"), OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     // A short-lived aggregate: do not keep a large page cache or mapping around.
     let _ = db.pragma_update(None, "cache_size", -512);
     let _ = db.pragma_update(None, "mmap_size", 0);
-    aggregate(&db, Local::now().date_naive())
+    let local_host = crate::insights::local_host_readonly();
+    aggregate(&db, Local::now().date_naive(), host_filter, &local_host)
 }
-fn aggregate(db: &Connection, today: NaiveDate) -> anyhow::Result<History> {
-    let mut stmt = db.prepare(DAILY)?;
-    let rows = stmt.query_map([today.to_string()], |row| {
+
+type DailyRow = (String, Option<NaiveDate>, Usage, Option<NaiveDate>);
+
+fn collect_rows(
+    rows: impl Iterator<Item = rusqlite::Result<(String, Option<String>, Usage, Option<String>)>>,
+    first: &mut NaiveDate,
+) -> anyhow::Result<Vec<DailyRow>> {
+    let mut values = Vec::new();
+    for row in rows {
+        let (key, day, usage, prior) = row?;
+        let date = day.map(|s| s.parse::<NaiveDate>()).transpose()?;
+        let prior = prior.map(|s| s.parse::<NaiveDate>()).transpose()?;
+        if let Some(d) = date {
+            *first = (*first).min(d);
+        }
+        values.push((key, date, usage, prior));
+    }
+    Ok(values)
+}
+
+fn push_series(
+    s: &mut Series,
+    first: NaiveDate,
+    date: Option<NaiveDate>,
+    usage: Usage,
+    prior: Option<NaiveDate>,
+) {
+    if let Some(d) = date {
+        let end = (d - first).num_days() as usize;
+        s.daily[end] += usage;
+        if let Some(prev) = prior {
+            s.repeats.push((
+                Span {
+                    start: (prev - first).num_days() as usize,
+                    end,
+                },
+                usage.sessions,
+            ));
+        }
+    } else {
+        s.undated += Usage {
+            sessions: if prior.is_none() { usage.sessions } else { 0 },
+            ..usage
+        };
+    }
+}
+
+fn aggregate(
+    db: &Connection,
+    today: NaiveDate,
+    host_filter: Option<&str>,
+    local_host: &str,
+) -> anyhow::Result<History> {
+    let has_host = has_host_column(db);
+    let today_str = today.to_string();
+    let mut first = today - Days::new(13);
+
+    let parse_row = |row: &rusqlite::Row<'_>| {
         Ok((
             row.get::<_, String>(0)?,
             row.get::<_, Option<String>>(1)?,
@@ -219,18 +376,28 @@ fn aggregate(db: &Connection, today: NaiveDate) -> anyhow::Result<History> {
             },
             row.get::<_, Option<String>>(4)?,
         ))
-    })?;
-    let mut first = today - Days::new(13);
-    let mut values = Vec::new();
-    for row in rows {
-        let (id, day, usage, prior) = row?;
-        let date = day.map(|s| s.parse::<NaiveDate>()).transpose()?;
-        let prior = prior.map(|s| s.parse::<NaiveDate>()).transpose()?;
-        if let Some(d) = date {
-            first = first.min(d);
-        }
-        values.push((id, date, usage, prior));
-    }
+    };
+
+    let host_values = if has_host {
+        let mut stmt = db.prepare(DAILY_BY_HOST)?;
+        let rows = stmt.query_map([&today_str], parse_row)?;
+        collect_rows(rows, &mut first)?
+    } else {
+        Vec::new()
+    };
+
+    let provider_values = if has_host {
+        let mut stmt = db.prepare(DAILY_WITH_HOST)?;
+        let rows = stmt.query_map(params![&today_str, host_filter], parse_row)?;
+        collect_rows(rows, &mut first)?
+    } else if host_filter.is_some_and(|h| !h.is_empty()) {
+        Vec::new()
+    } else {
+        let mut stmt = db.prepare(DAILY_NO_HOST)?;
+        let rows = stmt.query_map([&today_str], parse_row)?;
+        collect_rows(rows, &mut first)?
+    };
+
     let n = (today - first).num_days() as usize + 1;
     let empty = || Series {
         daily: vec![Usage::default(); n],
@@ -238,7 +405,7 @@ fn aggregate(db: &Connection, today: NaiveDate) -> anyhow::Result<History> {
     };
     let mut combined = empty();
     let mut map = BTreeMap::new();
-    for (id, date, usage, prior) in values {
+    for (id, date, usage, prior) in provider_values {
         let key = provider_id(&id).to_owned();
         let source = map.entry(key.clone()).or_insert_with(|| {
             let provider = ProviderKind::ALL
@@ -268,29 +435,49 @@ fn aggregate(db: &Connection, today: NaiveDate) -> anyhow::Result<History> {
         if !source.ids.contains(&id) {
             source.ids.push(id);
         }
-        for s in [&mut source.series, &mut combined] {
-            if let Some(d) = date {
-                let end = (d - first).num_days() as usize;
-                s.daily[end] += usage;
-                if let Some(prev) = prior {
-                    s.repeats.push((
-                        Span {
-                            start: (prev - first).num_days() as usize,
-                            end,
-                        },
-                        usage.sessions,
-                    ));
-                }
-            } else {
-                s.undated += Usage {
-                    sessions: if prior.is_none() { usage.sessions } else { 0 },
-                    ..usage
-                };
-            }
-        }
+        push_series(&mut source.series, first, date, usage, prior);
+        push_series(&mut combined, first, date, usage, prior);
     }
+
+    let hosts = if has_host {
+        let mut host_map: BTreeMap<String, HostSeries> = BTreeMap::new();
+        for (raw_host, date, usage, prior) in host_values {
+            let is_local = raw_host.is_empty();
+            let entry = host_map
+                .entry(raw_host.clone())
+                .or_insert_with(|| HostSeries {
+                    display_name: if is_local {
+                        local_host.to_string()
+                    } else {
+                        raw_host.clone()
+                    },
+                    raw_host,
+                    is_local,
+                    series: empty(),
+                });
+            push_series(&mut entry.series, first, date, usage, prior);
+        }
+        host_map.into_values().collect()
+    } else if !map.is_empty() {
+        vec![HostSeries {
+            raw_host: String::new(),
+            display_name: local_host.to_string(),
+            is_local: true,
+            series: Series {
+                daily: combined.daily.clone(),
+                undated: combined.undated,
+                repeats: combined.repeats.clone(),
+            },
+        }]
+    } else {
+        Vec::new()
+    };
+
     Ok(History {
         first,
+        local_host: local_host.to_string(),
+        host_filter: host_filter.map(str::to_string),
+        hosts,
         providers: map.into_values().collect(),
         combined,
     })
@@ -337,8 +524,11 @@ mod tests {
         }
         db.execute_batch("UPDATE token_usage SET cache_write_reported = NULL,cache_write_unreported = NULL WHERE session_id=7;
                           UPDATE token_usage SET cache_write_reported = 0,cache_write_unreported = 1 WHERE session_id=3;").unwrap();
-        let h = aggregate(&db, today).unwrap();
+        let h = aggregate(&db, today, None, "halcyon").unwrap();
         use scriber::types::CacheWriteCoverage;
+        assert_eq!(h.hosts.len(), 1);
+        assert_eq!(h.hosts[0].display_name, "halcyon");
+        assert!(h.hosts[0].is_local);
         assert_eq!(
             h.total(Period::Week, &h.combined).coverage,
             CacheWriteCoverage {
@@ -366,5 +556,72 @@ mod tests {
         assert_eq!(h.total(Period::Week, &h.combined).tokens, [12, 0, 0, 0]);
         assert_eq!(h.total(Period::All, &h.combined).tokens, [32, 0, 0, 0]);
         assert_eq!(h.providers.len(), 3);
+    }
+
+    #[test]
+    fn multihost_history_isolates_repeats_and_ranks_codex_across_hosts() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch("
+        CREATE TABLE sessions(id INTEGER,host TEXT NOT NULL DEFAULT '',provider,project_name,session_id,parent_session_id,source_key,file_path,first_timestamp,last_timestamp,superseded_by);
+        CREATE TABLE token_usage(session_id,cost_usd,input_tokens,output_tokens,cache_creation_tokens,cache_read_tokens,cache_write_reported,cache_write_unreported);
+        ").unwrap();
+        let today = NaiveDate::from_ymd_opt(2026, 12, 30).unwrap();
+        let ts = |age: u64| {
+            (today - Days::new(age))
+                .and_hms_opt(12, 0, 0)
+                .unwrap()
+                .and_local_timezone(Local)
+                .unwrap()
+                .timestamp_millis()
+        };
+        for (i, host, provider, project, sid, parent, source, age, cost) in [
+            (1, "", "claude", "p", "s1", None, None, 2, 10),
+            (2, "", "claude", "p", "s2", Some("s1"), None, 0, 5),
+            (3, "hal9000", "claude", "p", "s3", Some("s1"), None, 1, 7),
+            (
+                4,
+                "hal9000",
+                "codex",
+                "p",
+                "cx1",
+                None,
+                Some("roll1"),
+                0,
+                20,
+            ),
+            (5, "", "codex", "p", "cx1", None, Some("roll1"), 0, 3),
+        ] {
+            db.execute(
+                "INSERT INTO sessions VALUES(?,?,?,?,?,?,?,NULL,?,?,NULL)",
+                rusqlite::params![
+                    i,
+                    host,
+                    provider,
+                    project,
+                    sid,
+                    parent,
+                    source,
+                    ts(age),
+                    ts(age)
+                ],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO token_usage VALUES(?,?,?,0,0,0,1,0)",
+                [i, cost, cost],
+            )
+            .unwrap();
+        }
+        let all = aggregate(&db, today, None, "halcyon").unwrap();
+        assert_eq!(all.hosts.len(), 2);
+        assert_eq!(all.total(Period::Week, &all.combined).cost_usd, 42.);
+
+        let remote = aggregate(&db, today, Some("hal9000"), "halcyon").unwrap();
+        assert_eq!(remote.host_filter.as_deref(), Some("hal9000"));
+        assert_eq!(remote.total(Period::Week, &remote.combined).cost_usd, 27.);
+        assert_eq!(remote.total(Period::Week, &remote.combined).sessions, 2);
+
+        let local = aggregate(&db, today, Some(""), "halcyon").unwrap();
+        assert_eq!(local.total(Period::Week, &local.combined).cost_usd, 15.);
     }
 }

@@ -5,7 +5,7 @@ use egui::*;
 use scriber::{filter::ResolvedFilter, index::IndexStore};
 
 use super::{explore, explore_data};
-type Key = (Period, Option<usize>, usize);
+type Key = (Period, Option<usize>, Option<String>, usize);
 
 #[derive(Default)]
 pub(super) struct Details {
@@ -65,10 +65,12 @@ enum Content {
 
 fn filter(
     providers: Vec<String>,
+    hosts: Vec<String>,
     bounds: Option<(NaiveDate, NaiveDate)>,
 ) -> anyhow::Result<ResolvedFilter> {
     let mut filter = ResolvedFilter {
         providers,
+        hosts,
         ..Default::default()
     };
     if let Some((a, b)) = bounds {
@@ -175,11 +177,13 @@ pub(super) fn model_name(raw: &str) -> &str {
     raw.split(['?', '#']).next().unwrap_or_default()
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn show(
     ui: &mut Ui,
     rect: Rect,
     report: &History,
     index: Option<usize>,
+    host_filter: Option<&str>,
     period: Period,
     tab: &mut usize,
     details: &mut Details,
@@ -197,25 +201,49 @@ pub(super) fn show(
         palette().text,
     )
     .right();
-    label(
-        p,
-        end + 16.,
-        y,
-        provider.map_or("All providers", |v| &v.display_name),
-        14.,
+    let host_display = host_filter.map(|raw| {
+        if raw.is_empty() {
+            report.local_host.as_str()
+        } else {
+            raw
+        }
+    });
+    let scope_text = match (provider, host_display) {
+        (Some(v), Some(h)) => format!("{} · {h}", v.display_name),
+        (Some(v), None) => v.display_name.clone(),
+        (None, Some(h)) => format!("All providers · {h}"),
+        (None, None) => "All providers".to_string(),
+    };
+    let tabs_left = rect.right() - 478.;
+    let scope_max_w = (tabs_left - (end + 16.) - 12.).max(20.);
+    let mut scope_job = egui::text::LayoutJob::simple_singleline(
+        scope_text,
+        FontId::proportional(14.),
+        palette().soft,
+    );
+    scope_job.wrap = egui::text::TextWrapping::truncate_at_width(scope_max_w);
+    let scope_galley = p.layout_job(scope_job);
+    p.galley(
+        pos2(end + 16., y - scope_galley.size().y * 0.5),
+        scope_galley,
         palette().soft,
     );
     *tab = segment(
         ui,
-        area(rect.right() - 478., y - 17., 460., 34.),
+        area(tabs_left, y - 17., 460., 34.),
         "breakdown",
         &["Projects", "Models", "Tools", "Activity", "Sessions"],
         *tab,
     );
     let list = Rect::from_min_max(rect.min + vec2(20., 60.), rect.max - vec2(20., 12.));
     line(p, list.left_top(), list.right_top(), palette().rule);
-    let key = (period, index, if *tab == 1 { 0 } else { *tab });
-    if details.waiting(key) {
+    let key = (
+        period,
+        index,
+        host_filter.map(str::to_string),
+        if *tab == 1 { 0 } else { *tab },
+    );
+    if details.waiting(key.clone()) {
         centered(
             p,
             list.center(),
@@ -225,20 +253,24 @@ pub(super) fn show(
         );
         return;
     }
-    if details.key != Some(key) {
+    if details.key.as_ref() != Some(&key) {
         let (tx, rx) = std::sync::mpsc::channel();
+        let tab_kind = key.3;
         *details = Details {
             key: Some(key),
             pending: Some(rx),
             ..Default::default()
         };
         let providers = provider.map_or_else(Vec::new, |v| v.ids.clone());
+        let hosts = host_display
+            .map(|h| vec![h.to_string()])
+            .unwrap_or_default();
         let span = report.span(period);
         let bounds =
             (period != Period::All).then(|| (report.date(span.start), report.date(span.end)));
         let ctx = ui.ctx().clone();
         std::thread::spawn(move || {
-            let result = filter(providers, bounds).and_then(|f| query(&f, key.2));
+            let result = filter(providers, hosts, bounds).and_then(|f| query(&f, tab_kind));
             if tx.send(result).is_ok() {
                 ctx.request_repaint();
             }
@@ -252,13 +284,16 @@ pub(super) fn show(
         );
         return;
     }
+    let multi_host = report.hosts.len() > 1;
     let rows = match &details.content {
         Some(Content::Catalog(c)) => {
             return details.browser.list(ui, list, c, *tab == 1, period);
         }
         Some(Content::Rows(rows)) => rows,
         Some(Content::Activity(values)) => return activity(p, list, values),
-        Some(Content::Sessions(rows)) => return sessions(ui, list, rows, &mut details.expanded),
+        Some(Content::Sessions(rows)) => {
+            return sessions(ui, list, rows, multi_host, &mut details.expanded);
+        }
         None => {
             centered(
                 p,
@@ -318,8 +353,9 @@ impl Details {
         let Some(h) = self.pinned.as_ref().or(history) else {
             return false;
         };
-        if let (Some((period, index, _)), Some(Content::Catalog(c))) = (self.key, &self.content) {
-            return self.browser.detail(ui, rect, c, h, period, index);
+        if let (Some((period, index, _, _)), Some(Content::Catalog(c))) = (&self.key, &self.content)
+        {
+            return self.browser.detail(ui, rect, c, h, *period, *index);
         }
         false
     }
@@ -366,6 +402,7 @@ fn activity(p: &Painter, r: Rect, values: &[(&str, String); 8]) {
 // Fetch only ranked metadata from the same local index that produced the report.
 // Do not retain transcript text, raw paths, or session identifiers in UI state.
 struct Session {
+    host: String,
     project: String,
     provider: String,
     started: String,
@@ -378,6 +415,7 @@ fn ranked(db: &IndexStore, filter: &ResolvedFilter) -> anyhow::Result<Vec<Sessio
     Ok(rows
         .into_iter()
         .map(|s| Session {
+            host: s.host,
             project: project_name(&s.project).to_string(),
             provider: s.provider.clone(),
             started: s
@@ -405,7 +443,13 @@ fn ranked(db: &IndexStore, filter: &ResolvedFilter) -> anyhow::Result<Vec<Sessio
         })
         .collect())
 }
-fn sessions(ui: &mut Ui, list: Rect, rows: &[Session], expanded: &mut Option<usize>) {
+fn sessions(
+    ui: &mut Ui,
+    list: Rect,
+    rows: &[Session],
+    multi_host: bool,
+    expanded: &mut Option<usize>,
+) {
     if rows.is_empty() {
         centered(
             ui.painter(),
@@ -499,11 +543,16 @@ fn sessions(ui: &mut Ui, list: Rect, rows: &[Session], expanded: &mut Option<usi
                     let (detail, _) =
                         ui.allocate_exact_size(vec2(ui.available_width(), 90.), Sense::hover());
                     let p = ui.painter();
+                    let detail_header = if multi_host && !s.host.is_empty() {
+                        format!("Host: {}  ·  {}", s.host, s.models)
+                    } else {
+                        s.models.clone()
+                    };
                     label(
                         &p.with_clip_rect(detail),
                         detail.left() + 8.,
                         detail.top() + 16.,
-                        &s.models,
+                        detail_header,
                         13.,
                         palette().soft,
                     );
@@ -567,13 +616,13 @@ mod tests {
     fn stale_results_are_discarded_before_the_next_request() {
         let (tx, rx) = std::sync::mpsc::channel();
         let mut details = Details {
-            key: Some((Period::All, None, 0)),
+            key: Some((Period::All, None, None, 0)),
             pending: Some(rx),
             ..Default::default()
         };
-        let requested = (Period::Week, Some(2), 1);
-        assert!(details.waiting(requested));
-        assert!(details.waiting((Period::Week, None, 3)));
+        let requested = (Period::Week, Some(2), None, 1);
+        assert!(details.waiting(requested.clone()));
+        assert!(details.waiting((Period::Week, None, None, 3)));
         tx.send(Ok(Content::Rows(vec![]))).unwrap();
         assert!(!details.waiting(requested));
         assert!(details.content.is_none());
@@ -582,14 +631,14 @@ mod tests {
     #[test]
     fn invalidating_history_rejects_a_late_result_for_the_same_range() {
         let (tx, rx) = std::sync::mpsc::channel();
-        let selection = (Period::Week, None, 0);
+        let selection = (Period::Week, None, None, 0);
         let mut details = Details {
-            key: Some(selection),
+            key: Some(selection.clone()),
             pending: Some(rx),
             ..Default::default()
         };
         details.invalidate();
-        assert!(details.waiting(selection));
+        assert!(details.waiting(selection.clone()));
         tx.send(Ok(Content::Rows(vec![]))).unwrap();
         assert!(!details.waiting(selection));
         assert!(details.content.is_none());
@@ -622,7 +671,7 @@ mod tests {
         let mut workspace = Workspace {
             source: Some(1),
             details: Details {
-                key: Some((Period::Week, Some(1), 0)),
+                key: Some((Period::Week, Some(1), None, 0)),
                 content: Some(Content::Rows(vec![])),
                 ..Default::default()
             },
@@ -630,6 +679,9 @@ mod tests {
             ..Default::default()
         };
         tx.send(Some(History {
+            local_host: "local".into(),
+            host_filter: None,
+            hosts: vec![],
             providers: vec![],
             first: Local::now().date_naive(),
             combined: Default::default(),
