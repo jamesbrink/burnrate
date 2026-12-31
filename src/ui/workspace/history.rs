@@ -1,7 +1,6 @@
-//! Daily totals by local session start. Scriber 0.22's timeline groups by last
-//! activity in UTC, whereas project, model and session queries filter by start.
-//! Use a read-only aggregate to keep the chart and those queries on one basis,
-//! with Schema v14 materialized rollup fast paths and v13/pre-v13 fallbacks.
+//! Daily totals by local latest activity date (`COALESCE(last_timestamp, first_timestamp)`),
+//! matching Scriber 0.22's `since_ms`/`until_ms` windowing across projects, models, tools,
+//! and sessions, with Schema v14 materialized rollup fast paths and v13/pre-v13 fallbacks.
 use super::*;
 use chrono::{Days, NaiveDate};
 use models::ProviderKind;
@@ -164,8 +163,9 @@ fn provider_id(id: &str) -> &str {
 const DAILY_V14_WITH_HOST: &str = r#"
 WITH scoped AS (
     SELECT s.provider, s.project_name, s.logical_session_key,
-           CASE WHEN s.first_timestamp >= 0 AND date(s.first_timestamp/1000,'unixepoch','localtime') <= ?1
-           THEN date(s.first_timestamp/1000,'unixepoch','localtime') END day,
+           CASE WHEN COALESCE(s.last_timestamp, s.first_timestamp) >= 0
+                 AND date(COALESCE(s.last_timestamp, s.first_timestamp)/1000,'unixepoch','localtime') <= ?1
+           THEN date(COALESCE(s.last_timestamp, s.first_timestamp)/1000,'unixepoch','localtime') END day,
            s.is_usage_primary,
            s.total_cost_usd, s.total_input_tokens, s.total_output_tokens,
            s.total_cache_read_tokens, s.total_cache_creation_tokens,
@@ -194,8 +194,9 @@ FROM appearances GROUP BY provider, day, prior
 const DAILY_V14_BY_HOST: &str = r#"
 WITH scoped AS (
     SELECT s.host, s.provider, s.project_name, s.logical_session_key,
-           CASE WHEN s.first_timestamp >= 0 AND date(s.first_timestamp/1000,'unixepoch','localtime') <= ?1
-           THEN date(s.first_timestamp/1000,'unixepoch','localtime') END day,
+           CASE WHEN COALESCE(s.last_timestamp, s.first_timestamp) >= 0
+                 AND date(COALESCE(s.last_timestamp, s.first_timestamp)/1000,'unixepoch','localtime') <= ?1
+           THEN date(COALESCE(s.last_timestamp, s.first_timestamp)/1000,'unixepoch','localtime') END day,
            s.is_usage_primary,
            s.total_cost_usd, s.total_input_tokens, s.total_output_tokens,
            s.total_cache_read_tokens, s.total_cache_creation_tokens,
@@ -235,8 +236,9 @@ WITH usage AS (
     FROM token_usage GROUP BY session_id
 ), ranked AS (
     SELECT s.host, s.provider, s.project_name,
-           CASE WHEN s.first_timestamp >= 0 AND date(s.first_timestamp/1000,'unixepoch','localtime') <= ?1
-           THEN date(s.first_timestamp/1000,'unixepoch','localtime') END day,
+           CASE WHEN COALESCE(s.last_timestamp, s.first_timestamp) >= 0
+                 AND date(COALESCE(s.last_timestamp, s.first_timestamp)/1000,'unixepoch','localtime') <= ?1
+           THEN date(COALESCE(s.last_timestamp, s.first_timestamp)/1000,'unixepoch','localtime') END day,
            COALESCE(CASE WHEN s.provider <> 'codex' THEN s.parent_session_id END,
                     s.session_id,s.file_path) logical_id,
            COALESCE(u.cost,0) cost, u.inp,u.outp,u.reads,u.writes,u.reported,u.unreported,u.unknown_rows,
@@ -273,8 +275,9 @@ WITH usage AS (
     FROM token_usage GROUP BY session_id
 ), ranked AS (
     SELECT s.provider, s.project_name,
-           CASE WHEN s.first_timestamp >= 0 AND date(s.first_timestamp/1000,'unixepoch','localtime') <= ?1
-           THEN date(s.first_timestamp/1000,'unixepoch','localtime') END day,
+           CASE WHEN COALESCE(s.last_timestamp, s.first_timestamp) >= 0
+                 AND date(COALESCE(s.last_timestamp, s.first_timestamp)/1000,'unixepoch','localtime') <= ?1
+           THEN date(COALESCE(s.last_timestamp, s.first_timestamp)/1000,'unixepoch','localtime') END day,
            COALESCE(CASE WHEN s.provider <> 'codex' THEN s.parent_session_id END,
                     s.session_id,s.file_path) logical_id,
            COALESCE(u.cost,0) cost, u.inp,u.outp,u.reads,u.writes,u.reported,u.unreported,u.unknown_rows,
@@ -311,8 +314,9 @@ WITH usage AS (
     FROM token_usage GROUP BY session_id
 ), ranked AS (
     SELECT s.host, s.provider, s.project_name,
-           CASE WHEN s.first_timestamp >= 0 AND date(s.first_timestamp/1000,'unixepoch','localtime') <= ?1
-           THEN date(s.first_timestamp/1000,'unixepoch','localtime') END day,
+           CASE WHEN COALESCE(s.last_timestamp, s.first_timestamp) >= 0
+                 AND date(COALESCE(s.last_timestamp, s.first_timestamp)/1000,'unixepoch','localtime') <= ?1
+           THEN date(COALESCE(s.last_timestamp, s.first_timestamp)/1000,'unixepoch','localtime') END day,
            COALESCE(CASE WHEN s.provider <> 'codex' THEN s.parent_session_id END,
                     s.session_id,s.file_path) logical_id,
            COALESCE(u.cost,0) cost, u.inp,u.outp,u.reads,u.writes,u.reported,u.unreported,u.unknown_rows,
@@ -786,10 +790,36 @@ mod tests {
                 .unwrap()
                 .timestamp_millis()
         };
-        for (id, host, provider, project, sid, parent, source, age, cost) in [
-            (1, "", "qwen", "p", "q1", None, None, 2, 10.0),
-            (2, "", "qwen", "p", "q2", Some("q1"), None, 0, 5.0),
-            (3, "hal9000", "continue", "p", "c1", None, None, 1, 7.5),
+        // Includes: child session, multi-host, winning/losing Codex copies, new harnesses
+        // (qwen/continue/aider), a multi-day session crossing the 7-day window edge
+        // (first_ts 10d ago, last_ts today), a superseded row, an undated row with unknown
+        // cache-write coverage, and a tokenless row.
+        for (id, host, provider, project, sid, parent, source, first_age, last_age, sup) in [
+            (1, "", "qwen", "p", "q1", None, None, Some(2), Some(2), None),
+            (
+                2,
+                "",
+                "qwen",
+                "p",
+                "q2",
+                Some("q1"),
+                None,
+                Some(0),
+                Some(0),
+                None,
+            ),
+            (
+                3,
+                "hal9000",
+                "continue",
+                "p",
+                "c1",
+                None,
+                None,
+                Some(1),
+                Some(1),
+                None,
+            ),
             (
                 4,
                 "hal9000",
@@ -798,16 +828,75 @@ mod tests {
                 "cx1",
                 None,
                 Some("roll1"),
-                0,
-                20.0,
+                Some(0),
+                Some(0),
+                None,
             ),
-            (5, "", "codex", "p", "cx1", None, Some("roll1"), 0, 3.0),
-            (6, "", "aider", "p", "a1", None, None, 0, 4.0),
+            (
+                5,
+                "",
+                "codex",
+                "p",
+                "cx1",
+                None,
+                Some("roll1"),
+                Some(0),
+                Some(0),
+                None,
+            ),
+            (
+                6,
+                "",
+                "aider",
+                "p",
+                "a1",
+                None,
+                None,
+                Some(10),
+                Some(0),
+                None,
+            ),
+            (
+                7,
+                "",
+                "aider",
+                "p",
+                "a-sup",
+                None,
+                None,
+                Some(0),
+                Some(0),
+                Some(6),
+            ),
+            (
+                8,
+                "",
+                "goose",
+                "p",
+                "g-undated",
+                None,
+                None,
+                None,
+                None,
+                None,
+            ),
+            (
+                9,
+                "",
+                "goose",
+                "p",
+                "g-empty",
+                None,
+                None,
+                Some(1),
+                Some(1),
+                None,
+            ),
         ] {
             db.execute(
                 "INSERT INTO sessions(id,host,provider,project_name,session_id,parent_session_id,
-                    source_key,file_path,first_timestamp,last_timestamp,file_size,file_mtime,indexed_at)
-                 VALUES (?,?,?,?,?,?,?,?,?,?,0,0,0)",
+                    source_key,file_path,first_timestamp,last_timestamp,superseded_by,file_size,file_mtime,indexed_at)
+                 VALUES (?,?,?,?,?,?,?,?,?,?,?,0,0,0)",
                 rusqlite::params![
                     id,
                     host,
@@ -817,17 +906,28 @@ mod tests {
                     parent,
                     source,
                     format!("fake-{id}"),
-                    ts(age),
-                    ts(age),
+                    first_age.map(&ts),
+                    last_age.map(&ts),
+                    sup,
                 ],
             )
             .unwrap();
-            let input_tokens = if id == 4 { 400 } else { 100 };
+        }
+        for (id, cost, inp, rep, unrep) in [
+            (1, 10.0, 100, Some(1), Some(0)),
+            (2, 5.0, 100, Some(0), Some(1)),
+            (3, 7.5, 100, Some(1), Some(0)),
+            (4, 20.0, 400, Some(1), Some(0)),
+            (5, 3.0, 100, Some(1), Some(0)),
+            (6, 4.0, 100, Some(1), Some(0)),
+            (7, 99.0, 500, Some(1), Some(0)),
+            (8, 8.0, 100, None, None),
+        ] {
             db.execute(
                 "INSERT INTO token_usage(session_id,model,cost_usd,input_tokens,output_tokens,
                     cache_creation_tokens,cache_read_tokens,cache_write_reported,cache_write_unreported)
-                 VALUES (?1,'m1',?2,?3,20,10,5,1,0)",
-                rusqlite::params![id, cost, input_tokens],
+                 VALUES (?1,'m1',?2,?3,20,10,5,?4,?5)",
+                rusqlite::params![id, cost, inp, rep, unrep],
             )
             .unwrap();
         }
@@ -835,39 +935,89 @@ mod tests {
 
         let v14 = aggregate(&db, today, None, "halcyon").unwrap();
         assert_eq!(v14.hosts.len(), 2);
-        assert_eq!(v14.providers.len(), 4);
         assert!(v14.providers.iter().any(|p| p.display_name == "Qwen Code"));
         assert!(v14.providers.iter().any(|p| p.display_name == "Continue"));
         assert!(v14.providers.iter().any(|p| p.display_name == "Aider"));
-        assert!((v14.total(Period::Week, &v14.combined).cost_usd - 46.5).abs() < 1e-9);
-        assert_eq!(v14.total(Period::Week, &v14.combined).sessions, 4);
 
-        // Temporarily lower schema_version to 13 to force the legacy path and assert exact parity.
-        db.execute(
-            "UPDATE meta SET value = '13' WHERE key = 'schema_version'",
-            [],
-        )
-        .unwrap();
-        assert!(!has_v14_rollups(&db));
+        // Verify the 7-day chart matches Scriber's query_cost_summary on the exact same window
+        // (including row 6 whose first_timestamp was 10d ago but last_timestamp is today).
+        let week_start = (today - Days::new(6))
+            .and_hms_opt(0, 0, 0)
+            .unwrap()
+            .and_local_timezone(Local)
+            .earliest()
+            .unwrap()
+            .timestamp_millis();
+        let week_end = today
+            .and_hms_milli_opt(23, 59, 59, 999)
+            .unwrap()
+            .and_local_timezone(Local)
+            .latest()
+            .unwrap()
+            .timestamp_millis();
+        let week_filter = scriber::filter::ResolvedFilter {
+            since_ms: Some(week_start),
+            until_ms: Some(week_end),
+            ..Default::default()
+        };
+        let scriber_week = store.query_cost_summary(None, &week_filter).unwrap();
+        let chart_week = v14.total(Period::Week, &v14.combined);
+        assert!((chart_week.cost_usd - scriber_week.cost_usd).abs() < 1e-9);
+        assert_eq!(chart_week.sessions, scriber_week.session_count);
+        assert_eq!(chart_week.coverage, scriber_week.cache_write_coverage);
+
+        // Assert exact parity between Schema v14 fast path and legacy v13 path across
+        // combined, per-day, per-provider, and per-host series for every host filter.
+        let assert_series_eq = |a: &Series, b: &Series| {
+            assert_eq!(a.daily.len(), b.daily.len());
+            for (da, db) in a.daily.iter().zip(&b.daily) {
+                assert_eq!(da.sessions, db.sessions);
+                assert!((da.cost_usd - db.cost_usd).abs() < 1e-9);
+                assert_eq!(da.tokens, db.tokens);
+                assert_eq!(da.coverage, db.coverage);
+            }
+            assert_eq!(a.undated.sessions, b.undated.sessions);
+            assert!((a.undated.cost_usd - b.undated.cost_usd).abs() < 1e-9);
+            assert_eq!(a.undated.coverage, b.undated.coverage);
+        };
+
         for filter in [None, Some(""), Some("hal9000")] {
             db.execute(
                 "UPDATE meta SET value = '14' WHERE key = 'schema_version'",
                 [],
             )
             .unwrap();
+            assert!(has_v14_rollups(&db));
             let fast = aggregate(&db, today, filter, "halcyon").unwrap();
             db.execute(
                 "UPDATE meta SET value = '13' WHERE key = 'schema_version'",
                 [],
             )
             .unwrap();
+            assert!(!has_v14_rollups(&db));
             let legacy = aggregate(&db, today, filter, "halcyon").unwrap();
-            let u_fast = fast.total(Period::All, &fast.combined);
-            let u_legacy = legacy.total(Period::All, &legacy.combined);
-            assert_eq!(u_fast.sessions, u_legacy.sessions);
-            assert!((u_fast.cost_usd - u_legacy.cost_usd).abs() < 1e-9);
-            assert_eq!(u_fast.tokens, u_legacy.tokens);
-            assert_eq!(u_fast.coverage, u_legacy.coverage);
+
+            assert_eq!(fast.first, legacy.first);
+            assert_series_eq(&fast.combined, &legacy.combined);
+            assert_series_eq(&fast.all_hosts, &legacy.all_hosts);
+            assert_eq!(fast.providers.len(), legacy.providers.len());
+            for (pa, pb) in fast.providers.iter().zip(&legacy.providers) {
+                assert_eq!(pa.display_name, pb.display_name);
+                assert_series_eq(&pa.series, &pb.series);
+            }
+            assert_eq!(fast.hosts.len(), legacy.hosts.len());
+            for (ha, hb) in fast.hosts.iter().zip(&legacy.hosts) {
+                assert_eq!(ha.raw_host, hb.raw_host);
+                assert_series_eq(&ha.series, &hb.series);
+            }
+            for period in [Period::Week, Period::Fortnight, Period::All] {
+                let ua = fast.total(period, &fast.combined);
+                let ub = legacy.total(period, &legacy.combined);
+                assert_eq!(ua.sessions, ub.sessions);
+                assert!((ua.cost_usd - ub.cost_usd).abs() < 1e-9);
+                assert_eq!(ua.tokens, ub.tokens);
+                assert_eq!(ua.coverage, ub.coverage);
+            }
         }
     }
 }

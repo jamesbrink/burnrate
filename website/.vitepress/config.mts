@@ -2,7 +2,7 @@ import { defineConfig } from "vitepress";
 
 const SITE_URL = "https://jamesbrink.online/burnrate/";
 const SITE_DESC =
-  "Pure-Rust egui menu-bar monitor for 18 providers across subscriptions, APIs, cloud billing, and local harnesses — plus 21-source local insights.";
+  "Pure-Rust egui menu-bar monitor for 18 providers across subscriptions, APIs, cloud billing, and local harnesses — plus 24-source local insights.";
 const CURRENT_YEAR = new Date().getFullYear();
 
 export default defineConfig({

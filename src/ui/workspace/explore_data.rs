@@ -50,8 +50,9 @@ const QUERY_V14_WITH_HOST: &str = r#"
 WITH selected AS (
     SELECT DENSE_RANK() OVER (ORDER BY s.provider, s.project_name, s.logical_session_key) logical,
            s.id, s.host, s.provider, s.project_name, s.worktree_name, s.is_usage_primary,
-           CASE WHEN s.first_timestamp >= 0 AND date(s.first_timestamp/1000,'unixepoch','localtime') <= ?
-                THEN date(s.first_timestamp/1000,'unixepoch','localtime') END day
+           CASE WHEN COALESCE(s.last_timestamp, s.first_timestamp) >= 0
+                 AND date(COALESCE(s.last_timestamp, s.first_timestamp)/1000,'unixepoch','localtime') <= ?
+                THEN date(COALESCE(s.last_timestamp, s.first_timestamp)/1000,'unixepoch','localtime') END day
     FROM sessions s WHERE 1=1 {predicates}
 )
 SELECT s.logical, s.provider, s.project_name, s.worktree_name, s.day,
@@ -86,8 +87,9 @@ WITH ranked AS (
 ), selected AS (
     SELECT DENSE_RANK() OVER (ORDER BY provider, project_name, logical_id) logical,
            s.id, s.host, s.provider, s.project_name, s.worktree_name, s.usage_rank,
-           CASE WHEN first_timestamp >= 0 AND date(first_timestamp/1000,'unixepoch','localtime') <= ?
-                THEN date(first_timestamp/1000,'unixepoch','localtime') END day
+           CASE WHEN COALESCE(last_timestamp, first_timestamp) >= 0
+                 AND date(COALESCE(last_timestamp, first_timestamp)/1000,'unixepoch','localtime') <= ?
+                THEN date(COALESCE(last_timestamp, first_timestamp)/1000,'unixepoch','localtime') END day
     FROM ranked s WHERE 1=1 {predicates}
 )
 SELECT s.logical, s.provider, s.project_name, s.worktree_name, s.day,
@@ -119,8 +121,9 @@ WITH ranked AS (
 ), selected AS (
     SELECT DENSE_RANK() OVER (ORDER BY provider, project_name, logical_id) logical,
            s.id, s.host, s.provider, s.project_name, s.worktree_name, s.usage_rank,
-           CASE WHEN first_timestamp >= 0 AND date(first_timestamp/1000,'unixepoch','localtime') <= ?
-                THEN date(first_timestamp/1000,'unixepoch','localtime') END day
+           CASE WHEN COALESCE(last_timestamp, first_timestamp) >= 0
+                 AND date(COALESCE(last_timestamp, first_timestamp)/1000,'unixepoch','localtime') <= ?
+                THEN date(COALESCE(last_timestamp, first_timestamp)/1000,'unixepoch','localtime') END day
     FROM ranked s WHERE 1=1 {predicates}
 )
 SELECT s.logical, s.provider, s.project_name, s.worktree_name, s.day,
@@ -566,6 +569,79 @@ mod tests {
                 assert_eq!(reference.session_count, project.total.sessions);
             }
         }
+
+        // Verify legacy v13 (`QUERY_WITH_HOST`) and pre-v13 (`QUERY_NO_HOST`) fallback paths
+        // as well as a multi-day session crossing the window edge (`first_timestamp` before
+        // `since_ms`, `last_timestamp` inside the window).
+        let ten_days_ago = noon - 10 * 86_400_000;
+        db.execute(
+            "INSERT INTO sessions(id,provider,project_name,session_id,worktree_name,
+                 first_timestamp,last_timestamp,file_path,file_size,file_mtime,indexed_at)
+             VALUES (9,'aider','/a/demo','cross-window','',?,?, 'fake-9',0,0,0)",
+            rusqlite::params![ten_days_ago, noon],
+        )?;
+        db.execute(
+            "INSERT INTO token_usage(session_id,model,cost_usd,input_tokens,output_tokens,
+                cache_read_tokens,cache_creation_tokens,cache_write_reported,cache_write_unreported)
+             VALUES (9,'cross-model',11,50,10,0,0,1,0)",
+            [],
+        )?;
+        store.repair_rollups()?;
+
+        let today_filter = ResolvedFilter {
+            since_ms: Some(noon),
+            until_ms: Some(noon),
+            ..Default::default()
+        };
+        let v14_today = aggregate(&db, &today_filter, today, &local_host)?;
+        let expected_today = store.query_cost_summary(None, &today_filter)?;
+        let v14_sum: f64 = v14_today.projects.iter().map(|p| p.total.cost_usd).sum();
+        assert!((v14_sum - expected_today.cost_usd).abs() < 1e-9);
+        // The cross-window session must land on `today` in the item's daily graph (not 10 days ago).
+        let cross_model = v14_today
+            .models
+            .iter()
+            .find(|m| m.name == "cross-model")
+            .expect("cross-window session included in today filter");
+        assert!(cross_model.daily.contains_key(&today));
+        assert_eq!(cross_model.daily.len(), 1);
+
+        // Exercise `QUERY_WITH_HOST` (schema_version = 13).
+        db.execute(
+            "UPDATE meta SET value = '13' WHERE key = 'schema_version'",
+            [],
+        )?;
+        assert!(!has_v14_rollups(&db));
+        let v13_today = aggregate(&db, &today_filter, today, &local_host)?;
+        let v13_sum: f64 = v13_today.projects.iter().map(|p| p.total.cost_usd).sum();
+        assert!((v13_sum - v14_sum).abs() < 1e-9);
+        assert_eq!(v13_today.models.len(), v14_today.models.len());
+
+        // Exercise `QUERY_NO_HOST` (pre-v13 schema without `host` column).
+        let no_host_db = Connection::open_in_memory()?;
+        no_host_db.execute_batch(
+            "CREATE TABLE sessions(id INTEGER,provider TEXT,project_name TEXT,session_id TEXT,
+                parent_session_id TEXT,source_key TEXT,worktree_name TEXT,first_timestamp INTEGER,
+                last_timestamp INTEGER,file_path TEXT,present_on_disk INTEGER DEFAULT 1,
+                archived_at INTEGER,superseded_by INTEGER);
+             CREATE TABLE token_usage(session_id INTEGER,model TEXT,cost_usd REAL,
+                input_tokens INTEGER,output_tokens INTEGER,cache_read_tokens INTEGER,
+                cache_creation_tokens INTEGER,cache_write_reported INTEGER,
+                cache_write_unreported INTEGER);",
+        )?;
+        no_host_db.execute(
+            "INSERT INTO sessions VALUES (1,'aider','/a/demo','s1',NULL,NULL,'',?,?, 'f1',1,NULL,NULL)",
+            rusqlite::params![ten_days_ago, noon],
+        )?;
+        no_host_db.execute(
+            "INSERT INTO token_usage VALUES (1,'cross-model',11,50,10,0,0,1,0)",
+            [],
+        )?;
+        assert!(!has_host_column(&no_host_db));
+        let no_host_cat = aggregate(&no_host_db, &today_filter, today, &local_host)?;
+        assert_eq!(no_host_cat.projects.len(), 1);
+        assert!((no_host_cat.projects[0].total.cost_usd - 11.0).abs() < 1e-9);
+        assert!(no_host_cat.projects[0].daily.contains_key(&today));
         Ok(())
     }
 }

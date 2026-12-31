@@ -1,6 +1,6 @@
 # Copilot review instructions
 
-Burnrate is a native **pure-Rust egui** (`eframe 0.38` + `egui 0.38` + `wgpu`) desktop and menu-bar monitor for 18 AI coding harnesses, direct APIs, cloud billing, and `scriber 0.18.2` local session insights across 21 harnesses. The app lives in `src/`, the live dashboard in `src/ui/workspace/` and the independent VitePress site in `website/`. See `AGENTS.md` for the full architecture map.
+Burnrate is a native **pure-Rust egui** (`eframe 0.38` + `egui 0.38` + `wgpu`) desktop and menu-bar monitor for 18 AI coding harnesses, direct APIs, cloud billing, and `scriber 0.22.1` local session insights across 24 harnesses. The app lives in `src/`, the live dashboard in `src/ui/workspace/` and the independent VitePress site in `website/`. See `AGENTS.md` for the full architecture map.
 
 When reviewing a pull request, prioritize the following.
 
@@ -8,7 +8,7 @@ When reviewing a pull request, prioritize the following.
 
 - Flag any secret (API key, OAuth token, credential) written to a tracked file, log, error message, or snapshot. Secrets belong in the OS keyring (default) or, only when explicitly selected, an account's plaintext field.
 - `AccountView` must never expose a raw secret — it reports `has_secret` instead.
-- SQLite persistence (`src/storage.rs`, WAL + `0600` file / `0700` dir permissions on Unix) must migrate cleanly from prior schema versions and keep `rusqlite = "=0.39.0"` aligned with `scriber 0.18.2`.
+- SQLite persistence (`src/storage.rs`, WAL + `0600` file / `0700` dir permissions on Unix) must migrate cleanly from prior schema versions and keep `rusqlite = "=0.39.0"` aligned with `scriber 0.22.1`.
 
 ## AWS cost safety & network
 

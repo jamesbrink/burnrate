@@ -566,9 +566,9 @@ fn extra_harness_accent(source_id: &str, is_dark: bool) -> (Color32, &'static st
         ),
         "qwen" => (
             if is_dark {
-                Color32::from_rgb(167, 139, 250)
+                Color32::from_rgb(129, 140, 248)
             } else {
-                Color32::from_rgb(109, 40, 217)
+                Color32::from_rgb(67, 56, 202)
             },
             "QW",
         ),
