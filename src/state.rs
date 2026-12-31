@@ -76,7 +76,10 @@ pub(crate) enum BackendEvent {
         snapshot: UsageSnapshot,
         aws_api_usage: AwsApiUsageStats,
     },
-    LocalUsageUpdated(LocalUsageReport),
+    LocalUsageUpdated {
+        report: LocalUsageReport,
+        clear_busy: bool,
+    },
     RemoteSyncFinished {
         updated: bool,
     },
@@ -791,6 +794,9 @@ impl AppState {
     }
 
     fn apply_remote_sync_annotations(&self, report: &mut LocalUsageReport, host_filter: &[String]) {
+        if !self.settings().sync_remote_hosts {
+            return;
+        }
         let state = self
             .remote_sync_state
             .lock()
@@ -844,8 +850,17 @@ impl AppState {
         }
     }
 
-    /// Read the current `LocalUsageReport` without triggering any local or remote sync.
-    /// Safe for web, IPC, MCP, and host-filtered queries: never spawns SSH or blocks on locks.
+    /// Ensure stale local harnesses are synced without triggering SSH remotes.
+    /// Used by headless CLI/MCP/serve callers when the GUI is not running.
+    pub(crate) async fn ensure_local_usage_fresh(&self) {
+        if !self.settings().local_insights {
+            return;
+        }
+        insights::ensure_local_usage_fresh().await;
+    }
+
+    /// Read the current `LocalUsageReport` without triggering local or remote syncs
+    /// (opening the index may still complete a one-time Scriber schema migration).
     pub(crate) async fn read_local_usage(&self, hosts: Vec<String>) -> LocalUsageReport {
         if !self.settings().local_insights {
             return Self::disabled_insights_report();
@@ -918,13 +933,16 @@ impl AppState {
             .into_iter()
             .filter_map(|(name, auto)| auto.then_some(name))
             .collect();
-        if auto_hosts.is_empty() {
+        // Prune removed or disabled hosts so stale errors disappear promptly.
+        {
             let mut st = self
                 .remote_sync_state
                 .lock()
                 .expect("remote_sync_state lock");
             st.config_error = None;
-            st.hosts.clear();
+            st.hosts.retain(|host, _| auto_hosts.contains(host));
+        }
+        if auto_hosts.is_empty() {
             return None;
         }
 
@@ -974,58 +992,62 @@ impl AppState {
         }
         let _guard = InFlightGuard(&self.remote_sync_in_flight);
 
-        let result = insights::sync_remote_hosts(due_hosts.clone()).await;
-        let finished = Instant::now();
-        let summary = match result {
-            Ok(summary) => {
-                let mut st = self
-                    .remote_sync_state
-                    .lock()
-                    .expect("remote_sync_state lock");
-                st.last_attempt = Some(finished);
-                st.config_error = summary.config_error.clone();
-                for outcome in &summary.outcomes {
-                    let rec = st.hosts.entry(outcome.host.clone()).or_default();
-                    rec.ssh_target = outcome.ssh_target.clone();
-                    rec.warnings = outcome.warnings.clone();
-                    if let Some(ref err) = outcome.error {
-                        rec.error = Some(err.clone());
-                        rec.consecutive_failures = rec.consecutive_failures.saturating_add(1);
-                        rec.next_retry_at =
-                            Some(finished + remote_failure_backoff(rec.consecutive_failures));
-                    } else {
-                        rec.error = None;
-                        rec.consecutive_failures = 0;
-                        rec.next_retry_at = None;
+        // Run one isolated worker and timeout per host so a slow/unreachable
+        // remote never discards completed results or penalizes healthy hosts.
+        let mut combined = insights::RemoteSyncSummary::default();
+        for host in due_hosts {
+            let result = insights::sync_remote_hosts(vec![host.clone()]).await;
+            let finished = Instant::now();
+            let mut st = self
+                .remote_sync_state
+                .lock()
+                .expect("remote_sync_state lock");
+            st.last_attempt = Some(finished);
+            match result {
+                Ok(summary) => {
+                    if summary.config_error.is_some() {
+                        st.config_error = summary.config_error.clone();
+                        combined.config_error = summary.config_error;
+                    }
+                    for outcome in summary.outcomes {
+                        let rec = st.hosts.entry(outcome.host.clone()).or_default();
+                        rec.ssh_target = outcome.ssh_target.clone();
+                        rec.warnings = outcome.warnings.clone();
+                        if let Some(ref err) = outcome.error {
+                            rec.error = Some(err.clone());
+                            rec.consecutive_failures = rec.consecutive_failures.saturating_add(1);
+                            rec.next_retry_at =
+                                Some(finished + remote_failure_backoff(rec.consecutive_failures));
+                        } else {
+                            rec.error = None;
+                            rec.consecutive_failures = 0;
+                            rec.next_retry_at = None;
+                        }
+                        combined.outcomes.push(outcome);
                     }
                 }
-                summary
-            }
-            Err(err) => {
-                let msg = format!("{err:#}");
-                let mut st = self
-                    .remote_sync_state
-                    .lock()
-                    .expect("remote_sync_state lock");
-                st.last_attempt = Some(finished);
-                for host in &due_hosts {
+                Err(err) => {
+                    let msg = format!("{err:#}");
                     let rec = st.hosts.entry(host.clone()).or_default();
                     rec.error = Some(msg.clone());
                     rec.consecutive_failures = rec.consecutive_failures.saturating_add(1);
                     rec.next_retry_at =
                         Some(finished + remote_failure_backoff(rec.consecutive_failures));
-                }
-                insights::RemoteSyncSummary {
-                    config_error: Some(msg),
-                    outcomes: Vec::new(),
+                    combined.outcomes.push(insights::RemoteHostSyncOutcome {
+                        host,
+                        ssh_target: rec.ssh_target.clone(),
+                        updated_sessions: 0,
+                        error: Some(msg),
+                        warnings: Vec::new(),
+                    });
                 }
             }
-        };
+        }
 
-        if summary.outcomes.iter().any(|o| o.updated_sessions > 0) {
+        if combined.outcomes.iter().any(|o| o.updated_sessions > 0) {
             let _ = self.read_local_usage(Vec::new()).await;
         }
-        Some(summary)
+        Some(combined)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1724,5 +1746,107 @@ mod tests {
         let cli_accounts = state_cli.list_accounts();
         assert_eq!(cli_accounts.len(), 2);
         assert_eq!(state_cli.settings().default_refresh_secs, 900);
+    }
+
+    #[test]
+    fn remote_failure_backoff_scales_and_caps() {
+        assert_eq!(remote_failure_backoff(0), Duration::ZERO);
+        assert_eq!(remote_failure_backoff(1), Duration::from_secs(5 * 60));
+        assert_eq!(remote_failure_backoff(2), Duration::from_secs(15 * 60));
+        assert_eq!(remote_failure_backoff(3), Duration::from_secs(30 * 60));
+        assert_eq!(remote_failure_backoff(4), Duration::from_secs(60 * 60));
+        assert_eq!(remote_failure_backoff(10), Duration::from_secs(60 * 60));
+    }
+
+    #[test]
+    fn remote_sync_annotations_respect_setting_and_sync_guards_floor_and_pruning() {
+        let dir = tempdir().unwrap();
+        let scriber_dir = tempdir().unwrap();
+        let store = Arc::new(
+            ConfigStore::open_at(
+                dir.path().join("burnrate.sqlite"),
+                dir.path().join("accounts.json"),
+            )
+            .unwrap(),
+        );
+        let state = AppState::from_store_for_tests(store).unwrap();
+
+        // Seed stale remote state for a removed host + a config error.
+        {
+            let mut st = state.remote_sync_state.lock().unwrap();
+            st.config_error = Some("stale warning".into());
+            st.hosts.insert(
+                "removed-host".into(),
+                RemoteHostSyncRecord {
+                    ssh_target: "removed.example".into(),
+                    error: Some("ssh refused".into()),
+                    warnings: Vec::new(),
+                    consecutive_failures: 2,
+                    next_retry_at: Some(Instant::now() + Duration::from_secs(600)),
+                },
+            );
+        }
+
+        // When sync_remote_hosts is false, annotations are skipped entirely.
+        let mut settings = state.settings();
+        settings.sync_remote_hosts = false;
+        state.save_settings(settings).unwrap();
+
+        let mut report = AppState::disabled_insights_report();
+        report.available = true;
+        report.message = None;
+        state.apply_remote_sync_annotations(&mut report, &[]);
+        assert!(report.hosts.is_empty());
+        assert!(report.message.is_none());
+
+        // Re-enable sync_remote_hosts: annotations now appear.
+        let mut settings = state.settings();
+        settings.sync_remote_hosts = true;
+        state.save_settings(settings).unwrap();
+        state.apply_remote_sync_annotations(&mut report, &[]);
+        assert_eq!(report.hosts.len(), 1);
+        assert_eq!(report.hosts[0].host, "removed-host");
+        assert!(
+            report
+                .message
+                .as_deref()
+                .is_some_and(|m| m.contains("stale warning"))
+        );
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        crate::insights::test_support::with_scriber_env(Some(scriber_dir.path()), None, || {
+            // Configure one auto_sync remote `plato` (not `removed-host`).
+            std::fs::write(
+                scriber_dir.path().join("remotes.json"),
+                r#"{"remotes":{"plato":{"ssh":"plato.example","auto_sync":true}}}"#,
+            )
+            .unwrap();
+
+            // Set recent `last_attempt` so background sync hits the 300s interval floor
+            // AFTER pruning `removed-host` and clearing `config_error` (never runs SSH).
+            {
+                let mut st = state.remote_sync_state.lock().unwrap();
+                st.last_attempt = Some(Instant::now());
+            }
+            let skipped = rt.block_on(state.sync_remote_hosts(false));
+            assert!(skipped.is_none());
+            {
+                let st = state.remote_sync_state.lock().unwrap();
+                assert!(st.config_error.is_none());
+                assert!(
+                    !st.hosts.contains_key("removed-host"),
+                    "removed host should be pruned when remotes.json changes"
+                );
+            }
+
+            // Single-flight guard skips manual sync while another remote sync is in flight.
+            state.remote_sync_in_flight.store(true, Ordering::Release);
+            let concurrent = rt.block_on(state.sync_remote_hosts(true));
+            state.remote_sync_in_flight.store(false, Ordering::Release);
+            assert!(concurrent.is_none());
+        });
     }
 }

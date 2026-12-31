@@ -216,8 +216,10 @@ impl Workspace {
                     }
                 }
                 Ok(None) | Err(mpsc::TryRecvError::Disconnected) => {
-                    // A transient read failure must not erase a usable chart.
+                    // A transient read failure must not erase a usable chart or leave
+                    // a mismatched host filter label over the previous host's data.
                     self.pending = None;
+                    self.host_filter = self.history.as_ref().and_then(|h| h.host_filter.clone());
                     self.history_state = HistoryState::Failed;
                 }
                 _ => {}
@@ -459,6 +461,7 @@ mod history_tests {
             local_host: "local".into(),
             host_filter: None,
             hosts: vec![],
+            all_hosts: Default::default(),
             providers: vec![],
             first: Local::now().date_naive(),
             combined: Default::default(),

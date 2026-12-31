@@ -200,6 +200,16 @@ pub(crate) fn render_insights(
 
         ui.add_space(12.0);
 
+        if let Some(ref msg) = report.message
+            && !report.providers.is_empty()
+        {
+            widgets::card_frame(palette).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.add(egui::Label::new(RichText::new(msg).size(12.0).color(palette.warn)).wrap());
+            });
+            ui.add_space(10.0);
+        }
+
         if report.hosts.len() > 1
             || report
                 .hosts

@@ -1736,15 +1736,33 @@ mod tests {
             "totalProjectedMonthCostUsd": null, "totalTodaySessions": 2,
             "totalMonthInputTokens": 10, "totalMonthOutputTokens": 20,
             "topProjects": [{"project": "/Users/me/src/secret-app/", "sessions": 3, "costUsd": 9.0}],
-            "combinedDaily": [], "generatedAt": "2026-12-19T00:00:00Z"
+            "combinedDaily": [],
+            "hosts": [{
+                "host": "hal9000",
+                "isLocal": false,
+                "todayCostUsd": 1.0,
+                "todaySessions": 1,
+                "weekCostUsd": 2.0,
+                "monthCostUsd": 3.0,
+                "monthSessions": 4,
+                "monthInputTokens": 10,
+                "monthOutputTokens": 20,
+                "sshTarget": "admin@10.0.0.5",
+                "syncError": "ssh: /Users/me/.ssh/id_ed25519 permission denied"
+            }],
+            "generatedAt": "2026-12-19T00:00:00Z"
         }))
         .unwrap();
         let body = serde_json::to_string(&web_insights(report)).unwrap();
         assert!(
-            !body.contains("/Users/me") && !body.contains("index.db"),
+            !body.contains("/Users/me")
+                && !body.contains("index.db")
+                && !body.contains("admin@10.0.0.5")
+                && !body.contains("id_ed25519"),
             "{body}"
         );
         assert!(body.contains("\"project\":\"secret-app\""), "{body}");
+        assert!(body.contains("\"hasSyncError\":true"), "{body}");
         assert!(body.contains("not available right now"));
     }
 

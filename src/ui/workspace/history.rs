@@ -55,6 +55,9 @@ pub struct History {
     /// that produced `providers` and `combined`.
     pub host_filter: Option<String>,
     pub hosts: Vec<HostSeries>,
+    /// Unfiltered deduplicated total across all hosts (keeps the "All hosts" row
+    /// session count consistent with the unfiltered chart even when filtered).
+    pub all_hosts: Series,
     pub providers: Vec<Provider>,
     pub combined: Series,
 }
@@ -398,6 +401,14 @@ fn aggregate(
         collect_rows(rows, &mut first)?
     };
 
+    let all_host_values = if has_host && host_filter.is_some() {
+        let mut stmt = db.prepare(DAILY_WITH_HOST)?;
+        let rows = stmt.query_map(params![&today_str, Option::<&str>::None], parse_row)?;
+        Some(collect_rows(rows, &mut first)?)
+    } else {
+        None
+    };
+
     let n = (today - first).num_days() as usize + 1;
     let empty = || Series {
         daily: vec![Usage::default(); n],
@@ -473,11 +484,26 @@ fn aggregate(
         Vec::new()
     };
 
+    let all_hosts = if let Some(unfiltered_rows) = all_host_values {
+        let mut s = empty();
+        for (_, date, usage, prior) in unfiltered_rows {
+            push_series(&mut s, first, date, usage, prior);
+        }
+        s
+    } else {
+        Series {
+            daily: combined.daily.clone(),
+            undated: combined.undated,
+            repeats: combined.repeats.clone(),
+        }
+    };
+
     Ok(History {
         first,
         local_host: local_host.to_string(),
         host_filter: host_filter.map(str::to_string),
         hosts,
+        all_hosts,
         providers: map.into_values().collect(),
         combined,
     })

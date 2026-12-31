@@ -1181,6 +1181,10 @@ async fn execute_standard(
             if params.sync {
                 let _ = state.sync_local_usage(true).await;
                 let _ = state.sync_remote_hosts(true).await;
+            } else if source == "direct" {
+                // Headless CLI, MCP, and standalone `burnrate serve` without a
+                // running GUI still keep local transcripts fresh (never SSH).
+                state.ensure_local_usage_fresh().await;
             }
             let report: LocalUsageReport = state.read_local_usage(params.hosts).await;
             Ok((serde_json::to_value(report)?, None))

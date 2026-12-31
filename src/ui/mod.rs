@@ -516,7 +516,10 @@ impl BurnrateApp {
         let wake = Arc::clone(&self.wake_ui);
         self.runtime.spawn(async move {
             let report = state.sync_local_usage(force_sync).await;
-            let _ = tx.send(BackendEvent::LocalUsageUpdated(report));
+            let _ = tx.send(BackendEvent::LocalUsageUpdated {
+                report,
+                clear_busy: true,
+            });
             wake();
 
             if sync_remotes && let Some(summary) = state.sync_remote_hosts(manual).await {
@@ -656,6 +659,7 @@ impl BurnrateApp {
                 // boots the updated version.
                 std::thread::spawn(|| {
                     std::thread::sleep(Duration::from_millis(1500));
+                    crate::insights::kill_active_remote_sync();
                     std::process::exit(0);
                 });
             }
@@ -1483,8 +1487,10 @@ impl BurnrateApp {
                         tray.update_summary(&summary);
                     }
                 }
-                BackendEvent::LocalUsageUpdated(report) => {
-                    self.busy_insights = false;
+                BackendEvent::LocalUsageUpdated { report, clear_busy } => {
+                    if clear_busy {
+                        self.busy_insights = false;
+                    }
                     if self.settings.local_insights {
                         if self.insights_ui_visible() {
                             self.workspace.request_history(ctx);
@@ -1509,10 +1515,14 @@ impl BurnrateApp {
                             }
                         }
                         // Refresh cached summary report read-only so any remote host
-                        // spend or sync_error annotations update in the UI immediately.
+                        // spend or sync_error annotations update in the UI immediately,
+                        // without clearing `busy_insights` for a concurrent local sync.
                         self.runtime.spawn(async move {
                             let report = state.read_local_usage(Vec::new()).await;
-                            let _ = tx.send(BackendEvent::LocalUsageUpdated(report));
+                            let _ = tx.send(BackendEvent::LocalUsageUpdated {
+                                report,
+                                clear_busy: false,
+                            });
                             wake();
                         });
                     }

@@ -101,7 +101,8 @@ pub(crate) fn scriber_dir_readonly() -> Option<PathBuf> {
 }
 
 /// Resolve the display label for the local host without creating directories or
-/// migrating legacy state.
+/// migrating legacy state. Matches Scriber 0.20's precedence (`SCRIBER_HOST` >
+/// `remotes.json` `local_host` > OS short hostname).
 pub(crate) fn local_host_readonly() -> String {
     if let Some(val) = std::env::var_os("SCRIBER_HOST")
         && let Some(s) = val.to_str()
@@ -114,11 +115,6 @@ pub(crate) fn local_host_readonly() -> String {
     {
         return host;
     }
-    if let Ok(raw) = std::env::var("HOSTNAME").or_else(|_| std::env::var("HOST"))
-        && let Ok(norm) = scriber::normalize_host_name(&raw)
-    {
-        return norm;
-    }
     #[cfg(unix)]
     {
         let mut buf = [0 as libc::c_char; 256];
@@ -126,11 +122,18 @@ pub(crate) fn local_host_readonly() -> String {
         if unsafe { libc::gethostname(buf.as_mut_ptr(), buf.len()) } == 0 {
             buf[buf.len() - 1] = 0;
             // SAFETY: NUL-terminated above.
-            if let Ok(raw) = unsafe { std::ffi::CStr::from_ptr(buf.as_ptr()) }.to_str()
-                && let Ok(norm) = scriber::normalize_host_name(raw)
-            {
-                return norm;
+            if let Ok(raw) = unsafe { std::ffi::CStr::from_ptr(buf.as_ptr()) }.to_str() {
+                let short = raw.split('.').next().unwrap_or(raw);
+                if let Ok(norm) = scriber::normalize_host_name(short) {
+                    return norm;
+                }
             }
+        }
+    }
+    if let Ok(raw) = std::env::var("HOSTNAME").or_else(|_| std::env::var("HOST")) {
+        let short = raw.split('.').next().unwrap_or(&raw);
+        if let Ok(norm) = scriber::normalize_host_name(short) {
+            return norm;
         }
     }
     "local".to_string()
@@ -280,6 +283,27 @@ pub(crate) async fn sync_local_usage(
     }
 }
 
+/// Sync stale local harnesses only if no other process holds the index lock.
+/// Used by headless CLI/MCP/serve callers when the GUI is not running.
+pub(crate) async fn ensure_local_usage_fresh() {
+    match run_worker::<LocalUsageReport>(&["--ensure-fresh"], FULL_INSIGHTS_WORKER_TIMEOUT, false)
+        .await
+    {
+        Worker::Done(_) | Worker::Failed(_) | Worker::BinaryChanged => return,
+        Worker::Skipped => {}
+    }
+    let _ = tokio::task::spawn_blocking(|| {
+        let _ = collect_blocking(
+            None,
+            Vec::new(),
+            ALL_LOCAL_INSIGHT_PROVIDERS,
+            &[],
+            SyncMode::EnsureFreshIfUnlocked,
+        );
+    })
+    .await;
+}
+
 /// Read the current `LocalUsageReport` directly from the existing Scriber index
 /// without running any local or remote sync (used by web, IPC, MCP, and host filters).
 pub(crate) async fn read_local_usage_report(hosts: Vec<String>) -> LocalUsageReport {
@@ -342,6 +366,25 @@ enum Worker<T> {
 }
 
 #[cfg(unix)]
+static ACTIVE_REMOTE_SYNC_PGID: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+
+/// Terminate any active isolated remote-sync process group (called before an
+/// abrupt `process::exit` during an auto-update relaunch).
+#[cfg(feature = "updater")]
+pub(crate) fn kill_active_remote_sync() {
+    #[cfg(unix)]
+    {
+        let pgid = ACTIVE_REMOTE_SYNC_PGID.swap(0, std::sync::atomic::Ordering::AcqRel);
+        if pgid > 0 {
+            // SAFETY: `pgid` was created with `process_group(0)` by this process.
+            unsafe {
+                libc::killpg(pgid, libc::SIGKILL);
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
 struct ProcessGroupKillGuard {
     pgid: libc::pid_t,
     armed: bool,
@@ -351,17 +394,34 @@ struct ProcessGroupKillGuard {
 impl ProcessGroupKillGuard {
     fn new(pid: Option<u32>) -> Option<Self> {
         let pgid = libc::pid_t::try_from(pid?).ok()?;
-        (pgid > 0).then_some(Self { pgid, armed: true })
+        if pgid > 0 {
+            ACTIVE_REMOTE_SYNC_PGID.store(pgid, std::sync::atomic::Ordering::Release);
+            Some(Self { pgid, armed: true })
+        } else {
+            None
+        }
     }
 
     fn disarm(&mut self) {
         self.armed = false;
+        let _ = ACTIVE_REMOTE_SYNC_PGID.compare_exchange(
+            self.pgid,
+            0,
+            std::sync::atomic::Ordering::AcqRel,
+            std::sync::atomic::Ordering::Relaxed,
+        );
     }
 }
 
 #[cfg(unix)]
 impl Drop for ProcessGroupKillGuard {
     fn drop(&mut self) {
+        let _ = ACTIVE_REMOTE_SYNC_PGID.compare_exchange(
+            self.pgid,
+            0,
+            std::sync::atomic::Ordering::AcqRel,
+            std::sync::atomic::Ordering::Relaxed,
+        );
         if self.armed {
             // SAFETY: `self.pgid` is a positive process group created via `process_group(0)`.
             unsafe {
@@ -467,6 +527,7 @@ struct WorkerArgs {
     provider: Option<String>,
     copilot_premium: bool,
     read_only: bool,
+    ensure_fresh: bool,
     force_sync: bool,
     sync_remotes: bool,
     hosts: Vec<String>,
@@ -493,6 +554,7 @@ fn parse_worker_args(args: &[String]) -> std::result::Result<WorkerArgs, String>
             }
             "--copilot-premium" => parsed.copilot_premium = true,
             "--read-only" => parsed.read_only = true,
+            "--ensure-fresh" => parsed.ensure_fresh = true,
             "--force-sync" => parsed.force_sync = true,
             "--sync-remotes" => parsed.sync_remotes = true,
             other => return Err(format!("unknown worker argument `{other}`")),
@@ -501,6 +563,7 @@ fn parse_worker_args(args: &[String]) -> std::result::Result<WorkerArgs, String>
     let modes = usize::from(parsed.copilot_premium)
         + usize::from(parsed.provider.is_some())
         + usize::from(parsed.read_only)
+        + usize::from(parsed.ensure_fresh)
         + usize::from(parsed.force_sync)
         + usize::from(parsed.sync_remotes);
     if modes > 1 {
@@ -519,6 +582,7 @@ pub(crate) fn run_worker_main(args: &[String]) -> i32 {
         provider,
         copilot_premium,
         read_only,
+        ensure_fresh,
         force_sync,
         sync_remotes,
         hosts,
@@ -540,6 +604,8 @@ pub(crate) fn run_worker_main(args: &[String]) -> i32 {
     } else {
         let mode = if read_only {
             SyncMode::ReadOnly
+        } else if ensure_fresh {
+            SyncMode::EnsureFreshIfUnlocked
         } else if force_sync {
             SyncMode::ForceLocal
         } else {
@@ -1748,5 +1814,68 @@ mod tests {
             assert_eq!(remote_only.hosts[0].host, "hal9000");
             assert!((remote_only.total_month_cost_usd - 12.5).abs() < 0.01);
         });
+    }
+
+    #[test]
+    fn local_host_readonly_respects_override_and_strips_domain() {
+        let state = tempdir().unwrap();
+        with_scriber_env(Some(state.path()), None, || {
+            let prev_host = std::env::var_os("SCRIBER_HOST");
+            let prev_remotes = std::env::var_os("SCRIBER_REMOTES_CONFIG");
+            struct Restore(Option<std::ffi::OsString>, Option<std::ffi::OsString>);
+            impl Drop for Restore {
+                fn drop(&mut self) {
+                    unsafe {
+                        match &self.0 {
+                            Some(v) => std::env::set_var("SCRIBER_HOST", v),
+                            None => std::env::remove_var("SCRIBER_HOST"),
+                        }
+                        match &self.1 {
+                            Some(v) => std::env::set_var("SCRIBER_REMOTES_CONFIG", v),
+                            None => std::env::remove_var("SCRIBER_REMOTES_CONFIG"),
+                        }
+                    }
+                }
+            }
+            let _restore = Restore(prev_host, prev_remotes);
+            unsafe {
+                std::env::remove_var("SCRIBER_REMOTES_CONFIG");
+                std::env::set_var("SCRIBER_HOST", "My-Workstation");
+            }
+            assert_eq!(local_host_readonly(), "my-workstation");
+
+            unsafe {
+                std::env::remove_var("SCRIBER_HOST");
+            }
+            // Without SCRIBER_HOST or remotes.json, returns the short OS hostname
+            // (no domain dots) rather than an FQDN.
+            let detected = local_host_readonly();
+            assert!(!detected.is_empty());
+            assert!(
+                !detected.contains('.'),
+                "expected short hostname without domain suffix, got `{detected}`"
+            );
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn process_group_kill_guard_terminates_child_process_group_on_drop() {
+        use std::os::unix::process::CommandExt;
+
+        let mut child = std::process::Command::new("/bin/sleep")
+            .arg("30")
+            .process_group(0)
+            .spawn()
+            .expect("spawn sleep");
+        let pid = child.id();
+        let guard = ProcessGroupKillGuard::new(Some(pid)).expect("guard armed");
+        drop(guard);
+
+        let status = child.wait().expect("reap killed child");
+        assert!(
+            !status.success(),
+            "child process group should have been killed by ProcessGroupKillGuard drop"
+        );
     }
 }

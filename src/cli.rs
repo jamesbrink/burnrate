@@ -1535,6 +1535,11 @@ fn print_insights_summary(report: &LocalUsageReport) {
         report.total_week_cost_usd,
         report.total_month_cost_usd
     );
+    if let Some(ref msg) = report.message
+        && !report.providers.is_empty()
+    {
+        println!("Note: {msg}");
+    }
     for p in &report.providers {
         println!(
             "  {:<18} today=${:.2}  7d=${:.2}  mtd=${:.2}  today_sessions={}",
@@ -1676,7 +1681,7 @@ fn print_subcommand_help(cmd: &str) {
                 "      [--copilot-plan <plan>] [--notify on|off] [--notify-threshold <pct|none>]"
             );
             println!(
-                "      [--notify-errors on|off] [--bucket-rule <key>:<pct|on|off>] [--bucket-rules-json <json>]"
+                "      [--notify-errors on|off] [--notify-resets on|off] [--bucket-rule <key>:<pct|on|off>] [--bucket-rules-json <json>]"
             );
             println!(
                 "      [--secret-env <VAR> | --secret-stdin] [--secret-storage keyring|plaintext] [--json]"
@@ -1689,7 +1694,7 @@ fn print_subcommand_help(cmd: &str) {
                 "      [--aws-category <Label=Service>] [--aws-categories-json <json>] [--copy-aws-categories-from <id>]"
             );
             println!(
-                "      [--notify on|off] [--notify-threshold <pct|none>] [--notify-errors on|off]"
+                "      [--notify on|off] [--notify-threshold <pct|none>] [--notify-errors on|off] [--notify-resets on|off]"
             );
             println!(
                 "      [--bucket-rule <key>:<pct|on|off>] [--clear-bucket-rule <key>] [--bucket-rules-json <json>] [--json]"
@@ -1697,7 +1702,7 @@ fn print_subcommand_help(cmd: &str) {
             println!("  remove <id-or-label> [--json]");
             println!("  reorder <id-or-label-1> <id-or-label-2> ... [--json]");
         }
-        "insights" => println!("usage: burnrate insights [--json]"),
+        "insights" => println!("usage: burnrate insights [--host <host>] [--sync] [--json]"),
         "aws-budget" => println!("usage: burnrate aws-budget [--json]"),
         "aws-profiles" => println!("usage: burnrate aws-profiles [--json]"),
         "settings" => {
@@ -1710,10 +1715,10 @@ fn print_subcommand_help(cmd: &str) {
                 "      [--aws-cap <n>] [--warning-threshold <pct>] [--critical-threshold <pct>]"
             );
             println!(
-                "      [--notifications on|off] [--notify-threshold <pct>] [--notify-errors on|off]"
+                "      [--notifications on|off] [--notify-threshold <pct>] [--notify-errors on|off] [--notify-resets on|off]"
             );
             println!(
-                "      [--local-insights on|off] [--theme system|dark|light] [--menubar icon-only|status-badge|worst-quota]"
+                "      [--local-insights on|off] [--sync-remotes on|off] [--theme system|dark|light] [--menubar icon-only|status-badge|worst-quota]"
             );
             println!(
                 "      [--hide-dock on|off] [--start-in-tray on|off] [--open-at-login on|off]"

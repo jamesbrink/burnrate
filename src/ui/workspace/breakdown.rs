@@ -262,8 +262,16 @@ pub(super) fn show(
             ..Default::default()
         };
         let providers = provider.map_or_else(Vec::new, |v| v.ids.clone());
-        let hosts = host_display
-            .map(|h| vec![h.to_string()])
+        // Pass `"local"` for the local host sentinel `""` so Scriber resolves
+        // it to `host = ''` even if HOSTNAME / gethostname differ.
+        let hosts = host_filter
+            .map(|raw| {
+                if raw.is_empty() {
+                    vec!["local".to_string()]
+                } else {
+                    vec![raw.to_string()]
+                }
+            })
             .unwrap_or_default();
         let span = report.span(period);
         let bounds =
@@ -682,6 +690,7 @@ mod tests {
             local_host: "local".into(),
             host_filter: None,
             hosts: vec![],
+            all_hosts: Default::default(),
             providers: vec![],
             first: Local::now().date_naive(),
             combined: Default::default(),

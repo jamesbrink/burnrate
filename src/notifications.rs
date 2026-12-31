@@ -428,11 +428,11 @@ impl NotificationEvaluator {
                 limit: bucket.limit,
                 remaining: bucket.remaining,
                 reset_at: bucket.reset_at,
-                observed_at: wall_now,
+                observed_at: snapshot.fetched_at,
             };
 
             if let Some(prev) = prev_buckets.get(&key) {
-                let stale_observation = (wall_now - prev.observed_at).num_seconds()
+                let stale_observation = (snapshot.fetched_at - prev.observed_at).num_seconds()
                     > MAX_OBSERVATION_AGE_FOR_RESET_ALERT_SECS;
                 if emit_alerts && !stale_observation {
                     let (rule_enabled, _) = account.notifications.effective_rule_for_bucket(
@@ -470,7 +470,8 @@ impl NotificationEvaluator {
         let mut messages = format_reset_notifications(account, &detected_resets);
 
         let account_stale = prev_account.as_ref().is_some_and(|p| {
-            (wall_now - p.last_fetched_at).num_seconds() > MAX_OBSERVATION_AGE_FOR_RESET_ALERT_SECS
+            (snapshot.fetched_at - p.last_fetched_at).num_seconds()
+                > MAX_OBSERVATION_AGE_FOR_RESET_ALERT_SECS
         });
         if !account_stale {
             let had_early_banked = detected_resets
@@ -2060,5 +2061,52 @@ mod tests {
         );
         assert_eq!(a3.len(), 1);
         assert_eq!(a3[0].subtitle, "Banked reset added");
+    }
+
+    #[test]
+    fn stale_cached_snapshot_from_days_ago_does_not_fire_reset_on_restart() {
+        let mut eval = NotificationEvaluator::new();
+        let acc = codex_account();
+        let settings = AppSettings::default();
+        let now = Utc::now();
+        let seven_days_ago = now - ChronoDuration::days(7);
+
+        let old_cached = codex_snapshot(
+            vec![pct_bucket(
+                "codex-primary",
+                "5-hour",
+                70.0,
+                Some(seven_days_ago + ChronoDuration::hours(4)),
+            )],
+            Some(2),
+            Some("dev@example.com"),
+            SubscriptionPlan::Pro,
+            seven_days_ago,
+        );
+        eval.seed_from_cached(std::slice::from_ref(&acc), &[old_cached], &settings);
+
+        let fresh = codex_snapshot(
+            vec![pct_bucket(
+                "codex-primary",
+                "5-hour",
+                0.0,
+                Some(now + ChronoDuration::hours(5)),
+            )],
+            Some(2),
+            Some("dev@example.com"),
+            SubscriptionPlan::Pro,
+            now,
+        );
+        assert!(
+            eval.evaluate_at(
+                std::slice::from_ref(&acc),
+                &[fresh],
+                &settings,
+                Instant::now(),
+                now,
+            )
+            .is_empty(),
+            "7-day-old cached seed must rebaseline silently instead of firing stale reset alert"
+        );
     }
 }

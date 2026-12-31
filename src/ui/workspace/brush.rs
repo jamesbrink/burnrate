@@ -377,6 +377,7 @@ mod tests {
             local_host: "local".into(),
             host_filter: None,
             hosts: vec![],
+            all_hosts: history::Series::default(),
             combined,
             providers: vec![],
         };

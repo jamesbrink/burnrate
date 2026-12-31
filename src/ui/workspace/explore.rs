@@ -350,7 +350,30 @@ impl Browser {
             }))
         .then_some(depth - 1);
         let mut x = back.right() + 10.;
-        let end = r.right() - 317.;
+        let host_suffix = h.host_filter.as_deref().map(|raw| {
+            let label = if raw.is_empty() {
+                h.local_host.as_str()
+            } else {
+                raw
+            };
+            format!("   ·   {label}")
+        });
+        let context_text = format!(
+            "{}   ·   {}{}",
+            h.caption(period),
+            index.map_or("All providers", |j| &h.providers[j].display_name),
+            host_suffix.as_deref().unwrap_or("")
+        );
+        let context_galley = fitted(p, &context_text, 14., r.width() * 0.42, palette().soft);
+        let end = r.right() - context_galley.size().x - 20.;
+        p.galley(
+            pos2(
+                r.right() - context_galley.size().x,
+                y - context_galley.size().y / 2.,
+            ),
+            context_galley,
+            palette().soft,
+        );
         for (name, level) in [(Some(root), 0), (parent, depth - 1)] {
             let Some(name) = name else {
                 continue;
@@ -417,27 +440,6 @@ impl Browser {
                 .on_hover_text(&item.name);
         }
         p.galley(rect.min, name, palette().text);
-        let host_suffix = h.host_filter.as_deref().map(|raw| {
-            let label = if raw.is_empty() {
-                h.local_host.as_str()
-            } else {
-                raw
-            };
-            format!("   ·   {label}")
-        });
-        right(
-            p,
-            r.right(),
-            y,
-            format!(
-                "{}   ·   {}{}",
-                h.caption(period),
-                index.map_or("All providers", |j| &h.providers[j].display_name),
-                host_suffix.as_deref().unwrap_or("")
-            ),
-            14.,
-            palette().soft,
-        );
 
         let pair = depth.checked_sub(2).and_then(|j| {
             let parent_idx = self.trail[j].1;
