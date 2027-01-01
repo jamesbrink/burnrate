@@ -790,6 +790,24 @@ fn detail_rows(ui: &mut Ui, id: &str, top: f32, buckets: &[Bucket]) -> bool {
             p.galley(pos2(left, y - number.size().y / 2.), number, palette().text);
             if b.limit.is_some_and(|l| l > 0.) {
                 meter(p, x, y + 28., 211., b);
+            } else if let Some(subtitle) = b
+                .window
+                .as_deref()
+                .filter(|w| !w.trim().is_empty() && !w.eq_ignore_ascii_case("month-to-date"))
+            {
+                let sub_max_w = (r.width() - 20.).max(40.);
+                let mut job = egui::text::LayoutJob::simple_singleline(
+                    subtitle.to_string(),
+                    FontId::proportional(12.5),
+                    palette().soft,
+                );
+                job.wrap = egui::text::TextWrapping::truncate_at_width(sub_max_w);
+                let galley = p.layout_job(job);
+                p.galley(
+                    pos2(x, y + 26. - galley.size().y * 0.5),
+                    galley,
+                    palette().soft,
+                );
             }
             if let Some(t) = b.reset_at {
                 right(

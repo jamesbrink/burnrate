@@ -352,6 +352,15 @@ impl Dropdown {
                                     .format("Resets %b %-d, %-I:%M %p")
                                     .to_string()
                             })
+                            .or_else(|| {
+                                b.window
+                                    .as_deref()
+                                    .filter(|w| {
+                                        !w.trim().is_empty()
+                                            && !w.eq_ignore_ascii_case("month-to-date")
+                                    })
+                                    .map(ToString::to_string)
+                            })
                             .unwrap_or_else(|| "No scheduled reset".into());
                         label(&clipped, x + 14., y + 8., hint, 12., palette().soft);
                         right(p, right_edge, y, reading(b), 13., tint(Some(b.status)));

@@ -651,6 +651,15 @@ pub(crate) fn quota_bucket_row(
 
         if let Some(reset) = format::format_reset(bucket.reset_at) {
             ui.label(RichText::new(reset).size(10.5).color(palette.fg_faint));
+        } else if let Some(window) = bucket
+            .window
+            .as_deref()
+            .filter(|w| !w.trim().is_empty() && !w.eq_ignore_ascii_case("month-to-date"))
+        {
+            ui.add(
+                egui::Label::new(RichText::new(window).size(10.5).color(palette.fg_faint))
+                    .truncate(),
+            );
         }
     });
 }
