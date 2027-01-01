@@ -1,6 +1,6 @@
 //! Daily totals by local latest activity date (`COALESCE(last_timestamp, first_timestamp)`),
-//! matching Scriber 0.24's `since_ms`/`until_ms` windowing across projects, models, tools,
-//! and sessions, with Schema v14 materialized rollup fast paths and v13/pre-v13 fallbacks.
+//! matching Scriber 0.25's `since_ms`/`until_ms` windowing across projects, models, tools,
+//! and sessions, with Schema v14/v15 materialized rollup fast paths and v13/pre-v13 fallbacks.
 use super::*;
 use chrono::{Days, NaiveDate};
 use models::ProviderKind;
@@ -982,6 +982,12 @@ mod tests {
         };
 
         for filter in [None, Some(""), Some("hal9000")] {
+            db.execute(
+                "UPDATE meta SET value = '15' WHERE key = 'schema_version'",
+                [],
+            )
+            .unwrap();
+            assert!(has_v14_rollups(&db));
             db.execute(
                 "UPDATE meta SET value = '14' WHERE key = 'schema_version'",
                 [],

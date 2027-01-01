@@ -104,12 +104,30 @@ impl Entry {
             return Some("Partial costs. AWS reached its request cap.");
         }
         match s.status {
+            Error if s.message.as_deref().is_some_and(is_newer_scriber_schema) => {
+                Some("Update Burnrate — Scriber index schema is newer than this build.")
+            }
+            Error if self.category() == 3 => Some("Local index error. Open details in Burnrate."),
             Error => Some("Fetch failed. Check the connection in Burnrate."),
             Stale => Some("This cached reading may be out of date."),
             NotConfigured => Some("Complete setup in Burnrate."),
             _ if s.usage_buckets.is_empty() => Some("No usage figures in this snapshot."),
             _ => None,
         }
+    }
+    pub(super) fn error_subtitle(&self) -> &'static str {
+        let Some(s) = self.snapshot.as_ref() else {
+            return "No snapshot";
+        };
+        if s.status == Error {
+            if s.message.as_deref().is_some_and(is_newer_scriber_schema) {
+                return "Update Burnrate · newer index";
+            }
+            if self.category() == 3 {
+                return "Local index error";
+            }
+        }
+        s.status.long_label()
     }
     pub(super) fn badge(&self, ui: &mut Ui, x: f32, y: f32) {
         provider_icons::paint_provider_badge(
@@ -119,6 +137,11 @@ impl Entry {
             9.into(),
         );
     }
+}
+
+fn is_newer_scriber_schema(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("newer scriber index") || (lower.contains("schema v") && lower.contains("newer"))
 }
 
 pub(super) fn tint(s: Option<SnapshotStatus>) -> Color32 {
@@ -505,6 +528,12 @@ impl Workspace {
                         14.,
                         palette().text,
                     );
+                } else if e.account.enabled
+                    && e.status() == Some(Error)
+                    && let Some(note) = e.notice()
+                {
+                    let err_clip = clip(col(0.24), col(0.84));
+                    label(&err_clip, col(0.24), y, note, 13., palette().soft);
                 }
                 let status = e.status().map_or(
                     if e.account.enabled {
@@ -928,5 +957,71 @@ mod tests {
         let b = balance("weekly", "%", Some(38.));
         assert_eq!(reading(&b), "62%");
         assert_eq!(fraction(&b), 0.62);
+    }
+
+    #[test]
+    fn schema_mismatch_and_local_errors_show_actionable_notices() {
+        let make = |provider: models::ProviderKind, message: &str| Entry {
+            account: models::AccountView {
+                id: "a".into(),
+                provider,
+                label: provider.display_name().into(),
+                enabled: true,
+                auto_detected: true,
+                credential_path: None,
+                endpoint_override: None,
+                secret_storage: models::SecretStorageMode::Keyring,
+                has_secret: false,
+                email: None,
+                config_dir: None,
+                aws_profile: None,
+                aws_region: None,
+                aws_monthly_budget_usd: None,
+                aws_categories: Vec::new(),
+                copilot_plan: None,
+                copilot_custom_limit: None,
+                refresh_policy: models::RefreshPolicy::default(),
+                monthly_budget_usd: None,
+                notifications: models::AccountNotificationConfig::default(),
+                created_at: Utc::now(),
+                updated_at: Utc::now(),
+            },
+            snapshot: Some(models::UsageSnapshot {
+                account_id: "a".into(),
+                provider,
+                label: provider.display_name().into(),
+                status: Error,
+                email: None,
+                subscription: None,
+                usage_buckets: Vec::new(),
+                quota: None,
+                message: Some(message.into()),
+                fetched_at: Utc::now(),
+            }),
+        };
+
+        let newer = make(
+            models::ProviderKind::OpenCode,
+            "Update Burnrate to read the newer Scriber index (schema v16; this build supports up to v15).",
+        );
+        assert_eq!(
+            newer.notice(),
+            Some("Update Burnrate — Scriber index schema is newer than this build.")
+        );
+        assert_eq!(newer.error_subtitle(), "Update Burnrate · newer index");
+
+        let local_err = make(models::ProviderKind::Pi, "database is locked");
+        assert_eq!(
+            local_err.notice(),
+            Some("Local index error. Open details in Burnrate.")
+        );
+        assert_eq!(local_err.error_subtitle(), "Local index error");
+
+        let cloud_err = make(models::ProviderKind::OpenRouter, "HTTP 500");
+        assert_eq!(
+            cloud_err.notice(),
+            Some("Fetch failed. Check the connection in Burnrate.")
+        );
+        assert_eq!(cloud_err.error_subtitle(), "Error");
     }
 }

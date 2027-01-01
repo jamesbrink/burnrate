@@ -311,14 +311,13 @@ impl Dropdown {
                         );
                     }
                 } else {
-                    label(
-                        p,
-                        x + 46.,
-                        y + 11.,
-                        e.status().map_or("No snapshot", |s| s.long_label()),
-                        13.,
-                        color,
-                    );
+                    let sub_clip = p.with_clip_rect(area(
+                        x + 45.,
+                        row.top(),
+                        (right_edge - (x + 45.) - 4.).max(1.),
+                        row.height(),
+                    ));
+                    label(&sub_clip, x + 46., y + 11., e.error_subtitle(), 13., color);
                 }
                 let center = row.right_center() - vec2(13., 0.);
                 if expanded {

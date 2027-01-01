@@ -98,7 +98,8 @@ fn query(f: &ResolvedFilter, tab: usize) -> anyhow::Result<Content> {
     // configured `pricing_overrides` from `~/.scriber/config.json` are loaded
     // before opening the index (otherwise Scriber sees an empty override
     // fingerprint and reverts override-priced rows back to $0 / built-in rates).
-    let client = scriber::api::Scriber::with_config(scriber::api::ScriberConfig::default())?;
+    let client = scriber::api::Scriber::with_config(scriber::api::ScriberConfig::default())
+        .map_err(crate::insights::map_index_open_error)?;
     let db = client.index();
     let rows = match tab {
         2 => {
