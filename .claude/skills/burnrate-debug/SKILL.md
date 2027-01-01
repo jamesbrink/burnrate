@@ -14,7 +14,7 @@ cargo build                            # or: nix develop -c cargo build
 ./target/debug/burnrate debug detect   # provider auto-detection (read-only)
 ./target/debug/burnrate debug load     # full startup load: detect + merge + GC (persists!)
 ./target/debug/burnrate debug snapshot # load, then fetch scheduled snapshots (AWS ManualOnly stays safe)
-./target/debug/burnrate debug insights # collect scriber 0.24 local & multi-host usage across all 24 harnesses
+./target/debug/burnrate debug insights # collect scriber 0.25 local & multi-host usage across all 24 harnesses
 ./target/debug/burnrate debug aws-budget # report this month's Cost Explorer API call count and cap
 ```
 

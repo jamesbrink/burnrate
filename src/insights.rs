@@ -1,9 +1,9 @@
-//! scriber 0.24-backed local and multi-host usage insights across all 24 agent harnesses.
+//! scriber 0.25-backed local and multi-host usage insights across all 24 agent harnesses.
 //!
 //! Covers all 11 Burnrate local-backed harnesses — Claude Code, Codex,
 //! Antigravity, GitHub Copilot (CLI + VS Code), Gemini CLI, Pi, OMP, OpenCode,
 //! Cline, Roo Code, and OpenClaw — plus the 12 additional local harnesses
-//! supported by `scriber 0.24` (Cursor, Goose, Zed, Kilo Code, Factory Droid,
+//! supported by `scriber 0.25` (Cursor, Goose, Zed, Kilo Code, Factory Droid,
 //! Kiro, Mistral Vibe, Crush, OpenHands, Qwen Code, Continue, and Aider) via
 //! `~/.scriber/index.db` (`SCRIBER_DIR` override; legacy `~/.claudex` migrates
 //! automatically), plus multi-host SSH/rsync remote sync configured via
@@ -104,7 +104,7 @@ pub(crate) fn scriber_dir_readonly() -> Option<PathBuf> {
 }
 
 /// Read only the optional `local_host` header from `remotes.json`, matching
-/// Scriber 0.24's `configured_local_host_from_remotes_file()` so an invalid
+/// Scriber 0.25's `configured_local_host_from_remotes_file()` so an invalid
 /// individual remote entry never overrides `local_host`.
 fn configured_local_host_readonly(state_dir: Option<&Path>) -> Option<String> {
     #[derive(Deserialize)]
@@ -136,7 +136,7 @@ fn configured_local_host_readonly(state_dir: Option<&Path>) -> Option<String> {
 }
 
 /// Resolve the display label for the local host without creating directories or
-/// migrating legacy state. Matches Scriber 0.24's precedence (`SCRIBER_HOST` >
+/// migrating legacy state. Matches Scriber 0.25's precedence (`SCRIBER_HOST` >
 /// `remotes.json` `local_host` > OS short hostname).
 pub(crate) fn local_host_readonly() -> String {
     if let Some(val) = std::env::var_os("SCRIBER_HOST")
@@ -218,7 +218,7 @@ pub(crate) fn inspect_configured_remotes() -> ConfiguredRemotesSummary {
     }
 }
 
-/// Every Burnrate provider backed by local session transcripts in `scriber 0.24`.
+/// Every Burnrate provider backed by local session transcripts in `scriber 0.25`.
 pub(crate) const ALL_LOCAL_INSIGHT_PROVIDERS: &[ProviderKind] = &[
     ProviderKind::ClaudeCode,
     ProviderKind::Codex,
@@ -233,7 +233,7 @@ pub(crate) const ALL_LOCAL_INSIGHT_PROVIDERS: &[ProviderKind] = &[
     ProviderKind::OpenClaw,
 ];
 
-/// Additional local harnesses indexed by `scriber 0.24` that do not yet
+/// Additional local harnesses indexed by `scriber 0.25` that do not yet
 /// have a standalone Burnrate account card, surfaced automatically in Local
 /// Insights whenever transcripts exist on disk or on synced remote hosts.
 const EXTRA_SCRIBER_HARNESSES: &[(Provider, &str, &str)] = &[
@@ -277,7 +277,7 @@ pub(crate) fn scriber_kinds(provider: ProviderKind) -> Option<Vec<Provider>> {
 }
 
 /// Build the local-usage report across `providers` (deduplicated, order preserved)
-/// plus all additional active harnesses indexed by `scriber 0.24`.
+/// plus all additional active harnesses indexed by `scriber 0.25`.
 /// Runs local sync only (never SSH remotes) in a short-lived worker subprocess.
 pub(crate) async fn collect_local_usage(providers: Vec<ProviderKind>) -> LocalUsageReport {
     sync_local_usage(providers, false).await
@@ -532,7 +532,13 @@ async fn run_worker<T: DeserializeOwned>(
                 .lines()
                 .last()
                 .map_or_else(|| output.status.to_string(), str::to_string);
-            Worker::Failed(format!("local insights worker failed: {reason}"))
+            if let Some(friendly) = friendly_index_error(&stderr) {
+                Worker::Failed(friendly)
+            } else if reason.starts_with(NEWER_SCHEMA_ERROR_PREFIX) {
+                Worker::Failed(reason)
+            } else {
+                Worker::Failed(format!("local insights worker failed: {reason}"))
+            }
         }
         Ok(Ok(output)) => match serde_json::from_slice(&output.stdout) {
             Ok(value) => Worker::Done(value),
@@ -801,7 +807,8 @@ fn sync_remotes_blocking(
     let mut client = Scriber::with_config(ScriberConfig {
         state_dir,
         ..ScriberConfig::default()
-    })?;
+    })
+    .map_err(map_index_open_error)?;
     let raw_outcomes =
         scriber::remote::sync_remote_targets_best_effort(client.index_mut(), &targets);
     let outcomes = raw_outcomes
@@ -836,6 +843,57 @@ struct Queries {
     scope: Vec<String>,
 }
 
+const NEWER_SCHEMA_ERROR_PREFIX: &str = "Update Burnrate to read the newer Scriber index";
+
+/// True when `msg` represents a Scriber index whose schema version is newer
+/// than this Burnrate build (either already rewritten or raw from Scriber).
+pub(crate) fn is_newer_scriber_schema(msg: &str) -> bool {
+    msg.trim_start().starts_with(NEWER_SCHEMA_ERROR_PREFIX) || friendly_index_error(msg).is_some()
+}
+
+/// Rewrite Scriber's CLI-oriented schema-version error (`index database schema
+/// v<N> is newer than this scriber binary (v<M>); upgrade scriber ...`) into
+/// an actionable Burnrate message so users are told to update Burnrate rather
+/// than "upgrade scriber".
+pub(crate) fn friendly_index_error(raw: &str) -> Option<String> {
+    let lower = raw.to_ascii_lowercase();
+    let idx = lower.find("index database schema v")?;
+    if !lower[idx..].contains("is newer than this scriber binary") {
+        return None;
+    }
+    let after_schema = &raw[idx + "index database schema v".len()..];
+    let found_ver: String = after_schema
+        .chars()
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
+    let supported_ver = lower[idx..]
+        .find("(v")
+        .map(|pos| {
+            raw[idx + pos + 2..]
+                .chars()
+                .take_while(|c| c.is_ascii_digit())
+                .collect::<String>()
+        })
+        .filter(|s| !s.is_empty());
+    if !found_ver.is_empty()
+        && let Some(supported) = supported_ver
+    {
+        Some(format!(
+            "{NEWER_SCHEMA_ERROR_PREFIX} (schema v{found_ver}; this build supports up to v{supported})."
+        ))
+    } else {
+        Some(format!("{NEWER_SCHEMA_ERROR_PREFIX} database."))
+    }
+}
+
+pub(crate) fn map_index_open_error(error: anyhow::Error) -> anyhow::Error {
+    let rendered = format!("{error:#}");
+    match friendly_index_error(&rendered) {
+        Some(friendly) => anyhow::anyhow!(friendly),
+        None => error,
+    }
+}
+
 impl Queries {
     fn open(state_dir: Option<PathBuf>, scope: &[Provider], mode: SyncMode) -> Result<Self> {
         let skip_sync = match mode {
@@ -849,7 +907,8 @@ impl Queries {
             state_dir,
             providers: scope.to_vec(),
             ..ScriberConfig::default()
-        })?;
+        })
+        .map_err(map_index_open_error)?;
         match mode {
             SyncMode::ReadOnly => {}
             SyncMode::EnsureFreshIfUnlocked { .. } => {
@@ -977,7 +1036,7 @@ fn index_lock_busy(state_dir: Option<&std::path::Path>) -> bool {
 /// full insights worker so large providers don't time out and roll back.
 const SCRIBER_PROVIDER_TELEMETRY_REVISION: i64 = 2;
 
-/// Scriber 0.24's `PROVIDER_COST_REVISION` (forces a one-time full re-parse of
+/// Scriber 0.25's `PROVIDER_COST_REVISION` (forces a one-time full re-parse of
 /// already-indexed OpenCode, Kilo Code, and Continue sessions to re-derive cost
 /// from token pricing when native `cost` is zero or missing).
 const SCRIBER_PROVIDER_COST_REVISION: i64 = 3;
@@ -1100,7 +1159,14 @@ fn collect_blocking(
 ) -> LocalUsageReport {
     match try_collect(state_dir, scope, providers, hosts, mode) {
         Ok(report) => report,
-        Err(error) => unavailable(format!("local insights unavailable: {error:#}")),
+        Err(error) => {
+            let rendered = format!("{error:#}");
+            if rendered.starts_with(NEWER_SCHEMA_ERROR_PREFIX) {
+                unavailable(rendered)
+            } else {
+                unavailable(format!("local insights unavailable: {rendered}"))
+            }
+        }
     }
 }
 
@@ -2154,7 +2220,7 @@ mod tests {
             &[Provider::Copilot]
         ));
 
-        // Scriber 0.24's `PROVIDER_COST_REVISION` also gates OpenCode, Kilo, and Continue
+        // Scriber 0.25's `PROVIDER_COST_REVISION` also gates OpenCode, Kilo, and Continue
         // card workers even after telemetry revision is already stamped.
         for provider in [Provider::OpenCode, Provider::Kilo, Provider::Continue] {
             let id = provider.id();
@@ -2239,7 +2305,7 @@ mod tests {
                 std::env::set_var("XDG_DATA_HOME", xdg.path());
             }
 
-            // Contract test: a real Scriber 0.24 sync of a newly-priced 0.24
+            // Contract test: a real Scriber 0.25 sync of a newly-priced
             // OpenCode cloud namespace (`zai/glm-5`, `cost: 0`) must derive
             // non-zero API-rate cost and stamp exact revision values matching
             // Burnrate's constants (catching future Scriber bumps in either
@@ -2253,7 +2319,7 @@ mod tests {
             .expect("initial opencode usage");
             assert!(
                 initial.month_cost_usd > 0.0,
-                "expected Scriber 0.24 to derive non-zero API-rate cost for cost:0 zai/glm-5 session"
+                "expected Scriber 0.25 to derive non-zero API-rate cost for cost:0 zai/glm-5 session"
             );
             assert!(
                 !index_reparse_pending(Some(state.path()), &[Provider::OpenCode]),
@@ -2340,6 +2406,18 @@ mod tests {
                 &[Provider::OpenCode]
             ));
         });
+    }
+
+    #[test]
+    fn friendly_index_error_rewrites_newer_schema_errors_for_burnrate_users() {
+        let raw = "index database schema v16 is newer than this scriber binary (v15); upgrade scriber before reading or writing this index";
+        assert_eq!(
+            friendly_index_error(raw).as_deref(),
+            Some(
+                "Update Burnrate to read the newer Scriber index (schema v16; this build supports up to v15)."
+            )
+        );
+        assert_eq!(friendly_index_error("database is locked"), None);
     }
 
     #[cfg(unix)]

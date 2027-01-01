@@ -914,6 +914,12 @@ fn web_insights(report: LocalUsageReport) -> WebInsights {
             .is_some_and(|m| m.contains("disabled"))
         {
             "Local insights are disabled in Settings."
+        } else if report
+            .message
+            .as_deref()
+            .is_some_and(crate::insights::is_newer_scriber_schema)
+        {
+            "Update Burnrate to read the newer Scriber index."
         } else {
             "Local insights are not available right now."
         }
