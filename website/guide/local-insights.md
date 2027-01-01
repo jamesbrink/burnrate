@@ -39,7 +39,7 @@ The release shows a 14-day chart, top projects and models, cache hit rate and me
 
 > **Aider sessions:** By default Scriber checks `~/.aider.chat.history.md` so it never walks your entire home directory. Because Aider writes `.aider.chat.history.md` inside each repository, add your project directories under `providers.aider.session_dirs` in `~/.scriber/config.json` to index repo-local Aider history from the desktop app.
 
-> **Schema v14 upgrade:** Scriber 0.22 upgrades `~/.scriber/index.db` in place to Schema v14 (one-way). Older Burnrate builds (≤0.2.15) or older `scriber` CLI releases (≤0.20) cannot open a v14 index — update `scriber-cli` alongside Burnrate if you share the same database.
+> **Schema v14 upgrade:** Scriber 0.22+ upgrades `~/.scriber/index.db` in place to Schema v14 (one-way). Older Burnrate builds (≤0.2.15) or older `scriber` CLI releases (≤0.20) cannot open a v14 index — update `scriber-cli` alongside Burnrate if you share the same database.
 
 Indexing runs in the background on your configured interval even while Burnrate lives in the menu bar. The first scan can take several minutes for a large history. Later scans pick up changes incrementally.
 
