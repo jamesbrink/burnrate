@@ -333,7 +333,9 @@ pub(crate) async fn ensure_local_usage_fresh() {
             Vec::new(),
             ALL_LOCAL_INSIGHT_PROVIDERS,
             &[],
-            SyncMode::EnsureFreshIfUnlocked,
+            SyncMode::EnsureFreshIfUnlocked {
+                allow_reparse: true,
+            },
         );
     })
     .await;
@@ -561,6 +563,7 @@ pub(crate) fn remember_launch_binary() {
 struct WorkerArgs {
     provider: Option<String>,
     copilot_premium: bool,
+    allow_reparse: bool,
     read_only: bool,
     ensure_fresh: bool,
     force_sync: bool,
@@ -588,6 +591,7 @@ fn parse_worker_args(args: &[String]) -> std::result::Result<WorkerArgs, String>
                 );
             }
             "--copilot-premium" => parsed.copilot_premium = true,
+            "--allow-reparse" => parsed.allow_reparse = true,
             "--read-only" => parsed.read_only = true,
             "--ensure-fresh" => parsed.ensure_fresh = true,
             "--force-sync" => parsed.force_sync = true,
@@ -607,6 +611,12 @@ fn parse_worker_args(args: &[String]) -> std::result::Result<WorkerArgs, String>
     if (parsed.copilot_premium || parsed.provider.is_some()) && !parsed.hosts.is_empty() {
         return Err("`--host` cannot be combined with `--provider` or `--copilot-premium`".into());
     }
+    if parsed.allow_reparse && !parsed.copilot_premium && parsed.provider.is_none() {
+        return Err(
+            "`--allow-reparse` can only be combined with `--provider` or `--copilot-premium`"
+                .into(),
+        );
+    }
     Ok(parsed)
 }
 
@@ -616,6 +626,7 @@ pub(crate) fn run_worker_main(args: &[String]) -> i32 {
     let WorkerArgs {
         provider,
         copilot_premium,
+        allow_reparse,
         read_only,
         ensure_fresh,
         force_sync,
@@ -629,18 +640,20 @@ pub(crate) fn run_worker_main(args: &[String]) -> i32 {
         }
     };
     let json = if copilot_premium {
-        premium_requests_blocking(None).and_then(|n| Ok(serde_json::to_string(&n)?))
+        premium_requests_blocking(None, allow_reparse).and_then(|n| Ok(serde_json::to_string(&n)?))
     } else if sync_remotes {
         sync_remotes_blocking(None, &hosts).and_then(|s| Ok(serde_json::to_string(&s)?))
     } else if let Some(raw) = provider {
         crate::agent_api::parse_provider_kind(&raw)
-            .and_then(collect_single_provider_blocking)
+            .and_then(|kind| collect_single_provider_blocking(kind, allow_reparse))
             .and_then(|usage| Ok(serde_json::to_string(&usage)?))
     } else {
         let mode = if read_only {
             SyncMode::ReadOnly
         } else if ensure_fresh {
-            SyncMode::EnsureFreshIfUnlocked
+            SyncMode::EnsureFreshIfUnlocked {
+                allow_reparse: true,
+            }
         } else if force_sync {
             SyncMode::ForceLocal
         } else {
@@ -663,42 +676,60 @@ pub(crate) fn run_worker_main(args: &[String]) -> i32 {
 
 /// Collect a single provider's local usage snapshot (used by local-harness
 /// accounts like Pi, OMP, Gemini CLI, OpenCode, Cline, Roo Code, OpenClaw).
+///
+/// Pass `allow_reparse = true` when Local Insights is disabled so a pending
+/// one-time Scriber revision re-parse still runs with the extended 180 s budget
+/// instead of leaving the account card permanently frozen.
 pub(crate) async fn collect_single_provider_usage(
     provider: ProviderKind,
+    allow_reparse: bool,
 ) -> Result<Option<ProviderLocalUsage>> {
-    if scriber_kinds(provider).is_none() {
+    let Some(kinds) = scriber_kinds(provider) else {
         return Ok(None);
-    }
-    match run_worker::<Option<ProviderLocalUsage>>(
-        &["--provider", provider.as_str()],
-        PROVIDER_WORKER_TIMEOUT,
-        false,
-    )
-    .await
-    {
+    };
+    let mut args = vec!["--provider", provider.as_str()];
+    let timeout = if allow_reparse {
+        args.push("--allow-reparse");
+        if index_reparse_pending(None, &kinds) {
+            FULL_INSIGHTS_WORKER_TIMEOUT
+        } else {
+            PROVIDER_WORKER_TIMEOUT
+        }
+    } else {
+        PROVIDER_WORKER_TIMEOUT
+    };
+    match run_worker::<Option<ProviderLocalUsage>>(&args, timeout, false).await {
         Worker::Done(usage) => return Ok(usage),
         Worker::Failed(message) => return Err(anyhow::anyhow!(message)),
         Worker::BinaryChanged | Worker::Skipped => {}
     }
-    tokio::task::spawn_blocking(move || collect_single_provider_blocking(provider))
+    tokio::task::spawn_blocking(move || collect_single_provider_blocking(provider, allow_reparse))
         .await
         .map_err(|error| anyhow::anyhow!("local provider scan task failed: {error}"))?
 }
 
-fn collect_single_provider_blocking(provider: ProviderKind) -> Result<Option<ProviderLocalUsage>> {
-    collect_single_provider_at(None, provider)
+fn collect_single_provider_blocking(
+    provider: ProviderKind,
+    allow_reparse: bool,
+) -> Result<Option<ProviderLocalUsage>> {
+    collect_single_provider_at(None, provider, allow_reparse)
 }
 
 fn collect_single_provider_at(
     state_dir: Option<PathBuf>,
     provider: ProviderKind,
+    allow_reparse: bool,
 ) -> Result<Option<ProviderLocalUsage>> {
     let Some(kinds) = scriber_kinds(provider) else {
         return Ok(None);
     };
     // A per-card refresh must never queue behind a long full sync that holds the
     // index lock: read the index as it is instead.
-    let queries = Queries::open(state_dir, &kinds, SyncMode::EnsureFreshIfUnlocked)?;
+    let queries = Queries::open(
+        state_dir,
+        &kinds,
+        SyncMode::EnsureFreshIfUnlocked { allow_reparse },
+    )?;
     harness_usage(
         &queries,
         Some(provider),
@@ -717,7 +748,11 @@ enum SyncMode {
     /// Never sync; read the committed WAL snapshot directly.
     ReadOnly,
     /// Sync only if the index lock is not held by another process.
-    EnsureFreshIfUnlocked,
+    /// When `allow_reparse` is false, skips syncing while a one-time Scriber
+    /// revision re-parse is pending (deferring it to the 180 s full insights
+    /// worker). When `allow_reparse` is true (e.g. Local Insights disabled),
+    /// completes the re-parse so the card never freezes.
+    EnsureFreshIfUnlocked { allow_reparse: bool },
     /// Sync stale local providers (`ensure_fresh`).
     EnsureFresh,
     /// Unconditionally run an incremental local sync (`sync_now`).
@@ -801,9 +836,13 @@ struct Queries {
 
 impl Queries {
     fn open(state_dir: Option<PathBuf>, scope: &[Provider], mode: SyncMode) -> Result<Self> {
-        let skip_sync = mode == SyncMode::EnsureFreshIfUnlocked
-            && (index_lock_busy(state_dir.as_deref())
-                || index_reparse_pending(state_dir.as_deref(), scope));
+        let skip_sync = match mode {
+            SyncMode::EnsureFreshIfUnlocked { allow_reparse } => {
+                index_lock_busy(state_dir.as_deref())
+                    || (!allow_reparse && index_reparse_pending(state_dir.as_deref(), scope))
+            }
+            _ => false,
+        };
         let mut client = Scriber::with_config(ScriberConfig {
             state_dir,
             providers: scope.to_vec(),
@@ -811,7 +850,7 @@ impl Queries {
         })?;
         match mode {
             SyncMode::ReadOnly => {}
-            SyncMode::EnsureFreshIfUnlocked => {
+            SyncMode::EnsureFreshIfUnlocked { .. } => {
                 if !skip_sync {
                     client.ensure_fresh()?;
                 }
@@ -1529,23 +1568,35 @@ fn local_midnight(date: NaiveDate) -> DateTime<Utc> {
         .unwrap_or_else(|| naive.and_utc())
 }
 
-pub(crate) async fn copilot_premium_requests_mtd() -> Result<u64> {
-    match run_worker::<u64>(&["--copilot-premium"], PROVIDER_WORKER_TIMEOUT, false).await {
+pub(crate) async fn copilot_premium_requests_mtd(allow_reparse: bool) -> Result<u64> {
+    let mut args = vec!["--copilot-premium"];
+    let timeout = if allow_reparse {
+        args.push("--allow-reparse");
+        if index_reparse_pending(None, &[Provider::Copilot]) {
+            FULL_INSIGHTS_WORKER_TIMEOUT
+        } else {
+            PROVIDER_WORKER_TIMEOUT
+        }
+    } else {
+        PROVIDER_WORKER_TIMEOUT
+    };
+    match run_worker::<u64>(&args, timeout, false).await {
         Worker::Done(count) => return Ok(count),
         Worker::Failed(message) => return Err(anyhow::anyhow!(message)),
         Worker::BinaryChanged | Worker::Skipped => {}
     }
-    match tokio::task::spawn_blocking(|| premium_requests_blocking(None)).await {
+    match tokio::task::spawn_blocking(move || premium_requests_blocking(None, allow_reparse)).await
+    {
         Ok(result) => result,
         Err(error) => Err(anyhow::anyhow!("premium request scan task failed: {error}")),
     }
 }
 
-fn premium_requests_blocking(state_dir: Option<PathBuf>) -> Result<u64> {
+fn premium_requests_blocking(state_dir: Option<PathBuf>, allow_reparse: bool) -> Result<u64> {
     let queries = Queries::open(
         state_dir,
         &[Provider::Copilot],
-        SyncMode::EnsureFreshIfUnlocked,
+        SyncMode::EnsureFreshIfUnlocked { allow_reparse },
     )?;
     let month_start = start_of_month_utc_dt(Utc::now());
     let month_start_ms = month_start.timestamp_millis();
@@ -1692,10 +1743,28 @@ mod tests {
                 ..WorkerArgs::default()
             })
         );
+        assert_eq!(
+            parse_worker_args(&args(&["--provider", "pi", "--allow-reparse"])),
+            Ok(WorkerArgs {
+                provider: Some("pi".into()),
+                allow_reparse: true,
+                ..WorkerArgs::default()
+            })
+        );
+        assert_eq!(
+            parse_worker_args(&args(&["--copilot-premium", "--allow-reparse"])),
+            Ok(WorkerArgs {
+                copilot_premium: true,
+                allow_reparse: true,
+                ..WorkerArgs::default()
+            })
+        );
         assert!(parse_worker_args(&args(&["--provider"])).is_err());
         assert!(parse_worker_args(&args(&["--host"])).is_err());
         assert!(parse_worker_args(&args(&["--copilot-premium", "--provider", "pi"])).is_err());
         assert!(parse_worker_args(&args(&["--read-only", "--force-sync"])).is_err());
+        assert!(parse_worker_args(&args(&["--read-only", "--allow-reparse"])).is_err());
+        assert!(parse_worker_args(&args(&["--allow-reparse"])).is_err());
         assert!(parse_worker_args(&args(&["--provider", "pi", "--host", "hal9000"])).is_err());
         assert!(parse_worker_args(&args(&["--bogus"])).is_err());
     }
@@ -1811,7 +1880,7 @@ mod tests {
         with_scriber_env(Some(state.path()), Some(copilot_home.path()), || {
             // Build the index first, as a finished earlier sync would have.
             assert_eq!(
-                premium_requests_blocking(Some(state.path().to_path_buf())).unwrap(),
+                premium_requests_blocking(Some(state.path().to_path_buf()), false).unwrap(),
                 5
             );
             // A long full sync now holds the index lock.
@@ -1825,12 +1894,15 @@ mod tests {
 
             let started = std::time::Instant::now();
             assert_eq!(
-                premium_requests_blocking(Some(state.path().to_path_buf())).unwrap(),
+                premium_requests_blocking(Some(state.path().to_path_buf()), false).unwrap(),
                 5
             );
-            let usage =
-                collect_single_provider_at(Some(state.path().to_path_buf()), ProviderKind::Copilot)
-                    .unwrap();
+            let usage = collect_single_provider_at(
+                Some(state.path().to_path_buf()),
+                ProviderKind::Copilot,
+                false,
+            )
+            .unwrap();
             assert!(usage.is_some());
             assert!(
                 started.elapsed() < Duration::from_secs(10),
@@ -2041,7 +2113,7 @@ mod tests {
     }
 
     #[test]
-    fn card_worker_skips_sync_while_provider_telemetry_reparse_is_pending() {
+    fn card_worker_skips_sync_while_provider_reparse_is_pending() {
         let state = tempdir().unwrap();
         let db_path = state.path().join("index.db");
         let _store = scriber::index::IndexStore::open_at(&db_path).unwrap();
@@ -2109,6 +2181,135 @@ mod tests {
             .unwrap();
             assert!(!index_reparse_pending(Some(state.path()), &[provider]));
         }
+    }
+
+    fn write_opencode_fixture(xdg_data_home: &Path, session_id: &str, at: DateTime<Utc>) {
+        let storage = xdg_data_home.join("opencode").join("storage");
+        let session_dir = storage.join("session").join("proj-demo");
+        let msg_dir = storage.join("message").join(session_id);
+        std::fs::create_dir_all(&session_dir).unwrap();
+        std::fs::create_dir_all(&msg_dir).unwrap();
+        let ms = at.timestamp_millis();
+        std::fs::write(
+            session_dir.join(format!("{session_id}.json")),
+            format!(
+                r#"{{"id":"{session_id}","directory":"/work/demo","time":{{"created":{ms},"updated":{ms}}}}}"#
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            msg_dir.join("m1.json"),
+            format!(
+                concat!(
+                    r#"{{"id":"m1","role":"assistant","providerID":"anthropic","#,
+                    r#""modelID":"claude-sonnet-4-5","cost":0,"#,
+                    r#""tokens":{{"input":100000,"output":50000}},"#,
+                    r#""time":{{"created":{ms}}}}}"#,
+                ),
+                ms = ms
+            ),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn real_opencode_sync_satisfies_reparse_guard_and_allow_reparse_unblocks_card() {
+        let state = tempdir().unwrap();
+        let xdg = tempdir().unwrap();
+        let now = Utc::now();
+        write_opencode_fixture(xdg.path(), "ses-oc-1", now);
+
+        with_scriber_env(Some(state.path()), None, || {
+            let prev_xdg = std::env::var_os("XDG_DATA_HOME");
+            struct RestoreXdg(Option<std::ffi::OsString>);
+            impl Drop for RestoreXdg {
+                fn drop(&mut self) {
+                    unsafe {
+                        match &self.0 {
+                            Some(v) => std::env::set_var("XDG_DATA_HOME", v),
+                            None => std::env::remove_var("XDG_DATA_HOME"),
+                        }
+                    }
+                }
+            }
+            let _restore = RestoreXdg(prev_xdg);
+            unsafe {
+                std::env::set_var("XDG_DATA_HOME", xdg.path());
+            }
+
+            // Contract test: a real Scriber 0.23 sync of OpenCode must derive
+            // non-zero API-rate cost for `cost: 0` sessions and stamp every
+            // revision key expected by `index_reparse_pending`.
+            let initial = collect_single_provider_at(
+                Some(state.path().to_path_buf()),
+                ProviderKind::OpenCode,
+                false,
+            )
+            .unwrap()
+            .expect("initial opencode usage");
+            assert!(
+                initial.month_cost_usd > 0.0,
+                "expected Scriber 0.23 to derive non-zero API-rate cost for cost:0 OpenCode session"
+            );
+            assert!(
+                !index_reparse_pending(Some(state.path()), &[Provider::OpenCode]),
+                "real Scriber sync must satisfy index_reparse_pending without drift"
+            );
+
+            // Simulate an existing 0.22 index where telemetry is stamped, cost
+            // revision is missing, last_sync is stale, and a second session arrived.
+            let db = rusqlite::Connection::open(state.path().join("index.db")).unwrap();
+            db.execute(
+                "DELETE FROM meta WHERE key = 'provider_cost_revision:opencode'",
+                [],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT OR REPLACE INTO meta(key, value) VALUES ('last_sync:opencode', '1700000000')",
+                [],
+            )
+            .unwrap();
+            drop(db);
+            write_opencode_fixture(xdg.path(), "ses-oc-2", now);
+            assert!(index_reparse_pending(
+                Some(state.path()),
+                &[Provider::OpenCode]
+            ));
+
+            // With Local Insights ON (`allow_reparse = false`), the short 12 s
+            // card worker defers the pending re-parse to the full worker.
+            let deferred = collect_single_provider_at(
+                Some(state.path().to_path_buf()),
+                ProviderKind::OpenCode,
+                false,
+            )
+            .unwrap()
+            .expect("deferred opencode usage");
+            assert_eq!(deferred.today_sessions, 1);
+            assert!(index_reparse_pending(
+                Some(state.path()),
+                &[Provider::OpenCode]
+            ));
+
+            // With Local Insights OFF (`allow_reparse = true`), the card worker
+            // completes the pending re-parse itself so the card never freezes.
+            let refreshed = collect_single_provider_at(
+                Some(state.path().to_path_buf()),
+                ProviderKind::OpenCode,
+                true,
+            )
+            .unwrap()
+            .expect("refreshed opencode usage");
+            assert_eq!(refreshed.today_sessions, 2);
+            assert!(
+                refreshed.month_cost_usd > initial.month_cost_usd * 1.5,
+                "expected both sessions to be reflected after allow_reparse sync"
+            );
+            assert!(!index_reparse_pending(
+                Some(state.path()),
+                &[Provider::OpenCode]
+            ));
+        });
     }
 
     #[cfg(unix)]

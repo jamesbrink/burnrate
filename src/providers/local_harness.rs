@@ -102,8 +102,8 @@ fn read_gemini_active_email(home: &Path) -> Option<String> {
         .map(ToString::to_string)
 }
 
-pub(crate) async fn fetch(account: &AccountConfig) -> Result<UsageSnapshot> {
-    let usage = insights::collect_single_provider_usage(account.provider).await?;
+pub(crate) async fn fetch(account: &AccountConfig, allow_reparse: bool) -> Result<UsageSnapshot> {
+    let usage = insights::collect_single_provider_usage(account.provider, allow_reparse).await?;
     Ok(build_snapshot(account, usage.as_ref()))
 }
 

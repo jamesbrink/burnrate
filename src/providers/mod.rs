@@ -193,7 +193,9 @@ impl ProviderClient {
                 }
                 snapshot
             }
-            ProviderKind::Copilot => copilot::fetch(&self.http, account).await,
+            ProviderKind::Copilot => {
+                copilot::fetch(&self.http, account, !settings.local_insights).await
+            }
             ProviderKind::Nous => nous::fetch(&self.http, account).await,
             ProviderKind::OpenRouter => openrouter::fetch(&self.http, account).await,
             ProviderKind::Runpod => runpod::fetch(&self.http, account).await,
@@ -224,7 +226,9 @@ impl ProviderClient {
             | ProviderKind::OpenCode
             | ProviderKind::Cline
             | ProviderKind::RooCode
-            | ProviderKind::OpenClaw => local_harness::fetch(account).await,
+            | ProviderKind::OpenClaw => {
+                local_harness::fetch(account, !settings.local_insights).await
+            }
         };
 
         let revision_ms = account.updated_at.timestamp_millis();
