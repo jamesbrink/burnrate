@@ -1,5 +1,5 @@
 //! Daily totals by local latest activity date (`COALESCE(last_timestamp, first_timestamp)`),
-//! matching Scriber 0.23's `since_ms`/`until_ms` windowing across projects, models, tools,
+//! matching Scriber 0.24's `since_ms`/`until_ms` windowing across projects, models, tools,
 //! and sessions, with Schema v14 materialized rollup fast paths and v13/pre-v13 fallbacks.
 use super::*;
 use chrono::{Days, NaiveDate};

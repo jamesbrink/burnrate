@@ -1434,7 +1434,7 @@ fn insights_and_settings_views_have_no_overlaps_or_overflow() {
             && insights_txt.contains("Top Projects Across Harnesses")
             && insights_txt.contains("Antigravity")
             && insights_txt.contains("Cursor"),
-        "expected scriber 0.23 highlights & 24-harness cards in insights view, got:\n{insights_txt}"
+        "expected scriber 0.24 highlights & 24-harness cards in insights view, got:\n{insights_txt}"
     );
 
     let (accounts, _) = sample_accounts_and_snapshots();
