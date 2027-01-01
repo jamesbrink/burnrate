@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use anyhow::{Context, Result, anyhow};
 use aws_config::{BehaviorVersion, meta::region::RegionProviderChain, retry::RetryConfig};
@@ -25,6 +25,16 @@ use super::{overall_status, primary_quota};
 const COST_METRIC: &str = "UnblendedCost";
 const DEFAULT_REGION: &str = "us-east-1";
 const USD: &str = "USD";
+const MAX_AUTO_SERVICE_BUCKETS: usize = 8;
+const MIN_DISPLAY_SERVICE_USD: f64 = 0.005;
+
+fn normalize_usd(amount: f64) -> f64 {
+    if !amount.is_finite() || amount.abs() < 1e-9 {
+        0.0
+    } else {
+        amount
+    }
+}
 
 #[derive(Debug, Clone, Default, PartialEq)]
 struct CostQueryResult {
@@ -180,20 +190,24 @@ where
     let today = Utc::now().date_naive();
     let period = current_month_period_for(today).map_err(AwsFetchError::before_cost_explorer)?;
 
-    // Group the account-wide request by service. Cost Explorer omits `total`
-    // for grouped results, so `parse_cost_page` sums the groups back into the
-    // overall amount. Simple SERVICE categories can then be derived locally
-    // instead of each generating another billable request.
+    // Query `GetCostAndUsage` at Monthly granularity grouped by `[SERVICE, USAGE_TYPE]`.
+    // On UTC days 1–3 (when new-month billing may not have posted yet), include the
+    // previous calendar month in the same single request (`[prev_month_start, tomorrow)`)
+    // so Burnrate can show the prior month's breakdown behind the forecast. On days 4–31,
+    // query only the current month (`[month_start, tomorrow)`) to keep row count small.
+    let include_prev_month = should_query_prev_month(today);
+    let account_period = if include_prev_month {
+        two_month_period_for(today).map_err(AwsFetchError::before_cost_explorer)?
+    } else {
+        period.clone()
+    };
     let mut requests_made = 0u32;
     let mut cap_truncated = false;
-    let overall = query_cost(
+    let (overall, prev_month) = query_account_service_breakdown(
         &client,
-        period.clone(),
-        None,
-        group_definition(Some(&AwsGroupBy {
-            kind: AwsGroupByKind::Dimension,
-            key: "SERVICE".to_string(),
-        })),
+        account_period,
+        today,
+        include_prev_month,
         &mut requests_made,
         &mut reserve_page,
         &mut cap_truncated,
@@ -251,10 +265,11 @@ where
         .await
     };
 
-    let mut snapshot = snapshot_from_costs_at(
+    let mut snapshot = snapshot_from_costs_with_prev(
         account,
         &identity,
         overall,
+        prev_month,
         forecast_res,
         &category_results,
         today,
@@ -389,6 +404,79 @@ fn parse_forecast_output(output: &GetCostForecastOutput) -> Option<(f64, String)
         }
     }
     any.then(|| (sum, USD.to_string()))
+}
+
+fn first_day_of_prev_month(today: NaiveDate) -> Option<NaiveDate> {
+    if today.month() == 1 {
+        NaiveDate::from_ymd_opt(today.year() - 1, 12, 1)
+    } else {
+        NaiveDate::from_ymd_opt(today.year(), today.month() - 1, 1)
+    }
+}
+
+fn month_short_label(date: NaiveDate) -> String {
+    date.format("%b").to_string()
+}
+
+fn month_long_label(date: NaiveDate) -> String {
+    date.format("%B").to_string()
+}
+
+/// Only widen the account-wide query to include the previous calendar month on
+/// UTC days 1–3, when Cost Explorer's new-month billing lag can make MTD $0.00
+/// (or a few cents) while the month-end forecast reflects last month's spend.
+fn should_query_prev_month(today: NaiveDate) -> bool {
+    today.day() <= 3
+}
+
+/// Decide whether to surface the previous UTC month's service breakdown.
+/// Triggers only on UTC days 1–3 when the previous month had meaningful spend
+/// AND current MTD is still empty or a tiny fraction (<5%) of prior-month spend.
+fn should_show_prev_month_fallback(
+    today: NaiveDate,
+    overall: &CostQueryResult,
+    prev_month: &CostQueryResult,
+) -> bool {
+    if !should_query_prev_month(today) {
+        return false;
+    }
+    let prev_pos = positive_service_total(prev_month);
+    if prev_pos < MIN_DISPLAY_SERVICE_USD {
+        return false;
+    }
+    let cur_pos = positive_service_total(overall);
+    cur_pos < MIN_DISPLAY_SERVICE_USD || cur_pos < prev_pos * 0.05
+}
+
+fn positive_service_total(source: &CostQueryResult) -> f64 {
+    let mut by_service: BTreeMap<&str, f64> = BTreeMap::new();
+    for group in &source.groups {
+        if let Some(service) = group
+            .keys
+            .first()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+        {
+            *by_service.entry(service).or_insert(0.0) += group.amount;
+        }
+    }
+    by_service
+        .into_values()
+        .filter(|&amt| amt >= MIN_DISPLAY_SERVICE_USD)
+        .sum()
+}
+
+fn format_currency_amount(amount: f64, unit: &str) -> String {
+    let amount = normalize_usd(amount);
+    if unit.eq_ignore_ascii_case(USD) || unit.is_empty() {
+        if amount < 0.0 {
+            format!("-${:.2}", amount.abs())
+        } else {
+            format!("${amount:.2}")
+        }
+    } else {
+        format!("{amount:.2} {unit}")
+    }
 }
 
 fn first_day_of_next_month(today: NaiveDate) -> Option<NaiveDate> {
@@ -538,18 +626,20 @@ fn derive_service_category(
         return None;
     }
 
-    let amount = overall
-        .groups
-        .iter()
-        .filter(|group| {
-            group.keys.first().is_some_and(|service| {
-                wanted
-                    .iter()
-                    .any(|value| service.eq_ignore_ascii_case(value))
+    let amount = normalize_usd(
+        overall
+            .groups
+            .iter()
+            .filter(|group| {
+                group.keys.first().is_some_and(|service| {
+                    wanted
+                        .iter()
+                        .any(|value| service.eq_ignore_ascii_case(value))
+                })
             })
-        })
-        .map(|group| group.amount)
-        .sum();
+            .map(|group| group.amount)
+            .sum(),
+    );
     Some(CostQueryResult {
         amount,
         unit: overall.unit.clone(),
@@ -557,6 +647,352 @@ fn derive_service_category(
         pages: 0,
         groups: Vec::new(),
     })
+}
+
+fn service_slug(service: &str) -> String {
+    let mut slug = String::new();
+    let mut prev_dash = false;
+    for ch in service.chars() {
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch.to_ascii_lowercase());
+            prev_dash = false;
+        } else if !prev_dash && !slug.is_empty() {
+            slug.push('-');
+            prev_dash = true;
+        }
+    }
+    while slug.ends_with('-') {
+        slug.pop();
+    }
+    if slug.is_empty() {
+        "other".to_string()
+    } else {
+        slug
+    }
+}
+
+fn short_aws_service_name(service: &str) -> String {
+    let trimmed = service.trim();
+    match trimmed {
+        "Amazon Simple Storage Service" => "S3".to_string(),
+        "Amazon Elastic Compute Cloud - Compute" => "EC2 Compute".to_string(),
+        "EC2 - Other" => "EC2 - Other".to_string(),
+        "AWS Data Transfer" => "Data Transfer".to_string(),
+        "Amazon CloudFront" => "CloudFront".to_string(),
+        "Amazon Virtual Private Cloud" => "VPC".to_string(),
+        "Amazon Relational Database Service" => "RDS".to_string(),
+        "Amazon Route 53" => "Route 53".to_string(),
+        "Amazon Bedrock" => "Bedrock".to_string(),
+        "Amazon Elastic Load Balancing" => "Load Balancing".to_string(),
+        "Amazon CloudWatch" => "CloudWatch".to_string(),
+        "AWS Secrets Manager" => "Secrets Manager".to_string(),
+        "AWS Key Management Service" => "KMS".to_string(),
+        "Amazon DynamoDB" => "DynamoDB".to_string(),
+        "AWS Lambda" => "Lambda".to_string(),
+        "Amazon Elastic Container Service" => "ECS".to_string(),
+        "Amazon Elastic Kubernetes Service" => "EKS".to_string(),
+        "Amazon EC2 Container Registry (ECR)" => "ECR".to_string(),
+        "Amazon ElastiCache" => "ElastiCache".to_string(),
+        "Amazon Simple Queue Service" => "SQS".to_string(),
+        "Amazon Simple Notification Service" => "SNS".to_string(),
+        "Amazon Simple Email Service" => "SES".to_string(),
+        "AWS Cost Explorer" => "Cost Explorer".to_string(),
+        other => other
+            .strip_prefix("Amazon ")
+            .or_else(|| other.strip_prefix("AWS "))
+            .unwrap_or(other)
+            .to_string(),
+    }
+}
+
+/// Classify raw AWS Cost Explorer `USAGE_TYPE` strings (e.g. `USW1-DataTransfer-Out-Bytes`,
+/// `USW1-DataTransfer-Regional-Bytes`, `USW1-AWS-Out-Bytes`, `USE1-NatGateway-Bytes`,
+/// `USW1-TimedStorage-ByteHrs`) into accurate, human-readable cost drivers.
+fn classify_usage_type(usage_type: &str) -> &'static str {
+    let lower = usage_type.trim().to_ascii_lowercase();
+    if lower.is_empty() || lower == "n/a" || lower == "nousagetype" {
+        return "Other usage";
+    }
+    if lower.contains("natgateway") {
+        return "NAT Gateway";
+    }
+    // Distinguish inter-AZ and inter-region transfer from internet egress!
+    if lower.contains("datatransfer-regional") || lower.contains("interzone") {
+        return "Inter-AZ transfer";
+    }
+    if lower.contains("aws-out-bytes") || lower.contains("aws-in-bytes") {
+        return "Inter-region transfer";
+    }
+    if lower.contains("datatransfer-out")
+        || lower.contains("cloudfront-out-bytes")
+        || lower.contains("-out-bytes")
+        || lower.contains("internetout")
+        || lower.contains("egress")
+    {
+        return "Internet egress";
+    }
+    if lower.contains("datatransfer") {
+        return "Data transfer";
+    }
+    if lower.contains("publicipv4") || lower.contains("elasticip") {
+        return "Public IPv4";
+    }
+    if lower.contains("timedstorage")
+        || lower.contains("volumeusage")
+        || lower.contains("snapshotusage")
+        || lower.contains("storageusage")
+        || lower.contains("glacier")
+        || lower.contains("backupstorage")
+        || lower.contains("ebs:")
+    {
+        return "Storage";
+    }
+    if lower.contains("boxusage")
+        || lower.contains("dedicatedusage")
+        || lower.contains("fargate")
+        || lower.contains("lambda-gb-second")
+        || lower.contains("instanceusage")
+        || lower.contains("nodeusage")
+        || lower.contains("spotusage")
+        || lower.contains("heavyusage")
+        || lower.contains("runinstances")
+    {
+        return "Compute";
+    }
+    if lower.contains("inputtokens")
+        || lower.contains("outputtokens")
+        || lower.contains("input-tokens")
+        || lower.contains("output-tokens")
+        || lower.contains("inputtokencount")
+        || lower.contains("outputtokencount")
+        || lower.contains("cacheread")
+        || lower.contains("cachewrite")
+        || lower.contains("cache-read")
+        || lower.contains("cache-write")
+    {
+        return "Inference / Tokens";
+    }
+    if lower.contains("requests-tier")
+        || lower.contains("requests-http")
+        || lower.contains("requests-https")
+        || lower.contains("apirequest")
+        || lower.contains("-request")
+    {
+        return "API Requests";
+    }
+    if lower.contains("rds:")
+        || lower.contains("aurora")
+        || lower.contains("capacityunit")
+        || lower.contains("storageiousage")
+        || lower.contains("serverlessv2usage")
+    {
+        return "Database";
+    }
+    if lower.contains("hostedzone")
+        || lower.contains("healthcheck")
+        || lower.contains("loadbalancerusage")
+        || lower.contains("lcuusage")
+        || lower.contains("standard-queries")
+    {
+        return "DNS / Load Balancing";
+    }
+    if lower.contains("dataprocessing-bytes")
+        || lower.contains("ingest-bytes")
+        || lower.contains("putlogevents")
+        || lower.contains("metric")
+        || lower.contains("alarm")
+    {
+        return "Logging / Metrics";
+    }
+    "Other usage"
+}
+
+#[derive(Debug, Default)]
+struct ServiceSpendAggregate {
+    total: f64,
+    unit: String,
+    drivers: BTreeMap<&'static str, f64>,
+}
+
+fn summarize_service_drivers(
+    drivers: &BTreeMap<&'static str, f64>,
+    service_total: f64,
+    unit: &str,
+) -> String {
+    if service_total <= 0.0 || drivers.is_empty() {
+        return String::new();
+    }
+    let mut ranked: Vec<(&'static str, f64)> = drivers
+        .iter()
+        .filter(|&(_, &amt)| amt >= MIN_DISPLAY_SERVICE_USD)
+        .map(|(&name, &amt)| (name, amt))
+        .collect();
+    if ranked.len() == 1 && ranked[0].0 == "Other usage" {
+        return String::new();
+    }
+    ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+    ranked
+        .into_iter()
+        .take(2)
+        .map(|(name, amt)| format!("{name} {}", format_currency_amount(amt, unit)))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn build_service_buckets(
+    source: &CostQueryResult,
+    id_prefix: &str,
+    period_tag: &str,
+) -> (Vec<UsageBucketSnapshot>, Vec<String>) {
+    let mut by_service: BTreeMap<String, ServiceSpendAggregate> = BTreeMap::new();
+    for group in &source.groups {
+        let Some(service) = group
+            .keys
+            .first()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let entry =
+            by_service
+                .entry(service.to_string())
+                .or_insert_with(|| ServiceSpendAggregate {
+                    total: 0.0,
+                    unit: if group.unit.is_empty() {
+                        source.unit.clone()
+                    } else {
+                        group.unit.clone()
+                    },
+                    drivers: BTreeMap::new(),
+                });
+        entry.total += group.amount;
+        if let Some(usage_type) = group.keys.get(1) {
+            let driver = classify_usage_type(usage_type);
+            *entry.drivers.entry(driver).or_insert(0.0) += group.amount;
+        }
+    }
+
+    let mut positive: Vec<(String, ServiceSpendAggregate)> = Vec::new();
+    let mut credits: Vec<(String, ServiceSpendAggregate)> = Vec::new();
+    for (service, agg) in by_service {
+        if agg.total >= MIN_DISPLAY_SERVICE_USD {
+            positive.push((service, agg));
+        } else if agg.total <= -MIN_DISPLAY_SERVICE_USD {
+            credits.push((service, agg));
+        }
+    }
+    positive.sort_by(|a, b| b.1.total.total_cmp(&a.1.total).then_with(|| a.0.cmp(&b.0)));
+    credits.sort_by(|a, b| {
+        b.1.total
+            .abs()
+            .total_cmp(&a.1.total.abs())
+            .then_with(|| a.0.cmp(&b.0))
+    });
+
+    if positive.is_empty() && credits.is_empty() {
+        return (Vec::new(), Vec::new());
+    }
+
+    let positive_total: f64 = positive.iter().map(|(_, agg)| agg.total).sum();
+
+    let mut buckets = Vec::new();
+    // Only record services that are actually displayed individually so a 9th-ranked
+    // explicitly enabled category is never mistakenly suppressed as "already shown".
+    let mut displayed_services = Vec::new();
+    let mut remainder_pos = 0.0;
+    let mut remainder_pos_count = 0usize;
+
+    for (idx, (service, agg)) in positive.into_iter().enumerate() {
+        if idx >= MAX_AUTO_SERVICE_BUCKETS {
+            remainder_pos += agg.total;
+            remainder_pos_count += 1;
+            continue;
+        }
+        displayed_services.push(service.clone());
+        let amount = normalize_usd(agg.total);
+        let pct_part = if positive_total > 0.0 {
+            let pct = (amount / positive_total * 100.0).round();
+            format!("{pct:.0}% · {period_tag}")
+        } else {
+            period_tag.to_string()
+        };
+        let driver_part = summarize_service_drivers(&agg.drivers, amount, &agg.unit);
+        // Put the driver FIRST so narrow UI slots (like the tray dropdown) keep the
+        // highest-signal information visible even when truncated.
+        let window = if driver_part.is_empty() {
+            pct_part
+        } else {
+            format!("{driver_part} · {pct_part}")
+        };
+        let mut bucket = cost_bucket(
+            format!("{id_prefix}{}", service_slug(&service)),
+            short_aws_service_name(&service),
+            amount,
+            &agg.unit,
+            None,
+        );
+        bucket.window = Some(window);
+        buckets.push(bucket);
+    }
+
+    if remainder_pos_count > 0 && remainder_pos >= MIN_DISPLAY_SERVICE_USD {
+        let amount = normalize_usd(remainder_pos);
+        let mut bucket = cost_bucket(
+            format!("{id_prefix}other-aws-services"),
+            format!("Other AWS ({remainder_pos_count})"),
+            amount,
+            source.unit.as_str(),
+            None,
+        );
+        bucket.window = Some(if positive_total > 0.0 {
+            let pct = (amount / positive_total * 100.0).round();
+            format!("{pct:.0}% · {period_tag}")
+        } else {
+            period_tag.to_string()
+        });
+        buckets.push(bucket);
+    }
+
+    // Surface negative credits/refunds separately so they never silently cancel
+    // positive spend inside "Other AWS".
+    if !credits.is_empty() {
+        let credit_total = normalize_usd(credits.iter().map(|(_, a)| a.total).sum());
+        let credit_unit = credits
+            .first()
+            .map(|(_, a)| a.unit.as_str())
+            .filter(|u| !u.is_empty())
+            .unwrap_or(source.unit.as_str());
+        let label = if credits.len() == 1 {
+            short_aws_service_name(&credits[0].0)
+        } else {
+            format!("Credits & refunds ({})", credits.len())
+        };
+        if credits.len() == 1 {
+            displayed_services.push(credits[0].0.clone());
+        }
+        let mut bucket = cost_bucket(
+            format!("{id_prefix}credits-and-refunds"),
+            label,
+            credit_total,
+            credit_unit,
+            None,
+        );
+        bucket.window = Some(format!("Credits / refunds · {period_tag}"));
+        buckets.push(bucket);
+    }
+
+    (buckets, displayed_services)
+}
+
+fn is_default_service_category(category: &AwsCategoryConfig) -> bool {
+    matches!(
+        category.id.as_str(),
+        "all-aws" | "bedrock" | "ec2-compute" | "s3"
+    ) && matches!(
+        &category.filter,
+        AwsCostFilter::Dimension { key, .. } if key.eq_ignore_ascii_case("SERVICE")
+    )
 }
 
 #[cfg(test)]
@@ -576,6 +1012,7 @@ fn snapshot_from_costs(
     )
 }
 
+#[cfg(test)]
 fn snapshot_from_costs_at(
     account: &AccountConfig,
     identity: &str,
@@ -584,24 +1021,46 @@ fn snapshot_from_costs_at(
     category_results: &[(&AwsCategoryConfig, CostQueryResult)],
     today: NaiveDate,
 ) -> UsageSnapshot {
+    snapshot_from_costs_with_prev(
+        account,
+        identity,
+        overall,
+        CostQueryResult::default(),
+        forecast_res,
+        category_results,
+        today,
+    )
+}
+
+fn snapshot_from_costs_with_prev(
+    account: &AccountConfig,
+    identity: &str,
+    overall: CostQueryResult,
+    prev_month: CostQueryResult,
+    forecast_res: ForecastResolution,
+    category_results: &[(&AwsCategoryConfig, CostQueryResult)],
+    today: NaiveDate,
+) -> UsageSnapshot {
     let mut any_estimated = overall.estimated;
     let mut total_pages = overall.pages + forecast_res.billable_requests;
     let month_reset_at = first_of_next_month_utc(today);
+    let mtd_amount = normalize_usd(overall.amount);
 
     let mut buckets = Vec::new();
     let mut mtd_bucket = cost_bucket(
         "aws-mtd",
         "AWS month-to-date",
-        overall.amount,
+        mtd_amount,
         overall.unit.as_str(),
         account.aws_monthly_budget_usd,
     );
     mtd_bucket.reset_at = month_reset_at;
     buckets.push(mtd_bucket);
 
+    let has_forecast = forecast_res.forecast.is_some();
     if let Some(forecast) = forecast_res.forecast {
         buckets.push(projected_cost_bucket(
-            forecast.projected_total,
+            normalize_usd(forecast.projected_total),
             forecast.unit.as_str(),
             account.aws_monthly_budget_usd,
             forecast.from_aws_api,
@@ -609,13 +1068,80 @@ fn snapshot_from_costs_at(
         ));
     }
 
+    let cur_month_short = month_short_label(today);
+    let prev_month_date = first_day_of_prev_month(today);
+    let prev_month_short = prev_month_date
+        .map(month_short_label)
+        .unwrap_or_else(|| "Prior".to_string());
+    let prev_month_long = prev_month_date
+        .map(month_long_label)
+        .unwrap_or_else(|| "Prior month".to_string());
+
+    let (mtd_service_buckets, mtd_services) =
+        build_service_buckets(&overall, "aws-service-", "MTD");
+    let show_prev_fallback = should_show_prev_month_fallback(today, &overall, &prev_month);
+    let (prev_service_buckets, prev_services) = if show_prev_fallback {
+        build_service_buckets(&prev_month, "aws-prev-service-", &prev_month_short)
+    } else {
+        (Vec::new(), Vec::new())
+    };
+    let showing_prev_fallback = !prev_service_buckets.is_empty();
+    if showing_prev_fallback {
+        any_estimated |= prev_month.estimated;
+    }
+
+    let mut displayed_services: Vec<String> = Vec::new();
+    if !mtd_service_buckets.is_empty() {
+        displayed_services.extend(mtd_services);
+        buckets.extend(mtd_service_buckets);
+    }
+    if showing_prev_fallback {
+        let prev_total = normalize_usd(prev_month.amount);
+        let mut prev_bucket = cost_bucket(
+            "aws-prev-month",
+            format!("{prev_month_long} (UTC billing)"),
+            prev_total,
+            prev_month.unit.as_str(),
+            None,
+        );
+        let reason = match (overall.groups.is_empty(), has_forecast) {
+            (true, true) => format!("{cur_month_short} billing pending · drives forecast"),
+            (true, false) => format!("{cur_month_short} billing pending"),
+            (false, true) => format!("Early {cur_month_short} · drives forecast"),
+            (false, false) => format!("Early {cur_month_short} · prior full month"),
+        };
+        prev_bucket.window = Some(reason);
+        buckets.push(prev_bucket);
+        displayed_services.extend(prev_services);
+        buckets.extend(prev_service_buckets);
+    }
+
+    let has_auto_breakdown = !displayed_services.is_empty();
     for (category, result) in category_results {
         any_estimated |= result.estimated;
         total_pages += result.pages;
+        // When live service breakdown is shown, omit redundant `All AWS` and
+        // already-displayed or empty default SERVICE buckets (`Bedrock`, `EC2 compute`, `S3`).
+        if has_auto_breakdown && category.id == "all-aws" {
+            continue;
+        }
+        if has_auto_breakdown
+            && is_default_service_category(category)
+            && let AwsCostFilter::Dimension { values, .. } = &category.filter
+        {
+            let already_shown = values.iter().any(|v| {
+                displayed_services
+                    .iter()
+                    .any(|s| s.eq_ignore_ascii_case(v.trim()))
+            });
+            if already_shown || result.amount.abs() < MIN_DISPLAY_SERVICE_USD {
+                continue;
+            }
+        }
         buckets.push(cost_bucket(
             format!("aws-category-{}", category.id),
             category.label.clone(),
-            result.amount,
+            normalize_usd(result.amount),
             result.unit.as_str(),
             None,
         ));
@@ -623,6 +1149,18 @@ fn snapshot_from_costs_at(
 
     let status = overall_status(&buckets);
     let quota = primary_quota(&buckets);
+    let prev_note = if showing_prev_fallback {
+        let prev_amt = format_currency_amount(prev_month.amount, prev_month.unit.as_str());
+        Some(if overall.groups.is_empty() {
+            format!(
+                "{cur_month_short} billing not posted yet — showing {prev_month_long} breakdown ({prev_amt})"
+            )
+        } else {
+            format!("Early {cur_month_short} — showing {prev_month_long} breakdown ({prev_amt})")
+        })
+    } else {
+        None
+    };
     let message = status_message(
         account,
         identity,
@@ -630,6 +1168,7 @@ fn snapshot_from_costs_at(
         total_pages,
         category_results.len(),
         forecast_res.fallback_note,
+        prev_note.as_deref(),
     );
 
     UsageSnapshot {
@@ -753,6 +1292,107 @@ fn current_month_period() -> Result<DateInterval> {
     current_month_period_for(Utc::now().date_naive())
 }
 
+async fn query_account_service_breakdown<F>(
+    client: &CostExplorerClient,
+    period: DateInterval,
+    today: NaiveDate,
+    include_prev_month: bool,
+    requests_made: &mut u32,
+    reserve_page: &mut F,
+    cap_truncated: &mut bool,
+) -> Result<(CostQueryResult, CostQueryResult)>
+where
+    F: FnMut() -> Result<bool>,
+{
+    let current_start = format!("{:04}-{:02}-01", today.year(), today.month());
+    let prev_start = if include_prev_month {
+        first_day_of_prev_month(today)
+            .map(|d| d.format("%Y-%m-%d").to_string())
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
+    let group_service = GroupDefinition::builder()
+        .r#type(GroupDefinitionType::Dimension)
+        .key("SERVICE")
+        .build();
+    let group_usage = GroupDefinition::builder()
+        .r#type(GroupDefinitionType::Dimension)
+        .key("USAGE_TYPE")
+        .build();
+
+    let mut next_page_token: Option<String> = None;
+    let mut current = CostQueryResult {
+        unit: String::new(),
+        ..CostQueryResult::default()
+    };
+    let mut prev = CostQueryResult {
+        unit: String::new(),
+        ..CostQueryResult::default()
+    };
+
+    loop {
+        let allowed = reserve_page()
+            .context("Blocked billable AWS Cost Explorer page: cap accounting failed")?;
+        if !allowed {
+            *cap_truncated = true;
+            // Never return a partial/incomplete account-wide query (a truncated
+            // multi-page response could omit current-month rows and overwrite the
+            // cached snapshot with a false $0.00 month).
+            return Err(anyhow!("Monthly AWS Cost Explorer request cap reached."));
+        }
+        let mut request = client
+            .get_cost_and_usage()
+            .time_period(period.clone())
+            .granularity(Granularity::Monthly)
+            .metrics(COST_METRIC)
+            .group_by(group_service.clone())
+            .group_by(group_usage.clone());
+        if let Some(token) = next_page_token.clone() {
+            request = request.next_page_token(token);
+        }
+
+        *requests_made = requests_made.saturating_add(1);
+        let page = request
+            .send()
+            .await
+            .map_err(|error| anyhow!(aws_permission_message(error)))?;
+        let (cur_page, prev_page) = parse_two_month_page(&page, &current_start, &prev_start);
+        merge_page(&mut current, cur_page);
+        merge_page(&mut prev, prev_page);
+        next_page_token = page.next_page_token().map(ToString::to_string);
+        if next_page_token.is_none() {
+            break;
+        }
+    }
+
+    if current.unit.is_empty() {
+        current.unit = if !prev.unit.is_empty() {
+            prev.unit.clone()
+        } else {
+            USD.to_string()
+        };
+    }
+    if prev.unit.is_empty() {
+        prev.unit = current.unit.clone();
+    }
+
+    Ok((current, prev))
+}
+
+fn two_month_period_for(today: NaiveDate) -> Result<DateInterval> {
+    let start = first_day_of_prev_month(today)
+        .ok_or_else(|| anyhow!("failed to build previous month start date"))?;
+    let end = today
+        .succ_opt()
+        .ok_or_else(|| anyhow!("failed to build Cost Explorer end date"))?;
+    DateInterval::builder()
+        .start(start.format("%Y-%m-%d").to_string())
+        .end(end.format("%Y-%m-%d").to_string())
+        .build()
+        .context("failed to build AWS Cost Explorer two-month period")
+}
+
 fn current_month_period_for(today: NaiveDate) -> Result<DateInterval> {
     let start = NaiveDate::from_ymd_opt(today.year(), today.month(), 1)
         .ok_or_else(|| anyhow!("failed to build current month start date"))?;
@@ -844,40 +1484,74 @@ fn group_definition(group_by: Option<&AwsGroupBy>) -> Option<GroupDefinition> {
     })
 }
 
+fn parse_time_entry(
+    time: &aws_sdk_costexplorer::types::ResultByTime,
+    target: &mut CostQueryResult,
+) {
+    target.estimated |= time.estimated();
+    let total = time.total().and_then(metric_amount);
+    let mut group_sum = 0.0;
+    let mut group_unit: Option<String> = None;
+    for group in time.groups() {
+        if let Some(metrics) = group.metrics()
+            && let Some((amount, unit)) = metric_amount(metrics)
+        {
+            group_sum += amount;
+            group_unit = Some(unit.clone());
+            target.groups.push(CostGroup {
+                keys: group.keys().to_vec(),
+                amount: normalize_usd(amount),
+                unit,
+            });
+        }
+    }
+    if let Some((amount, unit)) = total {
+        target.amount += amount;
+        target.unit = unit;
+    } else if !time.groups().is_empty() {
+        target.amount += group_sum;
+        target.unit = group_unit.unwrap_or_else(|| USD.to_string());
+    }
+}
+
+fn parse_two_month_page(
+    output: &GetCostAndUsageOutput,
+    current_start: &str,
+    prev_start: &str,
+) -> (CostQueryResult, CostQueryResult) {
+    let mut current = CostQueryResult {
+        unit: String::new(),
+        pages: 1,
+        ..CostQueryResult::default()
+    };
+    let mut prev = CostQueryResult {
+        unit: String::new(),
+        pages: 0,
+        ..CostQueryResult::default()
+    };
+    for time in output.results_by_time() {
+        let start = time.time_period().map(|p| p.start());
+        if !prev_start.is_empty() && start == Some(prev_start) {
+            parse_time_entry(time, &mut prev);
+        } else if start.is_none() || start == Some(current_start) {
+            parse_time_entry(time, &mut current);
+        }
+    }
+    current.amount = normalize_usd(current.amount);
+    prev.amount = normalize_usd(prev.amount);
+    (current, prev)
+}
+
 fn parse_cost_page(output: &GetCostAndUsageOutput) -> CostQueryResult {
     let mut result = CostQueryResult {
         unit: USD.to_string(),
         pages: 1,
         ..CostQueryResult::default()
     };
-
     for time in output.results_by_time() {
-        result.estimated |= time.estimated();
-        let total = time.total().and_then(metric_amount);
-        let mut group_sum = 0.0;
-        let mut group_unit: Option<String> = None;
-        for group in time.groups() {
-            if let Some(metrics) = group.metrics()
-                && let Some((amount, unit)) = metric_amount(metrics)
-            {
-                group_sum += amount;
-                group_unit = Some(unit.clone());
-                result.groups.push(CostGroup {
-                    keys: group.keys().to_vec(),
-                    amount,
-                    unit,
-                });
-            }
-        }
-        if let Some((amount, unit)) = total {
-            result.amount += amount;
-            result.unit = unit;
-        } else if group_sum > 0.0 {
-            result.amount += group_sum;
-            result.unit = group_unit.unwrap_or_else(|| USD.to_string());
-        }
+        parse_time_entry(time, &mut result);
     }
-
+    result.amount = normalize_usd(result.amount);
     result
 }
 
@@ -939,6 +1613,7 @@ fn status_message(
     pages: usize,
     category_count: usize,
     forecast_note: Option<&str>,
+    prev_month_note: Option<&str>,
 ) -> Option<String> {
     let mut parts = vec![format!("AWS account {identity}")];
     if let Some(profile) = account
@@ -950,6 +1625,9 @@ fn status_message(
     }
     if estimated {
         parts.push("Cost Explorer marks current data as estimated".to_string());
+    }
+    if let Some(note) = prev_month_note {
+        parts.push(note.to_string());
     }
     if let Some(note) = forecast_note {
         parts.push(note.to_string());
@@ -1244,7 +1922,8 @@ mod tests {
         assert_eq!(total.pages, 3);
         assert_eq!(total.groups.len(), 1);
 
-        let message = status_message(&account(), "123456789012 (arn)", true, 3, 1, None).unwrap();
+        let message =
+            status_message(&account(), "123456789012 (arn)", true, 3, 1, None, None).unwrap();
         assert!(message.contains("profile work"));
         assert!(message.contains("estimated"));
         assert!(message.contains("made 3 billable Cost Explorer requests"));
@@ -1694,5 +2373,436 @@ mod tests {
             2,
             "GetCostForecast must not retry on 503 beyond its single reserved slot"
         );
+    }
+
+    #[test]
+    fn parses_two_month_breakdown_and_surfaces_service_drivers_including_day1_fallback() {
+        let today = NaiveDate::from_ymd_opt(2027, 1, 1).unwrap();
+        let page = GetCostAndUsageOutput::builder()
+            .results_by_time(
+                ResultByTime::builder()
+                    .time_period(
+                        DateInterval::builder()
+                            .start("2026-12-01")
+                            .end("2027-01-01")
+                            .build()
+                            .unwrap(),
+                    )
+                    .estimated(false)
+                    .groups(
+                        Group::builder()
+                            .keys("Amazon Simple Storage Service")
+                            .keys("USW1-DataTransfer-Out-Bytes")
+                            .metrics(COST_METRIC, metric("128.40"))
+                            .build(),
+                    )
+                    .groups(
+                        Group::builder()
+                            .keys("Amazon Simple Storage Service")
+                            .keys("USW1-TimedStorage-ByteHrs")
+                            .metrics(COST_METRIC, metric("14.10"))
+                            .build(),
+                    )
+                    .groups(
+                        Group::builder()
+                            .keys("EC2 - Other")
+                            .keys("USW1-NatGateway-Bytes")
+                            .metrics(COST_METRIC, metric("27.92"))
+                            .build(),
+                    )
+                    .build(),
+            )
+            .results_by_time(
+                ResultByTime::builder()
+                    .time_period(
+                        DateInterval::builder()
+                            .start("2027-01-01")
+                            .end("2027-01-02")
+                            .build()
+                            .unwrap(),
+                    )
+                    .estimated(true)
+                    .build(),
+            )
+            .build();
+
+        let (current, prev) = parse_two_month_page(&page, "2027-01-01", "2026-12-01");
+        assert_eq!(current.amount, 0.0);
+        assert_eq!(current.pages, 1);
+        assert!((prev.amount - 170.42).abs() < 1e-6);
+        assert_eq!(prev.pages, 0);
+
+        let mut acc = account();
+        acc.aws_monthly_budget_usd = Some(150.0);
+        let default_cats = [
+            AwsCategoryConfig {
+                id: "all-aws".into(),
+                label: "All AWS".into(),
+                enabled: true,
+                filter: AwsCostFilter::Dimension {
+                    key: "SERVICE".into(),
+                    values: vec![String::new()],
+                },
+                group_by: None,
+            },
+            AwsCategoryConfig {
+                id: "bedrock".into(),
+                label: "Bedrock".into(),
+                enabled: true,
+                filter: AwsCostFilter::Dimension {
+                    key: "SERVICE".into(),
+                    values: vec!["Amazon Bedrock".into()],
+                },
+                group_by: None,
+            },
+        ];
+        let cat_results: Vec<(&AwsCategoryConfig, CostQueryResult)> = default_cats
+            .iter()
+            .map(|c| (c, derive_service_category(c, &current).unwrap()))
+            .collect();
+
+        // Day 1: MTD is $0.00, forecast is $172.60 -> shows Dec breakdown & omits $0.00 default buckets!
+        let day1 = snapshot_from_costs_with_prev(
+            &acc,
+            "042506291754 (arn)",
+            current,
+            prev.clone(),
+            ForecastResolution {
+                forecast: Some(AwsForecast {
+                    projected_total: 172.60,
+                    unit: USD.to_string(),
+                    from_aws_api: true,
+                }),
+                billable_requests: 1,
+                fallback_note: None,
+            },
+            &cat_results,
+            today,
+        );
+        let ids: Vec<&str> = day1.usage_buckets.iter().map(|b| b.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec![
+                "aws-mtd",
+                "aws-projected",
+                "aws-prev-month",
+                "aws-prev-service-amazon-simple-storage-service",
+                "aws-prev-service-ec2-other",
+            ]
+        );
+        assert_eq!(day1.usage_buckets[2].label, "December (UTC billing)");
+        assert!((day1.usage_buckets[2].used - 170.42).abs() < 1e-6);
+        assert_eq!(day1.usage_buckets[3].label, "S3");
+        assert!((day1.usage_buckets[3].used - 142.50).abs() < 1e-6);
+        let s3_window = day1.usage_buckets[3].window.as_deref().unwrap();
+        assert!(
+            s3_window.contains("Internet egress $128.40") && s3_window.contains("84% · Dec"),
+            "got: {s3_window}"
+        );
+        assert!(
+            day1.usage_buckets[4]
+                .window
+                .as_deref()
+                .unwrap()
+                .contains("NAT Gateway $27.92")
+        );
+        assert!(
+            day1.message
+                .as_deref()
+                .unwrap()
+                .contains("Jan billing not posted yet")
+        );
+
+        // Day 1 with tiny $0.02 Cost Explorer charge still keeps the December fallback alongside MTD!
+        let tiny_jan = CostQueryResult {
+            amount: 0.02,
+            unit: USD.to_string(),
+            estimated: true,
+            pages: 1,
+            groups: vec![CostGroup {
+                keys: vec!["AWS Cost Explorer".to_string(), "APIRequest".to_string()],
+                amount: 0.02,
+                unit: USD.to_string(),
+            }],
+        };
+        let day1_tiny = snapshot_from_costs_with_prev(
+            &acc,
+            "042506291754 (arn)",
+            tiny_jan,
+            prev.clone(),
+            ForecastResolution {
+                forecast: Some(AwsForecast {
+                    projected_total: 172.60,
+                    unit: USD.to_string(),
+                    from_aws_api: true,
+                }),
+                billable_requests: 1,
+                fallback_note: None,
+            },
+            &[],
+            today,
+        );
+        assert!(
+            day1_tiny
+                .usage_buckets
+                .iter()
+                .any(|b| b.id == "aws-service-aws-cost-explorer")
+        );
+        assert!(
+            day1_tiny
+                .usage_buckets
+                .iter()
+                .any(|b| b.id == "aws-prev-month")
+        );
+        assert!(
+            day1_tiny
+                .message
+                .as_deref()
+                .unwrap()
+                .contains("Early Jan — showing December breakdown")
+        );
+
+        // Mid-month (day 15) with $0.00 MTD does NOT falsely show "not posted yet" or Dec fallback.
+        let mid_zero = snapshot_from_costs_with_prev(
+            &acc,
+            "042506291754 (arn)",
+            CostQueryResult {
+                unit: USD.to_string(),
+                pages: 1,
+                ..Default::default()
+            },
+            prev.clone(),
+            ForecastResolution::default(),
+            &[],
+            NaiveDate::from_ymd_opt(2027, 1, 15).unwrap(),
+        );
+        assert!(
+            mid_zero
+                .usage_buckets
+                .iter()
+                .all(|b| b.id != "aws-prev-month")
+        );
+        assert!(
+            !mid_zero
+                .message
+                .as_deref()
+                .unwrap()
+                .contains("not posted yet")
+        );
+
+        // Normal mid-month (MTD has spend): emits current MTD service breakdown directly!
+        let mid_month = snapshot_from_costs_with_prev(
+            &acc,
+            "042506291754 (arn)",
+            prev,
+            CostQueryResult::default(),
+            ForecastResolution::default(),
+            &cat_results,
+            NaiveDate::from_ymd_opt(2027, 1, 15).unwrap(),
+        );
+        let mid_ids: Vec<&str> = mid_month
+            .usage_buckets
+            .iter()
+            .map(|b| b.id.as_str())
+            .collect();
+        assert_eq!(
+            mid_ids,
+            vec![
+                "aws-mtd",
+                "aws-service-amazon-simple-storage-service",
+                "aws-service-ec2-other",
+            ]
+        );
+        assert!(
+            mid_month.usage_buckets[1]
+                .window
+                .as_deref()
+                .unwrap()
+                .contains("Internet egress $128.40")
+        );
+    }
+
+    #[test]
+    fn classifies_egress_vs_inter_az_vs_inter_region_bedrock_and_unclassified_usage() {
+        assert_eq!(
+            classify_usage_type("USW1-DataTransfer-Out-Bytes"),
+            "Internet egress"
+        );
+        assert_eq!(
+            classify_usage_type("USW1-CloudFront-Out-Bytes"),
+            "Internet egress"
+        );
+        assert_eq!(
+            classify_usage_type("USW1-DataTransfer-Regional-Bytes"),
+            "Inter-AZ transfer"
+        );
+        assert_eq!(
+            classify_usage_type("USW1-AWS-Out-Bytes"),
+            "Inter-region transfer"
+        );
+        assert_eq!(classify_usage_type("USE1-NatGateway-Bytes"), "NAT Gateway");
+        assert_eq!(
+            classify_usage_type("USE1-Bedrock-input-tokens"),
+            "Inference / Tokens"
+        );
+        assert_eq!(
+            classify_usage_type("USE1-InputTokenCount"),
+            "Inference / Tokens"
+        );
+        assert_eq!(
+            classify_usage_type("USE1-CustomExoticMetric"),
+            "Logging / Metrics"
+        );
+        assert_eq!(
+            classify_usage_type("USE1-CompletelyUnknownSKU"),
+            "Other usage"
+        );
+    }
+
+    #[test]
+    fn more_than_eight_services_preserves_ninth_default_category_and_separates_credits() {
+        let mut groups = Vec::new();
+        for i in 1..=8 {
+            groups.push(CostGroup {
+                keys: vec![format!("Service {i}"), "USE1-BoxUsage".into()],
+                amount: 100.0 - f64::from(i),
+                unit: USD.to_string(),
+            });
+        }
+        // 9th service is Amazon Bedrock ($50) AND a -$50 credit exists: neither must vanish!
+        groups.push(CostGroup {
+            keys: vec!["Amazon Bedrock".into(), "USE1-InputTokenCount".into()],
+            amount: 50.0,
+            unit: USD.to_string(),
+        });
+        groups.push(CostGroup {
+            keys: vec!["AWS Credits".into(), "Credit".into()],
+            amount: -50.0,
+            unit: USD.to_string(),
+        });
+        let overall = CostQueryResult {
+            amount: groups.iter().map(|g| g.amount).sum(),
+            unit: USD.to_string(),
+            estimated: false,
+            pages: 1,
+            groups,
+        };
+        let acc = account();
+        let bedrock = acc.aws_categories[0].clone();
+        let cat_res = derive_service_category(&bedrock, &overall).unwrap();
+        let snap = snapshot_from_costs(&acc, "123456789012 (arn)", overall, &[(&bedrock, cat_res)]);
+
+        // Top 8 services + Other AWS (1) + Credits row + explicitly configured 9th-ranked Bedrock!
+        assert!(
+            snap.usage_buckets
+                .iter()
+                .any(|b| b.id == "aws-service-other-aws-services" && (b.used - 50.0).abs() < 1e-6)
+        );
+        assert!(
+            snap.usage_buckets
+                .iter()
+                .any(|b| b.id == "aws-service-credits-and-refunds" && (b.used + 50.0).abs() < 1e-6)
+        );
+        assert!(
+            snap.usage_buckets
+                .iter()
+                .any(|b| b.id == "aws-category-bedrock" && (b.used - 50.0).abs() < 1e-6),
+            "9th-ranked enabled Bedrock category must not be suppressed"
+        );
+    }
+
+    #[tokio::test]
+    async fn multi_page_breakdown_accumulates_and_errors_if_cap_hits_mid_pagination() {
+        use aws_sdk_costexplorer::config::{Credentials, SharedCredentialsProvider};
+        use std::sync::atomic::{AtomicU32, Ordering};
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
+
+        let server = MockServer::start().await;
+        let page1 = r#"{
+            "NextPageToken": "tok-2",
+            "ResultsByTime": [{
+                "TimePeriod": {"Start": "2026-12-01", "End": "2027-01-01"},
+                "Estimated": true,
+                "Groups": [{"Keys": ["Amazon S3", "USW1-DataTransfer-Out-Bytes"],
+                            "Metrics": {"UnblendedCost": {"Amount": "90.00", "Unit": "EUR"}}}]
+            }]
+        }"#;
+        let page2 = r#"{
+            "ResultsByTime": [{
+                "TimePeriod": {"Start": "2027-01-01", "End": "2027-01-02"},
+                "Estimated": true,
+                "Groups": [{"Keys": ["Amazon S3", "USW1-DataTransfer-Out-Bytes"],
+                            "Metrics": {"UnblendedCost": {"Amount": "12.50", "Unit": "EUR"}}}]
+            }]
+        }"#;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(page1))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(page2))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+
+        let shared = aws_types::SdkConfig::builder()
+            .behavior_version(BehaviorVersion::latest())
+            .region(Region::new(DEFAULT_REGION))
+            .credentials_provider(SharedCredentialsProvider::new(Credentials::for_tests()))
+            .endpoint_url(server.uri())
+            .build();
+        let client = cost_explorer_client(&shared);
+        let today = NaiveDate::from_ymd_opt(2027, 1, 1).unwrap();
+        let period = two_month_period_for(today).unwrap();
+
+        let mut reqs = 0;
+        let mut trunc = false;
+        let mut allow_all = || Ok(true);
+        let (cur, prev) = query_account_service_breakdown(
+            &client,
+            period.clone(),
+            today,
+            true,
+            &mut reqs,
+            &mut allow_all,
+            &mut trunc,
+        )
+        .await
+        .unwrap();
+        assert_eq!(reqs, 2);
+        assert!(!trunc);
+        assert!((cur.amount - 12.50).abs() < 1e-6);
+        assert_eq!(cur.unit, "EUR");
+        assert!((prev.amount - 90.00).abs() < 1e-6);
+        assert_eq!(prev.unit, "EUR");
+
+        // Now verify cap hit after page 1 returns Err (never false $0.00 current month).
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(page1))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        let remaining = AtomicU32::new(1);
+        let mut allow_one = || {
+            let prev_val =
+                remaining.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1));
+            Ok(prev_val.is_ok())
+        };
+        let mut reqs2 = 0;
+        let mut trunc2 = false;
+        let err = query_account_service_breakdown(
+            &client,
+            period,
+            today,
+            true,
+            &mut reqs2,
+            &mut allow_one,
+            &mut trunc2,
+        )
+        .await;
+        assert!(err.is_err());
+        assert!(trunc2);
+        assert_eq!(reqs2, 1);
     }
 }

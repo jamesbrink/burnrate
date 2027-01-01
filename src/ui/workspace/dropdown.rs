@@ -339,12 +339,30 @@ impl Dropdown {
                         ui.colored_label(palette().gold, note);
                     }
                     for b in e.buckets() {
-                        let (sub, _) =
+                        let (sub, sub_resp) =
                             ui.allocate_exact_size(vec2(ui.available_width(), 41.), Sense::hover());
                         let y = sub.center().y;
                         let p = ui.painter();
-                        let clipped = p.with_clip_rect(area(x, sub.top(), w - 147., sub.height()));
-                        label(&clipped, x + 14., y - 8., &b.label, 13., palette().text);
+                        let val_galley = p.layout_no_wrap(
+                            reading(b),
+                            FontId::proportional(13.),
+                            tint(Some(b.status)),
+                        );
+                        let text_max_w =
+                            (right_edge - val_galley.size().x - 10. - (x + 14.)).max(40.);
+                        let mut label_job = egui::text::LayoutJob::simple_singleline(
+                            b.label.clone(),
+                            FontId::proportional(13.),
+                            palette().text,
+                        );
+                        label_job.wrap = egui::text::TextWrapping::truncate_at_width(text_max_w);
+                        let label_galley = p.layout_job(label_job);
+                        let label_trunc = label_galley.text().contains('…');
+                        p.galley(
+                            pos2(x + 14., y - 8. - label_galley.size().y * 0.5),
+                            label_galley,
+                            palette().text,
+                        );
                         let hint = b
                             .reset_at
                             .map(|t| {
@@ -352,9 +370,44 @@ impl Dropdown {
                                     .format("Resets %b %-d, %-I:%M %p")
                                     .to_string()
                             })
+                            .or_else(|| {
+                                b.id.starts_with("aws-")
+                                    .then(|| {
+                                        b.window
+                                            .as_deref()
+                                            .filter(|w| {
+                                                !w.trim().is_empty()
+                                                    && !w.eq_ignore_ascii_case("month-to-date")
+                                            })
+                                            .map(ToString::to_string)
+                                    })
+                                    .flatten()
+                            })
                             .unwrap_or_else(|| "No scheduled reset".into());
-                        label(&clipped, x + 14., y + 8., hint, 12., palette().soft);
-                        right(p, right_edge, y, reading(b), 13., tint(Some(b.status)));
+                        let mut hint_job = egui::text::LayoutJob::simple_singleline(
+                            hint.clone(),
+                            FontId::proportional(12.),
+                            palette().soft,
+                        );
+                        hint_job.wrap = egui::text::TextWrapping::truncate_at_width(text_max_w);
+                        let hint_galley = p.layout_job(hint_job);
+                        let hint_trunc = hint_galley.text().contains('…');
+                        p.galley(
+                            pos2(x + 14., y + 8. - hint_galley.size().y * 0.5),
+                            hint_galley,
+                            palette().soft,
+                        );
+                        p.galley(
+                            pos2(
+                                right_edge - val_galley.size().x,
+                                y - val_galley.size().y * 0.5,
+                            ),
+                            val_galley,
+                            tint(Some(b.status)),
+                        );
+                        if label_trunc || hint_trunc {
+                            sub_resp.on_hover_text(format!("{}\n{hint}", b.label));
+                        }
                     }
                     let (foot, _) =
                         ui.allocate_exact_size(vec2(ui.available_width(), 30.), Sense::hover());

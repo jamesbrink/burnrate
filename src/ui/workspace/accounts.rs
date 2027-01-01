@@ -138,13 +138,14 @@ fn fraction(b: &Bucket) -> f64 {
     notifications::bucket_used_pct(b).unwrap_or_default() / 100.
 }
 pub(super) fn reading(b: &Bucket) -> String {
-    if matches!(
-        b.id.as_str(),
-        "balance" | "credits" | "subscription-rollover"
-    ) || b.id.ends_with("-credits")
-        || b.id.starts_with("balance-")
-        || b.id.starts_with("granted-")
-        || b.id.starts_with("topped-up-")
+    if !b.id.starts_with("aws-")
+        && (matches!(
+            b.id.as_str(),
+            "balance" | "credits" | "subscription-rollover"
+        ) || b.id.ends_with("-credits")
+            || b.id.starts_with("balance-")
+            || b.id.starts_with("granted-")
+            || b.id.starts_with("topped-up-"))
     {
         return match b.remaining {
             Some(left) if b.unit == "USD" => format!("{} left", money(left)),
@@ -762,7 +763,8 @@ fn detail_rows(ui: &mut Ui, id: &str, top: f32, buckets: &[Bucket]) -> bool {
     let render = |ui: &mut Ui| {
         ui.spacing_mut().item_spacing.y = 0.;
         for b in buckets {
-            let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), ROW), Sense::hover());
+            let (r, row_resp) =
+                ui.allocate_exact_size(vec2(ui.available_width(), ROW), Sense::hover());
             let x = r.left();
             let y = r.top() + 23.;
             let p = ui.painter();
@@ -790,6 +792,29 @@ fn detail_rows(ui: &mut Ui, id: &str, top: f32, buckets: &[Bucket]) -> bool {
             p.galley(pos2(left, y - number.size().y / 2.), number, palette().text);
             if b.limit.is_some_and(|l| l > 0.) {
                 meter(p, x, y + 28., 211., b);
+            } else if let Some(subtitle) = b
+                .window
+                .as_deref()
+                .filter(|w| !w.trim().is_empty() && !w.eq_ignore_ascii_case("month-to-date"))
+            {
+                let reset_reserve = if b.reset_at.is_some() { 155. } else { 0. };
+                let sub_max_w = (r.width() - 20. - reset_reserve).max(40.);
+                let mut job = egui::text::LayoutJob::simple_singleline(
+                    subtitle.to_string(),
+                    FontId::proportional(12.5),
+                    palette().soft,
+                );
+                job.wrap = egui::text::TextWrapping::truncate_at_width(sub_max_w);
+                let galley = p.layout_job(job);
+                let truncated = galley.text().contains('…');
+                p.galley(
+                    pos2(x, y + 26. - galley.size().y * 0.5),
+                    galley,
+                    palette().soft,
+                );
+                if truncated {
+                    row_resp.on_hover_text(format!("{}\n{subtitle}", b.label));
+                }
             }
             if let Some(t) = b.reset_at {
                 right(
