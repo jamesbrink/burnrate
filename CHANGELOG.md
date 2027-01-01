@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.17](https://github.com/jamesbrink/burnrate/compare/v0.2.16...v0.2.17) - 2027-01-01
+
+### Added
+
+- *(aws)* show top AWS services, usage drivers, and Day 1–3 prior-month breakdown ([#100](https://github.com/jamesbrink/burnrate/pull/100))
+
 ## [0.2.16](https://github.com/jamesbrink/burnrate/compare/v0.2.15...v0.2.16) - 2027-01-01
 
 ### Added
