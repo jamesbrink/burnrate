@@ -1,12 +1,13 @@
-//! scriber 0.20-backed local and multi-host usage insights across all 21 agent harnesses.
+//! scriber 0.22-backed local and multi-host usage insights across all 24 agent harnesses.
 //!
 //! Covers all 11 Burnrate local-backed harnesses — Claude Code, Codex,
 //! Antigravity, GitHub Copilot (CLI + VS Code), Gemini CLI, Pi, OMP, OpenCode,
-//! Cline, Roo Code, and OpenClaw — plus the 9 additional Tier-A harnesses
-//! supported by `scriber 0.20` (Cursor, Goose, Zed, Kilo Code, Factory Droid,
-//! Kiro, Mistral Vibe, Crush, and OpenHands) via `~/.scriber/index.db`
-//! (`SCRIBER_DIR` override; legacy `~/.claudex` migrates automatically), plus
-//! multi-host SSH/rsync remote sync configured via `~/.scriber/remotes.json`.
+//! Cline, Roo Code, and OpenClaw — plus the 12 additional local harnesses
+//! supported by `scriber 0.22` (Cursor, Goose, Zed, Kilo Code, Factory Droid,
+//! Kiro, Mistral Vibe, Crush, OpenHands, Qwen Code, Continue, and Aider) via
+//! `~/.scriber/index.db` (`SCRIBER_DIR` override; legacy `~/.claudex` migrates
+//! automatically), plus multi-host SSH/rsync remote sync configured via
+//! `~/.scriber/remotes.json`.
 //!
 //! Local history cannot be attributed to one of several accounts of the same
 //! provider, so metrics are always provider-level (and host-level across
@@ -100,19 +101,50 @@ pub(crate) fn scriber_dir_readonly() -> Option<PathBuf> {
         })
 }
 
+/// Read only the optional `local_host` header from `remotes.json`, matching
+/// Scriber 0.22's `configured_local_host_from_remotes_file()` so an invalid
+/// individual remote entry never overrides `local_host`.
+fn configured_local_host_readonly(state_dir: Option<&Path>) -> Option<String> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct RemotesHeaderOnly {
+        #[serde(default)]
+        local_host: Option<String>,
+        #[serde(default)]
+        remotes: Option<serde_json::Value>,
+    }
+    let path = if state_dir.is_none()
+        && let Some(env_path) = std::env::var_os("SCRIBER_REMOTES_CONFIG")
+        && !env_path.is_empty()
+    {
+        PathBuf::from(env_path)
+    } else {
+        let dir = match state_dir {
+            Some(dir) => dir.to_path_buf(),
+            None => scriber_dir_readonly()?,
+        };
+        dir.join("remotes.json")
+    };
+    let text = std::fs::read_to_string(path).ok()?;
+    let parsed: RemotesHeaderOnly = serde_json::from_str(&text).ok()?;
+    let _ = parsed.remotes;
+    let raw = parsed.local_host?;
+    let norm = scriber::normalize_host_name(&raw).ok()?;
+    (norm != "all").then_some(norm)
+}
+
 /// Resolve the display label for the local host without creating directories or
-/// migrating legacy state. Matches Scriber 0.20's precedence (`SCRIBER_HOST` >
+/// migrating legacy state. Matches Scriber 0.22's precedence (`SCRIBER_HOST` >
 /// `remotes.json` `local_host` > OS short hostname).
 pub(crate) fn local_host_readonly() -> String {
     if let Some(val) = std::env::var_os("SCRIBER_HOST")
         && let Some(s) = val.to_str()
         && let Ok(norm) = scriber::normalize_host_name(s)
+        && norm != "all"
     {
         return norm;
     }
-    if let Some(cfg) = load_remotes_config_readonly(None).ok().flatten()
-        && let Some(host) = cfg.local_host
-    {
+    if let Some(host) = configured_local_host_readonly(None) {
         return host;
     }
     #[cfg(unix)]
@@ -184,7 +216,7 @@ pub(crate) fn inspect_configured_remotes() -> ConfiguredRemotesSummary {
     }
 }
 
-/// Every Burnrate provider backed by local session transcripts in `scriber 0.20`.
+/// Every Burnrate provider backed by local session transcripts in `scriber 0.22`.
 pub(crate) const ALL_LOCAL_INSIGHT_PROVIDERS: &[ProviderKind] = &[
     ProviderKind::ClaudeCode,
     ProviderKind::Codex,
@@ -199,9 +231,9 @@ pub(crate) const ALL_LOCAL_INSIGHT_PROVIDERS: &[ProviderKind] = &[
     ProviderKind::OpenClaw,
 ];
 
-/// Additional Tier-A local harnesses indexed by `scriber 0.20` that do not yet
+/// Additional local harnesses indexed by `scriber 0.22` that do not yet
 /// have a standalone Burnrate account card, surfaced automatically in Local
-/// Insights whenever transcripts exist on disk.
+/// Insights whenever transcripts exist on disk or on synced remote hosts.
 const EXTRA_SCRIBER_HARNESSES: &[(Provider, &str, &str)] = &[
     (Provider::Cursor, "cursor", "Cursor"),
     (Provider::Goose, "goose", "Goose"),
@@ -212,6 +244,9 @@ const EXTRA_SCRIBER_HARNESSES: &[(Provider, &str, &str)] = &[
     (Provider::Vibe, "vibe", "Mistral Vibe"),
     (Provider::Crush, "crush", "Crush"),
     (Provider::OpenHands, "openhands", "OpenHands"),
+    (Provider::Qwen, "qwen", "Qwen Code"),
+    (Provider::Continue, "continue", "Continue"),
+    (Provider::Aider, "aider", "Aider"),
 ];
 
 /// The scriber providers backing a Burnrate provider, or `None` for cloud/API-only
@@ -240,7 +275,7 @@ pub(crate) fn scriber_kinds(provider: ProviderKind) -> Option<Vec<Provider>> {
 }
 
 /// Build the local-usage report across `providers` (deduplicated, order preserved)
-/// plus all additional active harnesses indexed by `scriber 0.20`.
+/// plus all additional active harnesses indexed by `scriber 0.22`.
 /// Runs local sync only (never SSH remotes) in a short-lived worker subprocess.
 pub(crate) async fn collect_local_usage(providers: Vec<ProviderKind>) -> LocalUsageReport {
     sync_local_usage(providers, false).await
@@ -766,8 +801,9 @@ struct Queries {
 
 impl Queries {
     fn open(state_dir: Option<PathBuf>, scope: &[Provider], mode: SyncMode) -> Result<Self> {
-        let lock_busy =
-            mode == SyncMode::EnsureFreshIfUnlocked && index_lock_busy(state_dir.as_deref());
+        let skip_sync = mode == SyncMode::EnsureFreshIfUnlocked
+            && (index_lock_busy(state_dir.as_deref())
+                || index_reparse_pending(state_dir.as_deref(), scope));
         let mut client = Scriber::with_config(ScriberConfig {
             state_dir,
             providers: scope.to_vec(),
@@ -776,7 +812,7 @@ impl Queries {
         match mode {
             SyncMode::ReadOnly => {}
             SyncMode::EnsureFreshIfUnlocked => {
-                if !lock_busy {
+                if !skip_sync {
                     client.ensure_fresh()?;
                 }
             }
@@ -892,6 +928,56 @@ fn index_lock_busy(state_dir: Option<&std::path::Path>) -> bool {
     };
     // Dropping `file` releases the probe lock straight away when it was free.
     matches!(file.try_lock(), Err(std::fs::TryLockError::WouldBlock))
+}
+
+/// Scriber 0.22's `PROVIDER_TELEMETRY_REVISION` (forces a one-time full re-parse
+/// of every already-indexed non-Claude provider). Short-lived card workers (12 s
+/// budget) skip syncing while that re-parse is pending and leave it to the 180 s
+/// full insights worker so large providers don't time out and roll back.
+const SCRIBER_PROVIDER_TELEMETRY_REVISION: i64 = 2;
+
+fn index_reparse_pending(state_dir: Option<&std::path::Path>, scope: &[Provider]) -> bool {
+    if scope.is_empty() {
+        return false;
+    }
+    let dir = match state_dir {
+        Some(dir) => dir.to_path_buf(),
+        None => match scriber_dir_readonly() {
+            Some(dir) => dir,
+            None => return false,
+        },
+    };
+    let db_path = dir.join("index.db");
+    if !std::fs::metadata(&db_path).is_ok_and(|meta| meta.len() > 0) {
+        return false;
+    }
+    let Ok(conn) =
+        rusqlite::Connection::open_with_flags(&db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+    else {
+        return false;
+    };
+    let meta_get = |key: &str| -> Option<String> {
+        conn.query_row("SELECT value FROM meta WHERE key = ?1", [key], |r| r.get(0))
+            .ok()
+    };
+    for &kind in scope {
+        if kind == Provider::Claude {
+            continue;
+        }
+        let id = kind.id();
+        // Only treat already-synced providers as needing a heavy upgrade re-parse;
+        // cold/first-time installs still sync normally.
+        if meta_get(&format!("last_sync:{id}")).is_none() {
+            continue;
+        }
+        let rev = meta_get(&format!("provider_telemetry_revision:{id}"))
+            .and_then(|v| v.parse::<i64>().ok())
+            .unwrap_or(0);
+        if rev < SCRIBER_PROVIDER_TELEMETRY_REVISION {
+            return true;
+        }
+    }
+    false
 }
 
 /// The provider ids to restrict queries to.
@@ -1409,15 +1495,13 @@ fn start_of_month(now: DateTime<Local>) -> String {
     local_midnight(first).to_rfc3339()
 }
 
-fn start_of_month_utc(now: DateTime<Utc>) -> String {
-    let first = now
-        .date_naive()
+fn start_of_month_utc_dt(now: DateTime<Utc>) -> DateTime<Utc> {
+    now.date_naive()
         .with_day(1)
         .expect("day 1 exists")
         .and_hms_opt(0, 0, 0)
         .expect("midnight exists")
-        .and_utc();
-    first.to_rfc3339()
+        .and_utc()
 }
 
 fn local_midnight(date: NaiveDate) -> DateTime<Utc> {
@@ -1447,14 +1531,16 @@ fn premium_requests_blocking(state_dir: Option<PathBuf>) -> Result<u64> {
         &[Provider::Copilot],
         SyncMode::EnsureFreshIfUnlocked,
     )?;
+    let month_start = start_of_month_utc_dt(Utc::now());
+    let month_start_ms = month_start.timestamp_millis();
     let filter = Filter {
         providers: vec![Provider::Copilot],
         // Copilot premium request allowances reset on the 1st of each month at 00:00 UTC.
-        since: Some(start_of_month_utc(Utc::now())),
+        since: Some(month_start.to_rfc3339()),
         ..Filter::default()
     };
     let sessions = queries.sessions(filter, 100_000)?;
-    Ok(sum_premium_requests(&sessions))
+    Ok(sum_premium_requests_since(&sessions, month_start_ms))
 }
 
 pub(crate) fn sum_premium_requests(sessions: &[scriber::index::IndexedSession]) -> u64 {
@@ -1464,6 +1550,26 @@ pub(crate) fn sum_premium_requests(sessions: &[scriber::index::IndexedSession]) 
         .filter_map(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
         .filter_map(|extras| extras.get("premium_requests").and_then(|v| v.as_u64()))
         .sum()
+}
+
+/// Sum Copilot premium requests for sessions started on or after `month_start_ms`
+/// (approximate session-level attribution so a session started on the last day of
+/// the previous month and resumed on the 1st does not shift its entire count into
+/// the new month and trigger false quota alerts).
+fn sum_premium_requests_since(
+    sessions: &[scriber::index::IndexedSession],
+    month_start_ms: i64,
+) -> u64 {
+    let in_month: Vec<scriber::index::IndexedSession> = sessions
+        .iter()
+        .filter(|s| {
+            s.first_timestamp_ms
+                .or(s.last_timestamp_ms)
+                .is_none_or(|ts| ts >= month_start_ms)
+        })
+        .cloned()
+        .collect();
+    sum_premium_requests(&in_month)
 }
 
 #[cfg(test)]
@@ -1628,6 +1734,23 @@ mod tests {
         );
         assert_eq!(scriber_kinds(ProviderKind::Aws), None);
         assert_eq!(scriber_kinds(ProviderKind::OpenRouter), None);
+
+        // Exhaustiveness guard: every harness in `scriber::filter::ProviderKind::ALL`
+        // must be covered by either `ALL_LOCAL_INSIGHT_PROVIDERS` or `EXTRA_SCRIBER_HARNESSES`.
+        let mut covered: Vec<Provider> = ALL_LOCAL_INSIGHT_PROVIDERS
+            .iter()
+            .filter_map(|&p| scriber_kinds(p))
+            .flatten()
+            .collect();
+        covered.extend(EXTRA_SCRIBER_HARNESSES.iter().map(|&(p, _, _)| p));
+        for &kind in Provider::ALL {
+            assert!(
+                covered.contains(&kind),
+                "scriber harness {kind:?} (`{}`) is missing from Burnrate Insights coverage",
+                kind.id()
+            );
+        }
+        assert_eq!(covered.len(), Provider::ALL.len());
     }
 
     #[test]
@@ -1768,7 +1891,7 @@ mod tests {
             assert!(initial.available);
             assert_eq!(initial.hosts.len(), 1);
 
-            // Inject a remote host session directly into the v13 index.
+            // Inject a remote host session directly into the v14 index.
             let db = rusqlite::Connection::open(state.path().join("index.db")).unwrap();
             let now_ms = Utc::now().timestamp_millis();
             db.execute(
@@ -1856,7 +1979,90 @@ mod tests {
                 !detected.contains('.'),
                 "expected short hostname without domain suffix, got `{detected}`"
             );
+
+            // Header-only parsing honors `local_host` even if a remote entry is invalid.
+            std::fs::write(
+                state.path().join("remotes.json"),
+                r#"{"local_host":"My-Mac","remotes":{"bad":{"ssh":"-oProxyCommand=id"}}}"#,
+            )
+            .unwrap();
+            assert_eq!(local_host_readonly(), "my-mac");
         });
+    }
+
+    #[test]
+    fn copilot_premium_requests_exclude_prior_month_sessions_resumed_this_month() {
+        let month_start = start_of_month_utc_dt(Utc::now());
+        let prev_month = month_start - chrono::Duration::hours(2);
+        let this_month = month_start + chrono::Duration::hours(2);
+        let make = |first: DateTime<Utc>, last: DateTime<Utc>, premium: u64| {
+            scriber::index::IndexedSession {
+                rowid: 1,
+                host: String::new(),
+                provider: "copilot".into(),
+                project_name: "/work/demo".into(),
+                session_id: Some("s".into()),
+                file_path: "f".into(),
+                first_timestamp_ms: Some(first.timestamp_millis()),
+                last_timestamp_ms: Some(last.timestamp_millis()),
+                message_count: 1,
+                duration_ms: 1000,
+                model: Some("gpt-5".into()),
+                extras: Some(format!(r#"{{"premium_requests":{premium}}}"#)),
+                present_on_disk: true,
+                archived_at: None,
+                cost_usd: 0.0,
+            }
+        };
+        let sessions = vec![
+            make(prev_month, this_month, 50), // started last month, resumed today -> excluded
+            make(this_month, this_month, 7),  // started this month -> included
+        ];
+        assert_eq!(
+            sum_premium_requests_since(&sessions, month_start.timestamp_millis()),
+            7
+        );
+    }
+
+    #[test]
+    fn card_worker_skips_sync_while_provider_telemetry_reparse_is_pending() {
+        let state = tempdir().unwrap();
+        let db_path = state.path().join("index.db");
+        let _store = scriber::index::IndexStore::open_at(&db_path).unwrap();
+        let db = rusqlite::Connection::open(&db_path).unwrap();
+
+        // Cold provider (no `last_sync:copilot` yet): must NOT skip sync.
+        assert!(!index_reparse_pending(
+            Some(state.path()),
+            &[Provider::Copilot]
+        ));
+
+        // Already-populated provider missing `provider_telemetry_revision:copilot`: skips card sync.
+        db.execute(
+            "INSERT OR REPLACE INTO meta(key, value) VALUES ('last_sync:copilot', '1700000000')",
+            [],
+        )
+        .unwrap();
+        assert!(index_reparse_pending(
+            Some(state.path()),
+            &[Provider::Copilot]
+        ));
+        // Claude is exempt from `PROVIDER_TELEMETRY_REVISION`.
+        assert!(!index_reparse_pending(
+            Some(state.path()),
+            &[Provider::Claude]
+        ));
+
+        // Once stamped at current revision, card workers sync normally again.
+        db.execute(
+            "INSERT OR REPLACE INTO meta(key, value) VALUES ('provider_telemetry_revision:copilot', ?1)",
+            [SCRIBER_PROVIDER_TELEMETRY_REVISION.to_string()],
+        )
+        .unwrap();
+        assert!(!index_reparse_pending(
+            Some(state.path()),
+            &[Provider::Copilot]
+        ));
     }
 
     #[cfg(unix)]

@@ -38,7 +38,7 @@ burnrate alerts --json                        # Active Warning, Critical, Stale,
 burnrate alerts test --json                   # Deliver a test desktop notification
 burnrate accounts list --json                 # Configured accounts (secrets are never returned)
 burnrate accounts get <id-or-label> --json
-burnrate insights --json                      # Cross-harness scriber local usage (21 harnesses)
+burnrate insights --json                      # Cross-harness scriber local usage (24 harnesses)
 burnrate aws-budget --json                    # Monthly Cost Explorer request count & cap
 burnrate aws-profiles --json                  # Discover local AWS CLI profiles
 burnrate settings get --json

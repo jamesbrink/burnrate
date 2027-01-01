@@ -2,7 +2,7 @@
 //! Group on exact indexed identities and sanitize only after forming all links.
 use super::{
     breakdown::{model_name, project_name},
-    history::{Usage, has_host_column},
+    history::{Usage, has_host_column, has_v14_rollups},
 };
 use chrono::{Local, NaiveDate};
 use rusqlite::{Connection, OpenFlags, params_from_iter};
@@ -43,14 +43,37 @@ pub fn load(f: &ResolvedFilter) -> anyhow::Result<Catalog> {
     aggregate(&db, f, Local::now().date_naive(), &local_host)
 }
 
-// Keep Codex copy ranking ahead of the date and host filters, as in Scriber
-// 0.20's query_model_usage. A losing copy or tokenless session can count
-// towards project activity but contributes no usage or model. DENSE_RANK gives
-// us ordered, query-local identities without passing transcript paths or
-// session IDs to Rust. No message, prompt, or attachment data is needed.
+// Schema v14 fast path: `sessions.is_usage_primary` and `logical_session_key`
+// are precomputed and kept ACID-consistent by Scriber 0.21+ triggers, avoiding
+// both the correlated `token_usage` subquery and `ROW_NUMBER()` ranking scan.
+const QUERY_V14_WITH_HOST: &str = r#"
+WITH selected AS (
+    SELECT DENSE_RANK() OVER (ORDER BY s.provider, s.project_name, s.logical_session_key) logical,
+           s.id, s.host, s.provider, s.project_name, s.worktree_name, s.is_usage_primary,
+           CASE WHEN COALESCE(s.last_timestamp, s.first_timestamp) >= 0
+                 AND date(COALESCE(s.last_timestamp, s.first_timestamp)/1000,'unixepoch','localtime') <= ?
+                THEN date(COALESCE(s.last_timestamp, s.first_timestamp)/1000,'unixepoch','localtime') END day
+    FROM sessions s WHERE 1=1 {predicates}
+)
+SELECT s.logical, s.provider, s.project_name, s.worktree_name, s.day,
+       CASE WHEN t.session_id IS NOT NULL THEN COALESCE(t.model,'') END AS model_id,
+       COALESCE(SUM(t.cost_usd),0), COALESCE(SUM(t.input_tokens),0), COALESCE(SUM(t.output_tokens),0),
+       COALESCE(SUM(t.cache_read_tokens),0), COALESCE(SUM(t.cache_creation_tokens),0),
+       SUM(t.cache_write_reported), SUM(t.cache_write_unreported),
+       COUNT(t.session_id) - COUNT(t.cache_write_reported),
+       s.host
+FROM selected s LEFT JOIN token_usage t ON s.is_usage_primary = 1 AND t.session_id = s.id
+GROUP BY s.logical, s.host, s.provider, s.project_name, s.worktree_name, s.day, model_id
+ORDER BY s.logical
+"#;
+
+// Legacy v13/pre-v13 fallbacks: keep Codex copy ranking ahead of date and host
+// filters, as in Scriber's query_model_usage. A losing copy or tokenless
+// session can count towards project activity but contributes no usage or model.
 const QUERY_WITH_HOST: &str = r#"
 WITH ranked AS (
-    SELECT s.id, s.host, s.provider, s.project_name, s.worktree_name, s.first_timestamp,
+    SELECT s.id, s.host, s.provider, s.project_name, s.worktree_name,
+           s.first_timestamp, s.last_timestamp,
            s.present_on_disk, s.archived_at, s.superseded_by,
            COALESCE(CASE WHEN s.provider <> 'codex' THEN s.parent_session_id END,
                     s.session_id, s.file_path) logical_id,
@@ -64,8 +87,9 @@ WITH ranked AS (
 ), selected AS (
     SELECT DENSE_RANK() OVER (ORDER BY provider, project_name, logical_id) logical,
            s.id, s.host, s.provider, s.project_name, s.worktree_name, s.usage_rank,
-           CASE WHEN first_timestamp >= 0 AND date(first_timestamp/1000,'unixepoch','localtime') <= ?
-                THEN date(first_timestamp/1000,'unixepoch','localtime') END day
+           CASE WHEN COALESCE(last_timestamp, first_timestamp) >= 0
+                 AND date(COALESCE(last_timestamp, first_timestamp)/1000,'unixepoch','localtime') <= ?
+                THEN date(COALESCE(last_timestamp, first_timestamp)/1000,'unixepoch','localtime') END day
     FROM ranked s WHERE 1=1 {predicates}
 )
 SELECT s.logical, s.provider, s.project_name, s.worktree_name, s.day,
@@ -82,7 +106,8 @@ ORDER BY s.logical
 
 const QUERY_NO_HOST: &str = r#"
 WITH ranked AS (
-    SELECT s.id, '' AS host, s.provider, s.project_name, s.worktree_name, s.first_timestamp,
+    SELECT s.id, '' AS host, s.provider, s.project_name, s.worktree_name,
+           s.first_timestamp, s.last_timestamp,
            s.present_on_disk, s.archived_at, s.superseded_by,
            COALESCE(CASE WHEN s.provider <> 'codex' THEN s.parent_session_id END,
                     s.session_id, s.file_path) logical_id,
@@ -96,8 +121,9 @@ WITH ranked AS (
 ), selected AS (
     SELECT DENSE_RANK() OVER (ORDER BY provider, project_name, logical_id) logical,
            s.id, s.host, s.provider, s.project_name, s.worktree_name, s.usage_rank,
-           CASE WHEN first_timestamp >= 0 AND date(first_timestamp/1000,'unixepoch','localtime') <= ?
-                THEN date(first_timestamp/1000,'unixepoch','localtime') END day
+           CASE WHEN COALESCE(last_timestamp, first_timestamp) >= 0
+                 AND date(COALESCE(last_timestamp, first_timestamp)/1000,'unixepoch','localtime') <= ?
+                THEN date(COALESCE(last_timestamp, first_timestamp)/1000,'unixepoch','localtime') END day
     FROM ranked s WHERE 1=1 {predicates}
 )
 SELECT s.logical, s.provider, s.project_name, s.worktree_name, s.day,
@@ -244,7 +270,8 @@ fn aggregate(
     today: NaiveDate,
     local_host: &str,
 ) -> anyhow::Result<Catalog> {
-    let has_host = has_host_column(db);
+    let has_v14 = has_v14_rollups(db);
+    let has_host = has_v14 || has_host_column(db);
     // Provider is a partition key, so it can safely narrow the ranking scan.
     // Date, host, model, and retention filters must apply after ranking.
     let mut selection = f.clone();
@@ -254,23 +281,32 @@ fn aggregate(
         }
         selection.hosts.clear();
     }
-    let (scope, mut binds) = ResolvedFilter {
-        providers: std::mem::take(&mut selection.providers),
-        ..Default::default()
-    }
-    .sql_predicates_for_local_host("s", local_host);
-    let (pred, params) = selection.sql_predicates_for_local_host("s", local_host);
-    let template = if has_host {
-        QUERY_WITH_HOST
+    let (sql, binds) = if has_v14 {
+        let (pred, params) = selection.sql_predicates_for_local_host("s", local_host);
+        let mut binds = Vec::with_capacity(1 + params.len());
+        binds.push(today.to_string().into());
+        binds.extend(params);
+        (QUERY_V14_WITH_HOST.replace("{predicates}", &pred), binds)
     } else {
-        QUERY_NO_HOST
+        let (scope, mut binds) = ResolvedFilter {
+            providers: std::mem::take(&mut selection.providers),
+            ..Default::default()
+        }
+        .sql_predicates_for_local_host("s", local_host);
+        let (pred, params) = selection.sql_predicates_for_local_host("s", local_host);
+        let template = if has_host {
+            QUERY_WITH_HOST
+        } else {
+            QUERY_NO_HOST
+        };
+        let sql = template
+            .replace("{scope}", &scope)
+            .replace("{predicates}", &pred);
+        binds.push(today.to_string().into());
+        binds.extend(params);
+        (sql, binds)
     };
-    let sql = template
-        .replace("{scope}", &scope)
-        .replace("{predicates}", &pred);
     let mut stmt = db.prepare(&sql)?;
-    binds.push(today.to_string().into());
-    binds.extend(params);
     let mut rows = stmt.query(params_from_iter(binds))?;
     let mut projects = BTreeMap::<String, Group>::new();
     let mut models = BTreeMap::<String, Group>::new();
@@ -359,7 +395,7 @@ mod tests {
     {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("fixture.db");
-        let store = IndexStore::open_at(&path)?;
+        let mut store = IndexStore::open_at(&path)?;
         let db = Connection::open(&path)?;
         let today = NaiveDate::from_ymd_opt(2026, 12, 17).unwrap();
         let noon = today
@@ -441,6 +477,8 @@ mod tests {
             (6,'test-model',12,20,2,3,4),
             (7,NULL,1,1,1,1,1);
             UPDATE token_usage SET cache_write_reported=2,cache_write_unreported=1 WHERE session_id IN (1,4,5);")?;
+        store.repair_rollups()?;
+        assert!(has_v14_rollups(&db));
         let f = ResolvedFilter::default();
         let local_host = store.local_host().to_string();
         let catalog = aggregate(&db, &f, today, &local_host)?;
@@ -531,6 +569,79 @@ mod tests {
                 assert_eq!(reference.session_count, project.total.sessions);
             }
         }
+
+        // Verify legacy v13 (`QUERY_WITH_HOST`) and pre-v13 (`QUERY_NO_HOST`) fallback paths
+        // as well as a multi-day session crossing the window edge (`first_timestamp` before
+        // `since_ms`, `last_timestamp` inside the window).
+        let ten_days_ago = noon - 10 * 86_400_000;
+        db.execute(
+            "INSERT INTO sessions(id,provider,project_name,session_id,worktree_name,
+                 first_timestamp,last_timestamp,file_path,file_size,file_mtime,indexed_at)
+             VALUES (9,'aider','/a/demo','cross-window','',?,?, 'fake-9',0,0,0)",
+            rusqlite::params![ten_days_ago, noon],
+        )?;
+        db.execute(
+            "INSERT INTO token_usage(session_id,model,cost_usd,input_tokens,output_tokens,
+                cache_read_tokens,cache_creation_tokens,cache_write_reported,cache_write_unreported)
+             VALUES (9,'cross-model',11,50,10,0,0,1,0)",
+            [],
+        )?;
+        store.repair_rollups()?;
+
+        let today_filter = ResolvedFilter {
+            since_ms: Some(noon),
+            until_ms: Some(noon),
+            ..Default::default()
+        };
+        let v14_today = aggregate(&db, &today_filter, today, &local_host)?;
+        let expected_today = store.query_cost_summary(None, &today_filter)?;
+        let v14_sum: f64 = v14_today.projects.iter().map(|p| p.total.cost_usd).sum();
+        assert!((v14_sum - expected_today.cost_usd).abs() < 1e-9);
+        // The cross-window session must land on `today` in the item's daily graph (not 10 days ago).
+        let cross_model = v14_today
+            .models
+            .iter()
+            .find(|m| m.name == "cross-model")
+            .expect("cross-window session included in today filter");
+        assert!(cross_model.daily.contains_key(&today));
+        assert_eq!(cross_model.daily.len(), 1);
+
+        // Exercise `QUERY_WITH_HOST` (schema_version = 13).
+        db.execute(
+            "UPDATE meta SET value = '13' WHERE key = 'schema_version'",
+            [],
+        )?;
+        assert!(!has_v14_rollups(&db));
+        let v13_today = aggregate(&db, &today_filter, today, &local_host)?;
+        let v13_sum: f64 = v13_today.projects.iter().map(|p| p.total.cost_usd).sum();
+        assert!((v13_sum - v14_sum).abs() < 1e-9);
+        assert_eq!(v13_today.models.len(), v14_today.models.len());
+
+        // Exercise `QUERY_NO_HOST` (pre-v13 schema without `host` column).
+        let no_host_db = Connection::open_in_memory()?;
+        no_host_db.execute_batch(
+            "CREATE TABLE sessions(id INTEGER,provider TEXT,project_name TEXT,session_id TEXT,
+                parent_session_id TEXT,source_key TEXT,worktree_name TEXT,first_timestamp INTEGER,
+                last_timestamp INTEGER,file_path TEXT,present_on_disk INTEGER DEFAULT 1,
+                archived_at INTEGER,superseded_by INTEGER);
+             CREATE TABLE token_usage(session_id INTEGER,model TEXT,cost_usd REAL,
+                input_tokens INTEGER,output_tokens INTEGER,cache_read_tokens INTEGER,
+                cache_creation_tokens INTEGER,cache_write_reported INTEGER,
+                cache_write_unreported INTEGER);",
+        )?;
+        no_host_db.execute(
+            "INSERT INTO sessions VALUES (1,'aider','/a/demo','s1',NULL,NULL,'',?,?, 'f1',1,NULL,NULL)",
+            rusqlite::params![ten_days_ago, noon],
+        )?;
+        no_host_db.execute(
+            "INSERT INTO token_usage VALUES (1,'cross-model',11,50,10,0,0,1,0)",
+            [],
+        )?;
+        assert!(!has_host_column(&no_host_db));
+        let no_host_cat = aggregate(&no_host_db, &today_filter, today, &local_host)?;
+        assert_eq!(no_host_cat.projects.len(), 1);
+        assert!((no_host_cat.projects[0].total.cost_usd - 11.0).abs() < 1e-9);
+        assert!(no_host_cat.projects[0].daily.contains_key(&today));
         Ok(())
     }
 }

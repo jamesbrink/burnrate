@@ -15,11 +15,15 @@ impl Provider {
                 "Cursor" => rgb(132, 195, 255),
                 "Goose" => palette().gold,
                 "Zed" => rgb(105, 220, 245),
-                "Kilo" => rgb(222, 203, 101),
-                "Droid" => rgb(239, 136, 99),
+                "Kilo" | "Kilo Code" => rgb(222, 203, 101),
+                "Droid" | "Factory Droid" => rgb(239, 136, 99),
                 "Kiro" => rgb(192, 147, 249),
-                "Vibe" => rgb(249, 167, 210),
+                "Vibe" | "Mistral Vibe" => rgb(249, 167, 210),
                 "Crush" => rgb(236, 135, 150),
+                "OpenHands" => rgb(94, 234, 212),
+                "Qwen Code" => rgb(217, 119, 242),
+                "Continue" => rgb(251, 181, 116),
+                "Aider" => rgb(134, 239, 172),
                 _ => palette().soft,
             },
         }
@@ -210,7 +214,7 @@ impl Workspace {
                 series.undated.sessions
             )
         } else {
-            "Local sessions by start date. API pricing estimates exclude subscription fees and may differ from billed amounts.".into()
+            "Local sessions by latest activity date. API pricing estimates exclude subscription fees and may differ from billed amounts.".into()
         };
         ui.interact(head, ui.make_persistent_id("basis"), Sense::hover())
             .on_hover_text(hint);

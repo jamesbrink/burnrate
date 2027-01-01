@@ -55,6 +55,9 @@ const extraScriber = [
   "Mistral Vibe",
   "Crush",
   "OpenHands",
+  "Qwen Code",
+  "Continue",
+  "Aider",
 ];
 
 function setCat(cat: Category) {
