@@ -659,7 +659,8 @@ pub(crate) fn quota_bucket_row(
             ui.add(
                 egui::Label::new(RichText::new(window).size(10.5).color(palette.fg_faint))
                     .truncate(),
-            );
+            )
+            .on_hover_text(window);
         }
     });
 }

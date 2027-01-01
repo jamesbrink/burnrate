@@ -1501,14 +1501,25 @@ fn print_account_detail(item: &AccountStatusItem) {
     if let Some(snap) = &item.snapshot {
         println!("Status:   {}", snap.status.long_label());
         for b in &snap.usage_buckets {
+            let detail = b
+                .window
+                .as_deref()
+                .filter(|w| {
+                    b.id.starts_with("aws-")
+                        && !w.trim().is_empty()
+                        && !w.eq_ignore_ascii_case("month-to-date")
+                })
+                .map(|w| format!(" [{w}]"))
+                .unwrap_or_default();
             println!(
-                "  - {}: used={:.2}, limit={:?}, remaining={:?} {} ({})",
+                "  - {}: used={:.2}, limit={:?}, remaining={:?} {} ({}){}",
                 b.label,
                 b.used,
                 b.limit,
                 b.remaining,
                 b.unit,
-                b.status.long_label()
+                b.status.long_label(),
+                detail
             );
         }
         if let Some(msg) = &snap.message {

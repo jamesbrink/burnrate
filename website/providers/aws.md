@@ -17,9 +17,18 @@ configured.
 
 ## What it shows
 
-The primary bucket is current month-to-date `UnblendedCost` in USD from
-Cost Explorer `GetCostAndUsage`. Configure an optional **monthly budget**
-to turn raw spend into Burnrate-style remaining/warning/exhausted status.
+The primary bucket is current month-to-date `UnblendedCost` from Cost Explorer
+`GetCostAndUsage`. Configure an optional **monthly budget** to add an AWS
+month-end forecast (`GetCostForecast`) and remaining/warning/exhausted status.
+
+Burnrate groups its account-wide query by `[SERVICE, USAGE_TYPE]` and
+automatically surfaces the **top AWS services driving spend** along with their
+primary usage drivers (such as **Internet egress**, **Inter-AZ transfer**,
+**Inter-region transfer**, **NAT Gateway**, **Storage**, **Compute**,
+**Database**, **Inference / Tokens**, and **API Requests**). On UTC days 1–3
+before current-month billing posts (or while MTD is still a small fraction of
+prior spend), Burnrate includes the previous UTC month in the same single
+request so you can immediately see what is driving the month-end forecast.
 
 **Category buckets** are user-editable Cost Explorer filters. Presets
 include:
@@ -30,10 +39,12 @@ include:
 
 plus custom dimension / tag / cost-category filters with optional group-by.
 
-Burnrate groups its account-wide query by service and derives `SERVICE`
-categories from that response. Each enabled tag or cost-category filter needs
-an additional `GetCostAndUsage` query. Pagination adds another billable API
-request per page, and Burnrate reports the actual request count in the AWS
+Simple `SERVICE` categories are derived locally from the account-wide response
+with zero extra API calls (redundant `$0.00` default service buckets are hidden
+whenever live service breakdown rows are shown). Each enabled tag or
+cost-category filter needs an additional `GetCostAndUsage` query. Pagination
+adds another billable API request per page (enforced against the monthly cap
+before every page), and Burnrate reports the actual request count in the AWS
 snapshot message.
 
 ## Required permissions

@@ -300,7 +300,7 @@ function drawerBody(a){
   if(notice)h+=`<div class="msg ${tone(s.status)}">${esc(notice)}</div>`;
   for(const b of bs){
     const t=tone(b.status);
-    const sub=b.resetAt?`Resets ${new Date(b.resetAt).toLocaleString([], {month:"short",day:"numeric",hour:"numeric",minute:"2-digit"})} (${rel(b.resetAt)})`:(b.window&&b.window.toLowerCase()!=="month-to-date"?b.window:"No scheduled reset");
+    const sub=b.resetAt?`Resets ${new Date(b.resetAt).toLocaleString([], {month:"short",day:"numeric",hour:"numeric",minute:"2-digit"})} (${rel(b.resetAt)})`:(b.id&&b.id.startsWith("aws-")&&b.window&&b.window.toLowerCase()!=="month-to-date"?b.window:"No scheduled reset");
     h+=`<div class="bk"><div class="t"><span>${esc(b.label)}</span><span class="${t}">${esc(reading(b))}</span></div>
       <div class="s">${esc(sub)}</div>${meter(b,t)}</div>`;
   }
