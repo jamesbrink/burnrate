@@ -36,7 +36,7 @@ pub(crate) fn run(args: &[String]) -> i32 {
                 "  snapshot       load, then fetch scheduled snapshots (respects AWS cache & cap)"
             );
             eprintln!(
-                "  insights       collect scriber 0.22 local & multi-host usage across 24 harnesses"
+                "  insights       collect scriber 0.23 local & multi-host usage across 24 harnesses"
             );
             eprintln!("  aws-budget     report this month's Cost Explorer API call count and cap");
             #[cfg(feature = "updater")]

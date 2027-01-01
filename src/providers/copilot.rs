@@ -63,7 +63,11 @@ fn detect_in(base: &Path) -> Option<AccountConfig> {
     ))
 }
 
-pub(crate) async fn fetch(http: &Client, account: &AccountConfig) -> Result<UsageSnapshot> {
+pub(crate) async fn fetch(
+    http: &Client,
+    account: &AccountConfig,
+    allow_reparse: bool,
+) -> Result<UsageSnapshot> {
     let now = Utc::now();
 
     if let Some(token) = super::token_from_config(account)? {
@@ -80,7 +84,7 @@ pub(crate) async fn fetch(http: &Client, account: &AccountConfig) -> Result<Usag
                 // User-facing policy: a dead token or flaky network degrades
                 // to the still-useful local estimate with a note, instead of
                 // a red error card or a false quota alarm.
-                let used = insights::copilot_premium_requests_mtd().await? as f64;
+                let used = insights::copilot_premium_requests_mtd(allow_reparse).await? as f64;
                 return Ok(snapshot_from_premium_requests(
                     account,
                     used,
@@ -93,7 +97,7 @@ pub(crate) async fn fetch(http: &Client, account: &AccountConfig) -> Result<Usag
         }
     }
 
-    let used = insights::copilot_premium_requests_mtd().await? as f64;
+    let used = insights::copilot_premium_requests_mtd(allow_reparse).await? as f64;
     Ok(snapshot_from_premium_requests(
         account,
         used,
@@ -493,7 +497,7 @@ mod tests {
         account.endpoint_override = Some(server.uri());
         account.plaintext_secret = Some("ghp_test".to_string());
 
-        let snapshot = fetch(&Client::new(), &account).await.unwrap();
+        let snapshot = fetch(&Client::new(), &account, false).await.unwrap();
 
         assert_eq!(snapshot.status, SnapshotStatus::Healthy);
         let quota = snapshot.quota.as_ref().unwrap();
@@ -543,7 +547,7 @@ mod tests {
                     account.endpoint_override = Some(server.uri());
                     account.plaintext_secret = Some("ghp_revoked".to_string());
 
-                    fetch(&Client::new(), &account).await.unwrap()
+                    fetch(&Client::new(), &account, false).await.unwrap()
                 })
             },
         );

@@ -882,7 +882,7 @@ impl AppState {
         }
     }
 
-    /// Sync local harnesses (`scriber 0.22`) and return an updated `LocalUsageReport`.
+    /// Sync local harnesses (`scriber 0.23`) and return an updated `LocalUsageReport`.
     /// Never triggers remote SSH sync; never holds locks across the worker run.
     pub(crate) async fn sync_local_usage(&self, force_sync: bool) -> LocalUsageReport {
         if !self.settings().local_insights {
