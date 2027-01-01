@@ -320,6 +320,13 @@ pub(crate) fn concise_error_message(raw: &str) -> String {
     {
         return "Rate limited — retry shortly.".to_string();
     }
+    if crate::insights::is_newer_scriber_schema(trimmed) {
+        return crate::insights::friendly_index_error(trimmed)
+            .unwrap_or_else(|| trimmed.to_string());
+    }
+    if lower.contains("local insights worker timed out") {
+        return "Local index sync timed out — try again shortly.".to_string();
+    }
     if lower.contains("timed out") || lower.contains("timeout") {
         return "Request timed out — check network or provider CLI.".to_string();
     }
@@ -359,6 +366,9 @@ pub(crate) fn concise_error_message(raw: &str) -> String {
 
 /// Ultra-terse error label for single-line menu-bar HUD rows.
 pub(crate) fn hud_error_badge(raw: &str) -> String {
+    if crate::insights::is_newer_scriber_schema(raw) {
+        return "Update Burnrate".to_string();
+    }
     let lower = raw.trim().to_ascii_lowercase();
     if lower.contains("invalid_grant")
         || lower.contains("refresh token expired")

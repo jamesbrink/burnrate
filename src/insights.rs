@@ -807,7 +807,8 @@ fn sync_remotes_blocking(
     let mut client = Scriber::with_config(ScriberConfig {
         state_dir,
         ..ScriberConfig::default()
-    })?;
+    })
+    .map_err(map_index_open_error)?;
     let raw_outcomes =
         scriber::remote::sync_remote_targets_best_effort(client.index_mut(), &targets);
     let outcomes = raw_outcomes
@@ -843,6 +844,12 @@ struct Queries {
 }
 
 const NEWER_SCHEMA_ERROR_PREFIX: &str = "Update Burnrate to read the newer Scriber index";
+
+/// True when `msg` represents a Scriber index whose schema version is newer
+/// than this Burnrate build (either already rewritten or raw from Scriber).
+pub(crate) fn is_newer_scriber_schema(msg: &str) -> bool {
+    msg.trim_start().starts_with(NEWER_SCHEMA_ERROR_PREFIX) || friendly_index_error(msg).is_some()
+}
 
 /// Rewrite Scriber's CLI-oriented schema-version error (`index database schema
 /// v<N> is newer than this scriber binary (v<M>); upgrade scriber ...`) into

@@ -45,7 +45,12 @@ impl Entry {
             return format!("{text}, disabled");
         }
         if let Some(s) = self.status() {
-            text.push_str(&format!(", {}", s.long_label()));
+            let status_label = if s == Error {
+                self.error_subtitle()
+            } else {
+                s.long_label()
+            };
+            text.push_str(&format!(", {status_label}"));
         }
         if let Some(b) = self.primary() {
             text.push_str(&format!(", {} {}", b.label, reading(b)));
@@ -104,10 +109,19 @@ impl Entry {
             return Some("Partial costs. AWS reached its request cap.");
         }
         match s.status {
-            Error if s.message.as_deref().is_some_and(is_newer_scriber_schema) => {
+            Error
+                if s.message
+                    .as_deref()
+                    .is_some_and(crate::insights::is_newer_scriber_schema) =>
+            {
                 Some("Update Burnrate — Scriber index schema is newer than this build.")
             }
-            Error if self.category() == 3 => Some("Local index error. Open details in Burnrate."),
+            Error
+                if self.category() == 3
+                    || s.message.as_deref().is_some_and(is_local_index_error) =>
+            {
+                Some("Local index error. Open details in Burnrate.")
+            }
             Error => Some("Fetch failed. Check the connection in Burnrate."),
             Stale => Some("This cached reading may be out of date."),
             NotConfigured => Some("Complete setup in Burnrate."),
@@ -120,10 +134,13 @@ impl Entry {
             return "No snapshot";
         };
         if s.status == Error {
-            if s.message.as_deref().is_some_and(is_newer_scriber_schema) {
+            if s.message
+                .as_deref()
+                .is_some_and(crate::insights::is_newer_scriber_schema)
+            {
                 return "Update Burnrate · newer index";
             }
-            if self.category() == 3 {
+            if self.category() == 3 || s.message.as_deref().is_some_and(is_local_index_error) {
                 return "Local index error";
             }
         }
@@ -139,9 +156,11 @@ impl Entry {
     }
 }
 
-fn is_newer_scriber_schema(msg: &str) -> bool {
+fn is_local_index_error(msg: &str) -> bool {
     let lower = msg.to_ascii_lowercase();
-    lower.contains("newer scriber index") || (lower.contains("schema v") && lower.contains("newer"))
+    lower.contains("local insights worker")
+        || lower.contains("local index")
+        || lower.contains("premium request scan task failed")
 }
 
 pub(super) fn tint(s: Option<SnapshotStatus>) -> Color32 {
@@ -212,6 +231,12 @@ pub(super) fn meter(p: &Painter, x: f32, y: f32, width: f32, b: &Bucket) {
     }
 }
 pub(super) fn reason(e: &Entry) -> String {
+    if e.status() == Some(Error) {
+        let sub = e.error_subtitle();
+        if sub != "Error" {
+            return sub.into();
+        }
+    }
     if let Some(note) = e.notice() {
         return note.into();
     }
@@ -1009,6 +1034,12 @@ mod tests {
             Some("Update Burnrate — Scriber index schema is newer than this build.")
         );
         assert_eq!(newer.error_subtitle(), "Update Burnrate · newer index");
+        assert_eq!(reason(&newer), "Update Burnrate · newer index");
+        assert!(
+            newer
+                .accessible_name()
+                .contains("Update Burnrate · newer index")
+        );
 
         let local_err = make(models::ProviderKind::Pi, "database is locked");
         assert_eq!(
@@ -1016,6 +1047,17 @@ mod tests {
             Some("Local index error. Open details in Burnrate.")
         );
         assert_eq!(local_err.error_subtitle(), "Local index error");
+        assert_eq!(reason(&local_err), "Local index error");
+
+        let copilot_local = make(
+            models::ProviderKind::Copilot,
+            "local insights worker timed out",
+        );
+        assert_eq!(
+            copilot_local.notice(),
+            Some("Local index error. Open details in Burnrate.")
+        );
+        assert_eq!(copilot_local.error_subtitle(), "Local index error");
 
         let cloud_err = make(models::ProviderKind::OpenRouter, "HTTP 500");
         assert_eq!(

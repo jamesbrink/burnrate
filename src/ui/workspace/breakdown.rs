@@ -47,7 +47,20 @@ impl Details {
             return false;
         };
         match rx.try_recv() {
-            Ok(result) if self.key == Some(requested) => self.content = result.ok(),
+            Ok(result) if self.key == Some(requested) => {
+                self.content = Some(match result {
+                    Ok(content) => content,
+                    Err(err) => {
+                        let rendered = format!("{err:#}");
+                        let message = if crate::insights::is_newer_scriber_schema(&rendered) {
+                            rendered
+                        } else {
+                            "Breakdown unavailable".to_string()
+                        };
+                        Content::Error(message)
+                    }
+                });
+            }
             Err(std::sync::mpsc::TryRecvError::Empty) => return true,
             _ => self.content = None,
         }
@@ -61,6 +74,7 @@ enum Content {
     Rows(Vec<Row>),
     Sessions(Vec<Session>),
     Activity(Box<[(&'static str, String); 8]>),
+    Error(String),
 }
 
 fn filter(
@@ -307,6 +321,10 @@ pub(super) fn show(
         Some(Content::Activity(values)) => return activity(p, list, values),
         Some(Content::Sessions(rows)) => {
             return sessions(ui, list, rows, multi_host, &mut details.expanded);
+        }
+        Some(Content::Error(msg)) => {
+            centered(p, list.center(), msg, 14., palette().soft);
+            return;
         }
         None => {
             centered(
@@ -770,5 +788,36 @@ mod tests {
                 "expected breakdown query to preserve override cost 2.0/computed, got {cost}/{source}"
             );
         });
+    }
+
+    #[test]
+    fn waiting_preserves_newer_schema_error_and_redacts_generic_failures() {
+        let key = (Period::Week, None, None, 2);
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut details = Details {
+            key: Some(key.clone()),
+            pending: Some(rx),
+            ..Default::default()
+        };
+        let msg = "Update Burnrate to read the newer Scriber index (schema v16; this build supports up to v15).";
+        tx.send(Err(anyhow::anyhow!(msg))).unwrap();
+        assert!(!details.waiting(key.clone()));
+        assert!(matches!(&details.content, Some(Content::Error(text)) if text == msg));
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut details = Details {
+            key: Some(key.clone()),
+            pending: Some(rx),
+            ..Default::default()
+        };
+        tx.send(Err(anyhow::anyhow!(
+            "SQLite error at /Users/secret/index.db"
+        )))
+        .unwrap();
+        assert!(!details.waiting(key));
+        assert!(
+            matches!(&details.content, Some(Content::Error(text)) if text == "Breakdown unavailable")
+        );
     }
 }
