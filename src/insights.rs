@@ -44,7 +44,9 @@ pub(crate) const WORKER_COMMAND: &str = "__internal-insights-worker";
 const IN_PROCESS_ENV: &str = "BURNRATE_INSIGHTS_IN_PROCESS";
 /// A first sync of a very large local history can legitimately take a while.
 const FULL_INSIGHTS_WORKER_TIMEOUT: Duration = Duration::from_secs(180);
-/// Read-only index report queries (web/IPC/MCP/host filters) never sync or lock.
+/// Read-only index report queries (web/IPC/MCP/host filters) never sync
+/// transcripts; an open-time schema or pricing migration may still briefly
+/// lock once after a Scriber upgrade.
 const READ_REPORT_WORKER_TIMEOUT: Duration = Duration::from_secs(15);
 /// Per-card refreshes only read the already-built index, so they must stay short:
 /// the mobile web view and IPC callers wait on them.
@@ -2201,8 +2203,8 @@ mod tests {
             msg_dir.join("m1.json"),
             format!(
                 concat!(
-                    r#"{{"id":"m1","role":"assistant","providerID":"anthropic","#,
-                    r#""modelID":"claude-sonnet-4-5","cost":0,"#,
+                    r#"{{"id":"m1","role":"assistant","providerID":"zai","#,
+                    r#""modelID":"glm-5","cost":0,"#,
                     r#""tokens":{{"input":100000,"output":50000}},"#,
                     r#""time":{{"created":{ms}}}}}"#,
                 ),
@@ -2237,9 +2239,11 @@ mod tests {
                 std::env::set_var("XDG_DATA_HOME", xdg.path());
             }
 
-            // Contract test: a real Scriber 0.24 sync of OpenCode must derive
-            // non-zero API-rate cost for `cost: 0` sessions and stamp every
-            // revision key expected by `index_reparse_pending`.
+            // Contract test: a real Scriber 0.24 sync of a newly-priced 0.24
+            // OpenCode cloud namespace (`zai/glm-5`, `cost: 0`) must derive
+            // non-zero API-rate cost and stamp exact revision values matching
+            // Burnrate's constants (catching future Scriber bumps in either
+            // direction).
             let initial = collect_single_provider_at(
                 Some(state.path().to_path_buf()),
                 ProviderKind::OpenCode,
@@ -2249,16 +2253,42 @@ mod tests {
             .expect("initial opencode usage");
             assert!(
                 initial.month_cost_usd > 0.0,
-                "expected Scriber 0.24 to derive non-zero API-rate cost for cost:0 OpenCode session"
+                "expected Scriber 0.24 to derive non-zero API-rate cost for cost:0 zai/glm-5 session"
             );
             assert!(
                 !index_reparse_pending(Some(state.path()), &[Provider::OpenCode]),
                 "real Scriber sync must satisfy index_reparse_pending without drift"
             );
+            let db = rusqlite::Connection::open(state.path().join("index.db")).unwrap();
+            let stamped_telemetry: i64 = db
+                .query_row(
+                    "SELECT value FROM meta WHERE key = 'provider_telemetry_revision:opencode'",
+                    [],
+                    |r| r.get::<_, String>(0),
+                )
+                .unwrap()
+                .parse()
+                .unwrap();
+            let stamped_cost: i64 = db
+                .query_row(
+                    "SELECT value FROM meta WHERE key = 'provider_cost_revision:opencode'",
+                    [],
+                    |r| r.get::<_, String>(0),
+                )
+                .unwrap()
+                .parse()
+                .unwrap();
+            assert_eq!(
+                stamped_telemetry, SCRIBER_PROVIDER_TELEMETRY_REVISION,
+                "SCRIBER_PROVIDER_TELEMETRY_REVISION drifted from Scriber"
+            );
+            assert_eq!(
+                stamped_cost, SCRIBER_PROVIDER_COST_REVISION,
+                "SCRIBER_PROVIDER_COST_REVISION drifted from Scriber"
+            );
 
             // Simulate an existing 0.23 index where telemetry is stamped, cost
             // revision is still at 2 (< 3), last_sync is stale, and a second session arrived.
-            let db = rusqlite::Connection::open(state.path().join("index.db")).unwrap();
             db.execute(
                 "INSERT OR REPLACE INTO meta(key, value) VALUES ('provider_cost_revision:opencode', '2')",
                 [],

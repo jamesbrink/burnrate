@@ -1392,7 +1392,7 @@ fn account_detail_view_has_no_overlaps_or_overflow() {
             "[{tag}] expected full error diagnostics & scriber insights on detail page, got:\n{txt}"
         );
 
-        // Healthy multi-bucket Antigravity account (now backed by scriber 0.19 local insights!)
+        // Healthy multi-bucket Antigravity account (backed by scriber 0.24 local insights)
         let agy_acc = &accounts[4];
         let agy_snap = &snapshots[4];
         let agy_tag = format!("detail-antigravity-{width}-dark={dark}");

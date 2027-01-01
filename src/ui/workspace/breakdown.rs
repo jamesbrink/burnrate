@@ -94,7 +94,12 @@ fn query(f: &ResolvedFilter, tab: usize) -> anyhow::Result<Content> {
     if tab < 2 {
         return Ok(Content::Catalog(explore_data::load(f)?));
     }
-    let db = IndexStore::open()?;
+    // Open via `Scriber::with_config` rather than raw `IndexStore::open()` so
+    // configured `pricing_overrides` from `~/.scriber/config.json` are loaded
+    // before opening the index (otherwise Scriber sees an empty override
+    // fingerprint and reverts override-priced rows back to $0 / built-in rates).
+    let client = scriber::api::Scriber::with_config(scriber::api::ScriberConfig::default())?;
+    let db = client.index();
     let rows = match tab {
         2 => {
             let mut tools = std::collections::BTreeMap::new();
@@ -144,7 +149,7 @@ fn query(f: &ResolvedFilter, tab: usize) -> anyhow::Result<Content> {
                 ("Pull requests", s.pr_count.to_string()),
             ])));
         }
-        _ => return Ok(Content::Sessions(ranked(&db, f)?)),
+        _ => return Ok(Content::Sessions(ranked(db, f)?)),
     };
     Ok(Content::Rows(rows))
 }
@@ -700,5 +705,69 @@ mod tests {
         assert!(workspace.details.key.is_none());
         assert!(workspace.details.content.is_none());
         assert!(workspace.source.is_none());
+    }
+
+    #[test]
+    fn breakdown_query_preserves_configured_pricing_overrides() {
+        let state = tempfile::tempdir().unwrap();
+        std::fs::write(
+            state.path().join("config.json"),
+            r#"{"pricing_overrides":{"homelab/*":{"input_per_mtok":10.0,"output_per_mtok":20.0,"cache_write_per_mtok":0.0,"cache_read_per_mtok":0.0}}}"#,
+        )
+        .unwrap();
+
+        struct ResetOverrides;
+        impl Drop for ResetOverrides {
+            fn drop(&mut self) {
+                scriber::types::set_pricing_overrides(&std::collections::BTreeMap::new());
+            }
+        }
+
+        crate::insights::test_support::with_scriber_env(Some(state.path()), None, || {
+            let _reset = ResetOverrides;
+            // Seed an OpenCode row priced via the user's `homelab/*` override.
+            let _client =
+                scriber::api::Scriber::with_config(scriber::api::ScriberConfig::default()).unwrap();
+            let db = rusqlite::Connection::open(state.path().join("index.db")).unwrap();
+            let now_ms = chrono::Utc::now().timestamp_millis();
+            db.execute(
+                "INSERT INTO sessions(provider, host, project_name, session_id, file_path,
+                    first_timestamp, last_timestamp, file_size, file_mtime, indexed_at)
+                 VALUES ('opencode', '', '/work/demo', 'oc-ov-1', '/tmp/oc-ov-1.json',
+                         ?1, ?1, 100, 1, 1)",
+                [now_ms],
+            )
+            .unwrap();
+            let row_id = db.last_insert_rowid();
+            db.execute(
+                "INSERT INTO token_usage(session_id, model, cost_usd, cost_source,
+                    input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens)
+                 VALUES (?1, 'homelab/custom-llm', 2.0, 'computed', 100000, 50000, 0, 0)",
+                [row_id],
+            )
+            .unwrap();
+            drop(db);
+
+            // Simulate a fresh GUI process that has not yet loaded overrides in-process.
+            scriber::types::set_pricing_overrides(&std::collections::BTreeMap::new());
+
+            // Opening Tools, Activity, and Sessions tabs must preserve the override cost.
+            for tab in [2usize, 3, 4] {
+                let _ = query(&ResolvedFilter::default(), tab).unwrap();
+            }
+
+            let db = rusqlite::Connection::open(state.path().join("index.db")).unwrap();
+            let (cost, source): (f64, String) = db
+                .query_row(
+                    "SELECT cost_usd, cost_source FROM token_usage WHERE session_id = ?1",
+                    [row_id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap();
+            assert!(
+                (cost - 2.0).abs() < 1e-6 && source == "computed",
+                "expected breakdown query to preserve override cost 2.0/computed, got {cost}/{source}"
+            );
+        });
     }
 }
