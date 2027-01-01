@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.19](https://github.com/jamesbrink/burnrate/compare/v0.2.18...v0.2.19) - 2027-01-01
+
+### Fixed
+
+- *(insights)* upgrade Scriber to 0.24.0 and preserve pricing overrides in breakdown queries ([#104](https://github.com/jamesbrink/burnrate/pull/104))
+
 ## [0.2.18](https://github.com/jamesbrink/burnrate/compare/v0.2.17...v0.2.18) - 2027-01-01
 
 ### Fixed
