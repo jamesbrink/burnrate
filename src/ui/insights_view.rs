@@ -1,4 +1,4 @@
-//! Local Insights view powered by `scriber 0.23` across all 24 agent harnesses and multi-host remotes.
+//! Local Insights view powered by `scriber 0.24` across all 24 agent harnesses and multi-host remotes.
 
 use egui::{
     Color32, CornerRadius, Frame, Margin, RichText, ScrollArea, Stroke, Ui, Vec2, containers::Sides,

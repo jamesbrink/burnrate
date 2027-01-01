@@ -1,9 +1,9 @@
-//! scriber 0.23-backed local and multi-host usage insights across all 24 agent harnesses.
+//! scriber 0.24-backed local and multi-host usage insights across all 24 agent harnesses.
 //!
 //! Covers all 11 Burnrate local-backed harnesses — Claude Code, Codex,
 //! Antigravity, GitHub Copilot (CLI + VS Code), Gemini CLI, Pi, OMP, OpenCode,
 //! Cline, Roo Code, and OpenClaw — plus the 12 additional local harnesses
-//! supported by `scriber 0.23` (Cursor, Goose, Zed, Kilo Code, Factory Droid,
+//! supported by `scriber 0.24` (Cursor, Goose, Zed, Kilo Code, Factory Droid,
 //! Kiro, Mistral Vibe, Crush, OpenHands, Qwen Code, Continue, and Aider) via
 //! `~/.scriber/index.db` (`SCRIBER_DIR` override; legacy `~/.claudex` migrates
 //! automatically), plus multi-host SSH/rsync remote sync configured via
@@ -44,7 +44,9 @@ pub(crate) const WORKER_COMMAND: &str = "__internal-insights-worker";
 const IN_PROCESS_ENV: &str = "BURNRATE_INSIGHTS_IN_PROCESS";
 /// A first sync of a very large local history can legitimately take a while.
 const FULL_INSIGHTS_WORKER_TIMEOUT: Duration = Duration::from_secs(180);
-/// Read-only index report queries (web/IPC/MCP/host filters) never sync or lock.
+/// Read-only index report queries (web/IPC/MCP/host filters) never sync
+/// transcripts; an open-time schema or pricing migration may still briefly
+/// lock once after a Scriber upgrade.
 const READ_REPORT_WORKER_TIMEOUT: Duration = Duration::from_secs(15);
 /// Per-card refreshes only read the already-built index, so they must stay short:
 /// the mobile web view and IPC callers wait on them.
@@ -102,7 +104,7 @@ pub(crate) fn scriber_dir_readonly() -> Option<PathBuf> {
 }
 
 /// Read only the optional `local_host` header from `remotes.json`, matching
-/// Scriber 0.23's `configured_local_host_from_remotes_file()` so an invalid
+/// Scriber 0.24's `configured_local_host_from_remotes_file()` so an invalid
 /// individual remote entry never overrides `local_host`.
 fn configured_local_host_readonly(state_dir: Option<&Path>) -> Option<String> {
     #[derive(Deserialize)]
@@ -134,7 +136,7 @@ fn configured_local_host_readonly(state_dir: Option<&Path>) -> Option<String> {
 }
 
 /// Resolve the display label for the local host without creating directories or
-/// migrating legacy state. Matches Scriber 0.23's precedence (`SCRIBER_HOST` >
+/// migrating legacy state. Matches Scriber 0.24's precedence (`SCRIBER_HOST` >
 /// `remotes.json` `local_host` > OS short hostname).
 pub(crate) fn local_host_readonly() -> String {
     if let Some(val) = std::env::var_os("SCRIBER_HOST")
@@ -216,7 +218,7 @@ pub(crate) fn inspect_configured_remotes() -> ConfiguredRemotesSummary {
     }
 }
 
-/// Every Burnrate provider backed by local session transcripts in `scriber 0.23`.
+/// Every Burnrate provider backed by local session transcripts in `scriber 0.24`.
 pub(crate) const ALL_LOCAL_INSIGHT_PROVIDERS: &[ProviderKind] = &[
     ProviderKind::ClaudeCode,
     ProviderKind::Codex,
@@ -231,7 +233,7 @@ pub(crate) const ALL_LOCAL_INSIGHT_PROVIDERS: &[ProviderKind] = &[
     ProviderKind::OpenClaw,
 ];
 
-/// Additional local harnesses indexed by `scriber 0.23` that do not yet
+/// Additional local harnesses indexed by `scriber 0.24` that do not yet
 /// have a standalone Burnrate account card, surfaced automatically in Local
 /// Insights whenever transcripts exist on disk or on synced remote hosts.
 const EXTRA_SCRIBER_HARNESSES: &[(Provider, &str, &str)] = &[
@@ -275,7 +277,7 @@ pub(crate) fn scriber_kinds(provider: ProviderKind) -> Option<Vec<Provider>> {
 }
 
 /// Build the local-usage report across `providers` (deduplicated, order preserved)
-/// plus all additional active harnesses indexed by `scriber 0.23`.
+/// plus all additional active harnesses indexed by `scriber 0.24`.
 /// Runs local sync only (never SSH remotes) in a short-lived worker subprocess.
 pub(crate) async fn collect_local_usage(providers: Vec<ProviderKind>) -> LocalUsageReport {
     sync_local_usage(providers, false).await
@@ -975,10 +977,10 @@ fn index_lock_busy(state_dir: Option<&std::path::Path>) -> bool {
 /// full insights worker so large providers don't time out and roll back.
 const SCRIBER_PROVIDER_TELEMETRY_REVISION: i64 = 2;
 
-/// Scriber 0.23's `PROVIDER_COST_REVISION` (forces a one-time full re-parse of
+/// Scriber 0.24's `PROVIDER_COST_REVISION` (forces a one-time full re-parse of
 /// already-indexed OpenCode, Kilo Code, and Continue sessions to re-derive cost
 /// from token pricing when native `cost` is zero or missing).
-const SCRIBER_PROVIDER_COST_REVISION: i64 = 2;
+const SCRIBER_PROVIDER_COST_REVISION: i64 = 3;
 
 fn index_reparse_pending(state_dir: Option<&std::path::Path>, scope: &[Provider]) -> bool {
     if scope.is_empty() {
@@ -2152,7 +2154,7 @@ mod tests {
             &[Provider::Copilot]
         ));
 
-        // Scriber 0.23's `PROVIDER_COST_REVISION` also gates OpenCode, Kilo, and Continue
+        // Scriber 0.24's `PROVIDER_COST_REVISION` also gates OpenCode, Kilo, and Continue
         // card workers even after telemetry revision is already stamped.
         for provider in [Provider::OpenCode, Provider::Kilo, Provider::Continue] {
             let id = provider.id();
@@ -2201,8 +2203,8 @@ mod tests {
             msg_dir.join("m1.json"),
             format!(
                 concat!(
-                    r#"{{"id":"m1","role":"assistant","providerID":"anthropic","#,
-                    r#""modelID":"claude-sonnet-4-5","cost":0,"#,
+                    r#"{{"id":"m1","role":"assistant","providerID":"zai","#,
+                    r#""modelID":"glm-5","cost":0,"#,
                     r#""tokens":{{"input":100000,"output":50000}},"#,
                     r#""time":{{"created":{ms}}}}}"#,
                 ),
@@ -2237,9 +2239,11 @@ mod tests {
                 std::env::set_var("XDG_DATA_HOME", xdg.path());
             }
 
-            // Contract test: a real Scriber 0.23 sync of OpenCode must derive
-            // non-zero API-rate cost for `cost: 0` sessions and stamp every
-            // revision key expected by `index_reparse_pending`.
+            // Contract test: a real Scriber 0.24 sync of a newly-priced 0.24
+            // OpenCode cloud namespace (`zai/glm-5`, `cost: 0`) must derive
+            // non-zero API-rate cost and stamp exact revision values matching
+            // Burnrate's constants (catching future Scriber bumps in either
+            // direction).
             let initial = collect_single_provider_at(
                 Some(state.path().to_path_buf()),
                 ProviderKind::OpenCode,
@@ -2249,18 +2253,44 @@ mod tests {
             .expect("initial opencode usage");
             assert!(
                 initial.month_cost_usd > 0.0,
-                "expected Scriber 0.23 to derive non-zero API-rate cost for cost:0 OpenCode session"
+                "expected Scriber 0.24 to derive non-zero API-rate cost for cost:0 zai/glm-5 session"
             );
             assert!(
                 !index_reparse_pending(Some(state.path()), &[Provider::OpenCode]),
                 "real Scriber sync must satisfy index_reparse_pending without drift"
             );
-
-            // Simulate an existing 0.22 index where telemetry is stamped, cost
-            // revision is missing, last_sync is stale, and a second session arrived.
             let db = rusqlite::Connection::open(state.path().join("index.db")).unwrap();
+            let stamped_telemetry: i64 = db
+                .query_row(
+                    "SELECT value FROM meta WHERE key = 'provider_telemetry_revision:opencode'",
+                    [],
+                    |r| r.get::<_, String>(0),
+                )
+                .unwrap()
+                .parse()
+                .unwrap();
+            let stamped_cost: i64 = db
+                .query_row(
+                    "SELECT value FROM meta WHERE key = 'provider_cost_revision:opencode'",
+                    [],
+                    |r| r.get::<_, String>(0),
+                )
+                .unwrap()
+                .parse()
+                .unwrap();
+            assert_eq!(
+                stamped_telemetry, SCRIBER_PROVIDER_TELEMETRY_REVISION,
+                "SCRIBER_PROVIDER_TELEMETRY_REVISION drifted from Scriber"
+            );
+            assert_eq!(
+                stamped_cost, SCRIBER_PROVIDER_COST_REVISION,
+                "SCRIBER_PROVIDER_COST_REVISION drifted from Scriber"
+            );
+
+            // Simulate an existing 0.23 index where telemetry is stamped, cost
+            // revision is still at 2 (< 3), last_sync is stale, and a second session arrived.
             db.execute(
-                "DELETE FROM meta WHERE key = 'provider_cost_revision:opencode'",
+                "INSERT OR REPLACE INTO meta(key, value) VALUES ('provider_cost_revision:opencode', '2')",
                 [],
             )
             .unwrap();

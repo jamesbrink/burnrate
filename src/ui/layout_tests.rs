@@ -1392,7 +1392,7 @@ fn account_detail_view_has_no_overlaps_or_overflow() {
             "[{tag}] expected full error diagnostics & scriber insights on detail page, got:\n{txt}"
         );
 
-        // Healthy multi-bucket Antigravity account (now backed by scriber 0.19 local insights!)
+        // Healthy multi-bucket Antigravity account (backed by scriber 0.24 local insights)
         let agy_acc = &accounts[4];
         let agy_snap = &snapshots[4];
         let agy_tag = format!("detail-antigravity-{width}-dark={dark}");
@@ -1434,7 +1434,7 @@ fn insights_and_settings_views_have_no_overlaps_or_overflow() {
             && insights_txt.contains("Top Projects Across Harnesses")
             && insights_txt.contains("Antigravity")
             && insights_txt.contains("Cursor"),
-        "expected scriber 0.23 highlights & 24-harness cards in insights view, got:\n{insights_txt}"
+        "expected scriber 0.24 highlights & 24-harness cards in insights view, got:\n{insights_txt}"
     );
 
     let (accounts, _) = sample_accounts_and_snapshots();
